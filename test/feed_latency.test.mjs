@@ -118,7 +118,7 @@ console.log("Running Feed Latency Tests...\n");
   const fetchFn = src.slice(src.indexOf("async function fetchVideosForTopic"), src.indexOf("// ── Grounding gate"));
   assert.ok(!/await classifyCandidatesWithLLM\(/.test(fetchFn), "no awaited classifier inside fetchVideosForTopic");
   assert.ok(!/const results = await Promise\.all\(fetchPromises\)/.test(src), "cold start no longer waits for every topic");
-  assert.ok(/isPoolEmpty \? SMART_FEED_BATCH_SIZE /.test(src), "cold-start fan-out matches one topic per 6-card cluster target");
+  assert.ok(/isPoolEmpty\s*\?\s*\(mixerOn \? SMART_FEED_BATCH_SIZE/.test(src), "cold-start fan-out matches one topic per 6-card cluster target");
   console.log("✅ regression gate: classifier not awaited, no all-topics barrier, fan-out 6");
 }
 

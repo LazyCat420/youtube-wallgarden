@@ -311,7 +311,7 @@ Add scenarios the current bench cannot see:
 1. **Skewed supply:** 80% of the pool in one cluster, 20% across 5 others; assert
    cluster cap and no adjacency.
 2. **Cold start:** one cluster lands first, second lands 2 s later; assert no
-   wall and first render waits for 3 clusters.
+   wall and first render waits for 6 clusters.
 3. **Near-synonym labels:** 8 gardening strings in one cluster; assert cluster
    cap (today they are 8 distinct labels).
 4. **Rapid append:** 6 batches back-to-back from one pool; assert run length and

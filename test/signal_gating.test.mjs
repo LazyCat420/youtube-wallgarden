@@ -240,9 +240,9 @@ console.log("Running Signal Gating Tests...\n");
     assert.ok(!re.test(src), `${why} — found ${re}`);
   }
   // And the replacements must actually be wired, not merely deleted.
-  assert.ok(/recordTopicSignal\(playedTopic, "play"\)/.test(src), "playVideo must record a play signal");
-  assert.ok(/recordTopicSignal\(query, "open"\)/.test(src), "search must record an open signal");
-  assert.ok(/recordTopicSignal\(impTopic, "imp", video\.id\)/.test(src), "the dwell observer must record an impression");
+  assert.ok(/recordTopicSignal\(playedTopic, "play", undefined, state\.currentView/.test(src), "playVideo must record a play signal");
+  assert.ok(/recordTopicSignal\(query, "open", undefined, "search"\)/.test(src), "search must record an open signal");
+  assert.ok(/recordTopicSignal\(impTopic, "imp", video\.id, state\.currentView/.test(src), "the dwell observer must record an impression");
   console.log("✅ regression gate: all four old spawn paths removed, all three replacements wired");
 }
 

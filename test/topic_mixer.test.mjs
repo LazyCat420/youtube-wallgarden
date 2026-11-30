@@ -164,4 +164,39 @@ console.log("Running Topic Mixer Tests...\n");
   assert.strictEqual(new Set(out.map(r => r.cluster)).size, 5);
   console.log("✅ 5-cluster supply relaxes gap, keeps all clusters, no adjacency");
 }
+
+// 8. Flag off restores the legacy composer, and signal views are attributed.
+{
+  const { get: g, state } = boot();
+  state.settings = { topicMixerEnabled: false };
+  assert.strictEqual(plain(g("buildSlateCtx")()).hardMix, false, "flag off disables hardMix");
+  state.settings = {};
+  assert.strictEqual(plain(g("buildSlateCtx")()).hardMix, true, "flag defaults on");
+  g("recordTopicSignal")("peat bog survival", "imp", "vid-x", "smart-feed");
+  assert.strictEqual(state.topicSignals["peat bog survival"].view, "smart-feed", "impression view attributed");
+  console.log("✅ flag off restores legacy composer; signal view recorded");
+}
+
+// 9. Ledger positions stay monotonic after the FEED_MIX_MAX trim.
+{
+  const { get: g, state } = boot();
+  state.feedMix = { shown: [{ id: "old", pos: 600, topic: "x", cluster: "solo:x", sig: "x", channel: "ch", era: "recent" }] };
+  g("recordFeedShown")([{ id: "new", title: "new title", channelName: "Ch", published: now, _topic: "x" }]);
+  const rows = state.feedMix.shown;
+  assert.ok(rows[rows.length - 1].pos > rows[rows.length - 2].pos, "pos increases past the cap");
+  console.log("✅ ledger pos stays monotonic past FEED_MIX_MAX");
+}
+
+// 10. Cluster map revalidates when the topic node set changes.
+{
+  const { get: g, state } = boot();
+  g("buildTopicClusterIndex")();
+  const before = g("topicClusterSignature")();
+  state.topics.push({ phrase: "fresh topic node", weight: 4 });
+  g("topicClusterOf")("fresh topic node");
+  assert.notStrictEqual(g("topicClusterSignature")(), before, "signature reflects the new node");
+  assert.strictEqual(state.topicClusters.signature, g("topicClusterSignature")(), "map rebuilt to the new signature");
+  console.log("✅ cluster map revalidates on topic changes");
+}
+
 console.log("\nAll topic mixer tests passed.");

@@ -573,7 +573,7 @@ function buildTopicClusterIndex() {
         if (oversized.has(g.members)) c.oversized = true;
         return c;
     });
-    const idx = { version: TOPIC_CLUSTER_VERSION, builtAt: Date.now(), byTopic, clusters };
+    const idx = { version: TOPIC_CLUSTER_VERSION, builtAt: Date.now(), signature: topicClusterSignature(), byTopic, clusters };
     state.topicClusters = idx;
     return idx;
 }
@@ -582,7 +582,10 @@ function buildTopicClusterIndex() {
 function topicClusterOf(phrase) {
     const k = normalizeTopic(phrase);
     if (!k) return "solo:";
-    if (!state.topicClusters || state.topicClusters.version !== TOPIC_CLUSTER_VERSION) ensureTopicClusterIndex();
+    if (!state.topicClusters || state.topicClusters.version !== TOPIC_CLUSTER_VERSION ||
+        state.topicClusters.signature !== topicClusterSignature()) {
+        ensureTopicClusterIndex();
+    }
     const id = state.topicClusters && state.topicClusters.byTopic[k];
     return id || ("solo:" + k);
 }
@@ -605,6 +608,7 @@ function ensureTopicClusterIndex() {
     } catch (e) { stored = null; }
     if (stored && stored.version === TOPIC_CLUSTER_VERSION && stored.signature === sig &&
         stored.index && stored.index.byTopic) {
+        stored.index.signature = sig;
         state.topicClusters = stored.index;
         return state.topicClusters;
     }
@@ -723,14 +727,14 @@ function composeTopicQueue(topics, n) {
     allPicked.forEach(p => { const cl = clusterKeyOf(p); clusterCount[cl] = (clusterCount[cl] || 0) + 1; });
     const nClusters = Math.max(1, new Set(allPicked.map(p => clusterKeyOf(p))).size);
     const capQ = Math.max(Math.ceil(size * 0.2), Math.ceil(size / nClusters));
-    const deferred = [];
+    const deferred = []; // { p, role } so short-supply re-adds keep their band
     ["core", "adjacent", "explore"].forEach(role => {
         const list = picked[role];
         for (let i = list.length - 1; i >= 0; i--) {
             const cl = clusterKeyOf(list[i]);
             if ((clusterCount[cl] || 0) > capQ) {
                 clusterCount[cl] -= 1;
-                deferred.push(list.splice(i, 1)[0]);
+                deferred.push({ p: list.splice(i, 1)[0], role });
             }
         }
     });
@@ -752,8 +756,9 @@ function composeTopicQueue(topics, n) {
         fillUnderCap(role, freed);
         freed -= picked[role].length - before;
     }
-    // Genuinely short supply: put the deferred topics back rather than under-fill.
-    if (freed > 0) deferred.forEach(p => { picked.adjacent.push(p); });
+    // Genuinely short supply: put back only the slots still unfilled (freed),
+    // not every deferred topic — refills already consumed some of them.
+    if (freed > 0) deferred.slice(0, freed).forEach(({ p, role }) => picked[role].push(p));
 
     // Interleave so explore is spread through the slate, not clumped at the end.
     const out = [];
@@ -1924,7 +1929,6 @@ function loadState() {
         const rel = JSON.parse(getStoredItem("mix_relaxations") || "null");
         if (rel && typeof rel === "object") state.mixRelaxations = rel;
     } catch (e) { /* keep defaults */ }
-    try { ensureTopicClusterIndex(); } catch (e) { state.topicClusters = null; }
     // Channel-quality layer: daily explore drip stamp, liked-channel supply
     // cache, subscriber/verified stats (see buildChannelQuality / B4 / B5).
     state.exploreDripAt = Number(getStoredItem("explore_drip_at") || 0) || 0;
@@ -1982,6 +1986,9 @@ function loadState() {
     state.ontologyGraph = rawGraph ? JSON.parse(rawGraph) : { nodes: {}, edges: {}, clusters: {} };
     const rawMined = getStoredItem("mined_videos");
     state.minedVideos = rawMined ? JSON.parse(rawMined) : {};
+    // Build the cluster map only after topics, mined videos and the suggestion
+    // pool are loaded; topicClusterOf also revalidates the signature lazily.
+    try { ensureTopicClusterIndex(); } catch (e) { state.topicClusters = null; }
     const rawTasteProfile = getStoredItem("taste_profile");
     state.tasteProfile = rawTasteProfile ? JSON.parse(rawTasteProfile) : null;
     const rawPolicies = getStoredItem("topic_policies");
@@ -5118,20 +5125,26 @@ const FEED_COMPOSE_MODE = "slate";
 function recordFeedShown(videos, mode) {
     if (!state.feedMix || !Array.isArray(state.feedMix.shown)) state.feedMix = { shown: [] };
     const now = Date.now();
+    const shown = state.feedMix.shown;
+    // Positions are the stream clock the gap checks read. Derive from the
+    // last retained row, not shown.length: once FEED_MIX_MAX trims the head,
+    // length stops growing and would repeat the same pos forever.
+    const lastRow = shown[shown.length - 1];
+    let nextPos = (lastRow && typeof lastRow.pos === "number") ? lastRow.pos + 1 : shown.length;
     const hist = {};
     (videos || []).forEach(v => {
         if (!v || !v.id) return;
         const era = eraBucketOf(v.published, now);
         hist[era] = (hist[era] || 0) + 1;
         const topic = normalizeTopic(v._topic || v.discoveryTopic || "");
-        state.feedMix.shown.push({
+        shown.push({
             id: v.id, era,
             topic,
             // Stream mixer (§4.2): subject cluster, title signature and the
             // emitted position. Backfilled on load for legacy rows.
             cluster: topicClusterOf(topic),
             sig: topicTitleSignature(v.title || topic),
-            pos: state.feedMix.shown.length,
+            pos: nextPos++,
             channel: (v.channelName || "").toLowerCase(),
             // Channel-quality (B1) and the cross-slate channel cap (B3) join
             // the ledger by id too — names are only a fallback key.
@@ -6106,7 +6119,7 @@ function getWatchSignalObserver() {
                     // for 5s. Deduped on the VIDEO id, so ten impressions means
                     // ten different videos — not one topic's grid scrolling by.
                     const impTopic = video.discoveryTopic || video._topic || video.topic;
-                    if (impTopic) recordTopicSignal(impTopic, "imp", video.id);
+                    if (impTopic) recordTopicSignal(impTopic, "imp", video.id, state.currentView || "smart-feed");
                     watchSignalVideos.delete(entry.target);
                     watchSignalObserver.unobserve(entry.target);
                 }, 5000);
@@ -6992,7 +7005,7 @@ function playVideo(video) {
     // timer that was never cleared — clicking through five videos queued five
     // concurrent calls and pushed five raw video TITLES into the topic pool.
     const playedTopic = video.discoveryTopic || video._topic || video.topic;
-    if (playedTopic) recordTopicSignal(playedTopic, "play");
+    if (playedTopic) recordTopicSignal(playedTopic, "play", undefined, state.currentView || "watch");
     markFeedEvent(video.id, "play");
 
     renderQueueUI();
@@ -7700,7 +7713,7 @@ function triggerGlobalSearch(query) {
     // Searching counts as intent, but one search is not a mandate to generate.
     // The topic expands once the user has come back to it SIGNAL_THRESHOLDS.open
     // times — see recordTopicSignal.
-    recordTopicSignal(query, "open");
+    recordTopicSignal(query, "open", undefined, "search");
 
     // Auto-sync feeds on search
     syncFeeds();
@@ -10817,6 +10830,7 @@ function composeHardSlate(cand, n, o) {
     };
     const place = (c, pos) => {
         used.add(c.i);
+        if (c.id) windowIds.add(c.id);
         chosen.push(c);
         batchCount[c.cluster] = (batchCount[c.cluster] || 0) + 1;
         deficits[c.cluster] = (deficits[c.cluster] || 0) - 1;
@@ -10861,14 +10875,12 @@ function composeHardSlate(cand, n, o) {
             else if (s === "gap3") relaxed = bestIn(clusterList, pos, 3, false);
             else if (s === "adjacent") relaxed = bestIn(clusterList, pos, 1, false) || bestIn(clusterList, pos, 1, true);
             else {
-                let biggest = null, biggestN = -1;
-                clusterList.forEach(cl => {
-                    if ((batchCount[cl] || 0) > biggestN && cand.some(c => c.cluster === cl && !used.has(c.i))) {
-                        biggestN = batchCount[cl] || 0; biggest = cl;
-                    }
-                });
-                relaxed = biggest ? bestIn([biggest], pos, 0, true) : null;
+                // Try every cluster under the relaxed gap/adjacency rules
+                // first; legal() already rejects priorIds (recently shown).
+                relaxed = bestIn(clusterList, pos, 0, true);
                 if (!relaxed) {
+                    // Genuine last resort: allow a recently shown video only
+                    // when no unseen candidate exists in the whole pool.
                     let best = null, bestScore = -Infinity;
                     cand.forEach(c => {
                         if (used.has(c.i) || (c.id && windowIds.has(c.id))) return;
@@ -11125,6 +11137,12 @@ const MIX_SIG_GAP = 50;          // same normalized title signature
 const MIX_EXPLORE_TRAILING = 30; // "zero impressions" is measured here
 const MIX_DEFICIT_DECAY = 0.5;   // per-batch decay of the carried deficit
 const SMART_FEED_BATCH_SIZE = 6; // 6 cards = 6 distinct clusters at gap 10
+const LEGACY_SMART_FEED_BATCH_SIZE = 12;
+
+/** The mixer is opt-out: only an explicit false restores the legacy feed. */
+function topicMixerOn() {
+    return !(state.settings && state.settings.topicMixerEnabled === false);
+}
 const MIX_RELAX_STEPS = ["gap6", "gap3", "adjacent", "fill"];
 
 function buildMixWindow(now) {
@@ -11289,7 +11307,7 @@ function buildSlateCtx() {
         clusterOf: (t) => topicClusterOf(t),
         mixWindow: buildMixWindow(now),
         mixState: buildMixState(now),
-        hardMix: !(state.settings && state.settings.topicMixerEnabled === false),
+        hardMix: topicMixerOn(),
         minGap: MIX_MIN_GAP
     };
 }
@@ -12418,8 +12436,11 @@ async function fillSmartFeedPreloadBuffer() {
     // batch renders after ONE round-trip instead of several sequential rounds.
     // 6, one per card of a 6-card batch: the stream mixer needs six distinct
     // clusters before it can render a gap-10 batch. The scraper semaphore
-    // still bounds how many actually run at once.
-    const parallelCount = isPoolEmpty ? SMART_FEED_BATCH_SIZE : (isPoolLow ? 2 : 1);
+    // still bounds how many actually run at once. Flag off: legacy fan-out 3.
+    const mixerOn = topicMixerOn();
+    const parallelCount = isPoolEmpty
+        ? (mixerOn ? SMART_FEED_BATCH_SIZE : 3)
+        : (isPoolLow ? 2 : 1);
 
     // Phase B4/B5: while the reservoir is low, opportunistically (a) top it
     // up with uploads from the top liked channels and (b) enrich subscriber/
@@ -12437,34 +12458,39 @@ async function fillSmartFeedPreloadBuffer() {
 
     // Round selection (§4.5): at most 2 topics per cluster, and at least one
     // topic from a cluster the signal ledger has never impressed when such a
-    // cluster is queued — exploration keeps being peppered in.
-    const clusterImpressions = new Map();
-    Object.keys(state.topicSignals || {}).forEach(k => {
-        const rec = state.topicSignals[k];
-        if (!rec || !rec.c) return;
-        let imp = 0;
-        Object.values(rec.c).forEach(per => { imp += (per && per.imp) || 0; });
-        if (!imp) return;
-        const cl = topicClusterOf(k);
-        clusterImpressions.set(cl, (clusterImpressions.get(cl) || 0) + imp);
-    });
-    const zeroImpression = t => !(clusterImpressions.get(topicClusterOf(t)) > 0);
+    // cluster is queued — exploration keeps being peppered in. Flag off: the
+    // legacy shift-the-queue selection, no cluster round.
     const queue = state.smartFeedTopicsQueue.slice();
-    const roundClusters = {};
     const topicsToFetch = [];
-    const takeRoundTopic = t => {
-        if (!t || topicsToFetch.includes(t)) return false;
-        const cl = topicClusterOf(t);
-        if ((roundClusters[cl] || 0) >= 2) return false;
-        roundClusters[cl] = (roundClusters[cl] || 0) + 1;
-        topicsToFetch.push(t);
-        return true;
-    };
-    const zeroSeat = queue.find(zeroImpression);
-    if (zeroSeat) takeRoundTopic(zeroSeat);
-    for (const t of queue) {
-        if (topicsToFetch.length >= parallelCount) break;
-        takeRoundTopic(t);
+    if (mixerOn) {
+        const clusterImpressions = new Map();
+        Object.keys(state.topicSignals || {}).forEach(k => {
+            const rec = state.topicSignals[k];
+            if (!rec || !rec.c) return;
+            let imp = 0;
+            Object.values(rec.c).forEach(per => { imp += (per && per.imp) || 0; });
+            if (!imp) return;
+            const cl = topicClusterOf(k);
+            clusterImpressions.set(cl, (clusterImpressions.get(cl) || 0) + imp);
+        });
+        const zeroImpression = t => !(clusterImpressions.get(topicClusterOf(t)) > 0);
+        const roundClusters = {};
+        const takeRoundTopic = t => {
+            if (!t || topicsToFetch.includes(t)) return false;
+            const cl = topicClusterOf(t);
+            if ((roundClusters[cl] || 0) >= 2) return false;
+            roundClusters[cl] = (roundClusters[cl] || 0) + 1;
+            topicsToFetch.push(t);
+            return true;
+        };
+        const zeroSeat = queue.find(zeroImpression);
+        if (zeroSeat) takeRoundTopic(zeroSeat);
+        for (const t of queue) {
+            if (topicsToFetch.length >= parallelCount) break;
+            takeRoundTopic(t);
+        }
+    } else {
+        topicsToFetch.push(...queue.slice(0, parallelCount));
     }
     if (topicsToFetch.length === 0) return Promise.resolve();
     state.smartFeedTopicsQueue = queue.filter(t => !topicsToFetch.includes(t));
@@ -12604,18 +12630,23 @@ async function loadNextSmartFeedBatch() {
         // would render a wall of that topic. Wait — absorb or the post-fetch
         // fallback re-triggers this batch once diversity exists (or fails to).
         // The cluster gate is the real one: a 6-card batch needs 6 distinct
-        // clusters to satisfy the gap-10 rule.
-        if (state.smartFeedPreloadLoading &&
+        // clusters to satisfy the gap-10 rule. Only the FIRST render waits;
+        // later batches render one card per available cluster.
+        const mixerOn = topicMixerOn();
+        if (state.smartFeedPreloadLoading && state.smartFeedVideos.length === 0 &&
             (distinctTopicCount(state.smartFeedSuggestionPool) < 2 ||
-             !canRenderFirstBatch(state.smartFeedSuggestionPool))) {
+             (mixerOn && !canRenderFirstBatch(state.smartFeedSuggestionPool)))) {
             state.smartFeedLoading = false;
             return;
         }
         // A calibrated batch of 6: ranked, era-balanced, cluster-capped. When
         // supply lands with fewer clusters than cards, render one per cluster
-        // (never a repeat) and let skeletons hold the rest of the row.
-        const renderCount = Math.min(SMART_FEED_BATCH_SIZE,
-            Math.max(1, distinctClusterCount(state.smartFeedSuggestionPool)));
+        // (never a repeat) and let skeletons hold the rest of the row. With
+        // the mixer disabled, restore the legacy 12-card slate.
+        const batchSize = mixerOn ? SMART_FEED_BATCH_SIZE : LEGACY_SMART_FEED_BATCH_SIZE;
+        const renderCount = mixerOn
+            ? Math.min(batchSize, Math.max(1, distinctClusterCount(state.smartFeedSuggestionPool)))
+            : Math.min(batchSize, state.smartFeedSuggestionPool.length);
         const videosToRender = takeSlate(state.smartFeedSuggestionPool, renderCount);
         
         saveSmartFeedSuggestionPool();
@@ -12742,12 +12773,13 @@ async function loadNextSmartFeedBatch() {
         const videos = await fetchVideosForTopic(topic);
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
         const deduplicated = videos.filter(v => !existingIds.has(v.id));
-        // Empty-pool fallback: one topic's fetch is one cluster, so a hard
-        // cluster cap of 2 renders at most two cards + skeletons and the
-        // preloader keeps fetching more clusters for the next batch.
-        const limited = composeSlate(deduplicated, 8, {
-            targetEra: deriveEraPrior(), caps: { channel: 2, topic: Infinity, cluster: 2 },
-            exploreSlots: 0, clusterOf: topicClusterOf
+        // Empty-pool fallback: one topic's fetch is one cluster. Render ONE
+        // card from it (no adjacent repeat, no recently shown video) and let
+        // the preloader fetch other clusters for the next batch.
+        const fallbackShown = buildRecentShownVideoIds(Date.now()).ids;
+        const limited = composeSlate(deduplicated, 1, {
+            targetEra: deriveEraPrior(), caps: { channel: 2, topic: Infinity, cluster: 1 },
+            exploreSlots: 0, clusterOf: topicClusterOf, shownIds: fallbackShown
         }).slate;
         const limitedIds = new Set(limited.map(v => v.id));
         

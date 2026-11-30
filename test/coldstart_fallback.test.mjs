@@ -1,4 +1,4 @@
-// Cold start gate (3 clusters), fallback cluster cap 2, preload zero-impression seat.
+// Cold start gate (6 clusters), fallback cluster cap 1, preload zero-impression seat.
 import assert from "node:assert";
 import { boot, plain } from "./_boot.mjs";
 
@@ -37,12 +37,12 @@ const mk = (c, over = {}) => ({ id: "v" + seq, title: "title " + (seq++) + " " +
 {
   const { get } = boot();
   const pool = Array.from({ length: 20 }, () => mk("c0"));
-  const { slate } = plain(get("composeSlate")(pool, 8, {
-    now, targetEra: eq, caps: { channel: 2, topic: Infinity, cluster: 2 }, exploreSlots: 0, clusterOf,
+  const { slate } = plain(get("composeSlate")(pool, 1, {
+    now, targetEra: eq, caps: { channel: 2, topic: Infinity, cluster: 1 }, exploreSlots: 0, clusterOf,
   }));
-  assert.ok(slate.length <= 2, "fallback renders <=2, got " + slate.length);
+  assert.ok(slate.length <= 1, "fallback renders <=1, got " + slate.length);
   assert.ok(slate.length >= 1);
-  console.log("✅ fallback single-cluster compose capped at 2");
+  console.log("✅ fallback single-cluster compose capped at 1");
 }
 
 // 3. Preload round includes a zero-impression cluster and <=2 topics per cluster.

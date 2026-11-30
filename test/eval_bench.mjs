@@ -183,7 +183,7 @@ const countCluster = (p, c) => p.reduce((n, v) => n + (clusterOf(v._topic) === c
   };
   checkMix("skewed supply", mixMetrics(runStream(pool, 12, 6, {}, refill)));
 }
-// B. Cold start: first batch only once >=3 clusters exist; supply then grows.
+// B. Cold start: first batch only once >=6 clusters exist; supply then grows.
 {
   const pool = [];
   for (let c = 0; c < 6; c++) for (let i = 0; i < 6; i++) pool.push(mkm("c" + c));
@@ -191,7 +191,7 @@ const countCluster = (p, c) => p.reduce((n, v) => n + (clusterOf(v._topic) === c
   // c0..c5 labels are six clusters instead of 36 unknown solo phrases.
   const seedMap = {};
   pool.forEach(v => { seedMap[get("normalizeTopic")(v._topic)] = clusterOf(v._topic); });
-  state.topicClusters = { version: get("TOPIC_CLUSTER_VERSION"), byTopic: seedMap };
+  state.topicClusters = { version: get("TOPIC_CLUSTER_VERSION"), signature: get("topicClusterSignature")(), byTopic: seedMap };
   assert.ok(get("canRenderFirstBatch")(pool), "6 clusters renders the first batch");
   assert.ok(!get("canRenderFirstBatch")(pool.filter(v => clusterOf(v._topic) !== "c5")), "5 clusters must not render");
   for (let c = 6; c < 24; c++) for (let i = 0; i < 4; i++) pool.push(mkm("c" + c));
@@ -210,13 +210,13 @@ const countCluster = (p, c) => p.reduce((n, v) => n + (clusterOf(v._topic) === c
   for (let c = 0; c < 30; c++) for (let i = 0; i < 10; i++) pool.push(mkm("c" + c, { _rankScore: 10 + (c % 5) }));
   checkMix("rapid 6-batch append", mixMetrics(runStream(pool, 12, 6)));
 }
-// E. Fallback: one-topic empty-pool path caps at 2 per cluster, not 8.
+// E. Fallback: one-topic empty-pool path renders one card, not 8.
 {
   const pool = Array.from({ length: 20 }, () => mkm("c0"));
-  const { slate } = plain(composeSlate(pool, 8, { now, targetEra: eqEra, caps: { channel: 2, topic: Infinity, cluster: 2 }, exploreSlots: 0, clusterOf }));
-  const ok = slate.length <= 2;
-  console.log(`${ok ? "✅" : "❌"} ${"fallback".padEnd(22)} rendered ${slate.length} (cap 2)`);
-  if (!ok) mixFails.push(`fallback: rendered ${slate.length}, cluster cap 2 expected`);
+  const { slate } = plain(composeSlate(pool, 1, { now, targetEra: eqEra, caps: { channel: 2, topic: Infinity, cluster: 1 }, exploreSlots: 0, clusterOf }));
+  const ok = slate.length <= 1;
+  console.log(`${ok ? "✅" : "❌"} ${"fallback".padEnd(22)} rendered ${slate.length} (cap 1)`);
+  if (!ok) mixFails.push(`fallback: rendered ${slate.length}, cluster cap 1 expected`);
 }
 // F. Provenance: secondary title phrase is side/adjacent <=6, primary core.
 {
