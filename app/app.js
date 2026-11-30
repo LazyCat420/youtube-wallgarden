@@ -12519,7 +12519,12 @@ async function fillSmartFeedPreloadBuffer() {
         topicsToFetch.push(...queue.slice(0, parallelCount));
     }
     if (topicsToFetch.length === 0) return Promise.resolve();
-    state.smartFeedTopicsQueue = queue.filter(t => !topicsToFetch.includes(t));
+    // Flag off: the fetched topics are the queue head, so slice() is the old
+    // shift() and keeps duplicate copies. Mixer on: remove every matching
+    // entry because takeRoundTopic may have pulled from anywhere in the queue.
+    state.smartFeedTopicsQueue = mixerOn
+        ? queue.filter(t => !topicsToFetch.includes(t))
+        : queue.slice(topicsToFetch.length);
     
     state.smartFeedPreloadLoading = true;
     state.smartFeedUsedTopics.push(...topicsToFetch);
