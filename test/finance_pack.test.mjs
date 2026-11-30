@@ -125,12 +125,16 @@ const DAY = 86400e3;
     "no finance topic → unchanged behaviour");
 
   // Integration: maybeRunExploreDrip passes the picked seed to the expander.
+  // Pin the clock to an even day so the alternation arm is deterministic.
   vm.runInContext(`generateTopicsForSeeds = async function (seeds) { globalThis.__dripSeeds = seeds.slice(); return []; };`, ctx);
+  const realNow = vm.runInContext("Date.now", ctx);
+  vm.runInContext(`Date.now = () => ${4 * DAY};`, ctx);
   state.topics = mixed;
   state.exploreDripAt = 0;
   state.settings = { muteShorts: false };
   get("maybeRunExploreDrip")();
   await new Promise(r => setTimeout(r, 0));
+  vm.runInContext("Date.now = globalThis.__realNow", Object.assign(ctx, { __realNow: realNow }));
   assert.deepStrictEqual(plain(ctx.__dripSeeds), ["equities"], "drip expansion uses the finance seed on an even day");
 
   console.log("✅ [H3] Explore drip alternates only when finance share ≥ 0.25");
@@ -151,8 +155,9 @@ const DAY = 86400e3;
   assert.strictEqual(rows[1].finance, false, "non-finance topic stamps finance:false");
   assert.strictEqual(rows[2].finance, true, "finance channel name stamps finance:true");
   assert.ok(rows.every(r => typeof r.finance === "boolean"), "flag is boolean, not undefined");
-  assert.ok(!("syncFinance" in rows[0]) && Object.keys(rows[0]).length === 9,
-    "no new sync field — only the local row gains `finance`");
+  assert.ok(!("syncFinance" in rows[0]) && Object.keys(rows[0]).length === 12,
+    "local row gains finance + mixer fields (cluster, sig, pos); no new sync field");
+  assert.ok(["cluster", "sig", "pos"].every(k => k in rows[0]), "mixer ledger fields present");
 
   console.log("✅ [H10] recordFeedShown stamps finance true/false locally");
 }

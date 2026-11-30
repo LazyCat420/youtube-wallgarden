@@ -187,6 +187,11 @@ const countCluster = (p, c) => p.reduce((n, v) => n + (clusterOf(v._topic) === c
 {
   const pool = [];
   for (let c = 0; c < 6; c++) for (let i = 0; i < 6; i++) pool.push(mkm("c" + c));
+  // canRenderFirstBatch reads the real cluster map; seed it so the synthetic
+  // c0..c5 labels are six clusters instead of 36 unknown solo phrases.
+  const seedMap = {};
+  pool.forEach(v => { seedMap[get("normalizeTopic")(v._topic)] = clusterOf(v._topic); });
+  state.topicClusters = { version: get("TOPIC_CLUSTER_VERSION"), byTopic: seedMap };
   assert.ok(get("canRenderFirstBatch")(pool), "6 clusters renders the first batch");
   assert.ok(!get("canRenderFirstBatch")(pool.filter(v => clusterOf(v._topic) !== "c5")), "5 clusters must not render");
   for (let c = 6; c < 24; c++) for (let i = 0; i < 4; i++) pool.push(mkm("c" + c));
