@@ -111,4 +111,125 @@ assert.ok(metrics.ild >= FLOORS.ild, `intra-list diversity degraded: ${metrics.i
 assert.ok(metrics.maxRun <= FLOORS.maxRunMax, `same-topic runs degraded: ${metrics.maxRun}`);
 assert.ok(metrics.kl <= FLOORS.kl, `era calibration degraded: ${metrics.kl}`);
 assert.ok(metrics.noveltyShare >= FLOORS.noveltyShare, `novelty share degraded: ${metrics.noveltyShare}`);
+
+// ── Mixer scenarios (plan/feed_topic_mixing.md §5.2) ─────────────────────
+// Stream-level metrics over the emitted sequence, across batch boundaries.
+const composeSlate = get("composeSlate");
+const sigOf = get("topicTitleSignature");
+const MIX_FLOORS = { maxRunCluster: 1, minGap: 10, distinctClustersPer12: 6, gini: 0.5, relaxationRate: 0.01 };
+const clusterOf = p => { const m = /^(c\d+)/.exec(p); return m ? m[1] : "solo:" + p; };
+const eqEra = { recent: 0.25, mid: 0.25, classic: 0.25, vintage: 0.25 };
+let mseq = 0;
+const mkm = (c, over = {}) => { const n = mseq++; return { id: "m" + n, title: `bench title ${n} ${c} z${n}`, channelName: "Chan" + n,
+  published: now - 30 * DAY, _topic: `${c} t${n}`, _rankScore: 10, ...over }; };
+const sumRelax = r => typeof r === "number" ? r : Object.values(r || {}).reduce((a, b) => a + (typeof b === "number" ? b : 0), 0);
+const rowOf = (v, pos) => ({ id: v.id, topic: v._topic, cluster: clusterOf(v._topic), channel: (v.channelName || "").toLowerCase(), sig: sigOf(v.title), t: now, pos });
+function minGapOf(rows, key) {
+  const last = new Map(); let m = Infinity;
+  rows.forEach((r, i) => { if (last.has(r[key])) m = Math.min(m, i - last.get(r[key])); last.set(r[key], i); });
+  return m;
+}
+function runStream(pool, batches, size, extra = {}, refill = null) {
+  const win = [], out = []; const deficits = {}; let relax = 0, slots = 0;
+  for (let b = 0; b < batches; b++) {
+    if (refill) refill(pool);
+    const last = out.length ? out[out.length - 1] : null;
+    const ctx = { now, targetEra: eqEra, hardMix: true, clusterOf, mixWindow: win.slice(), minGap: 10, ...extra,
+      mixState: { window: win.slice(), deficits, lastCluster: last ? last.cluster : "", lastChannel: last ? last.channel : "", lastTopic: last ? last.topic : "", relaxations: {} } };
+    const { slate, breakdown } = plain(composeSlate(pool, size, ctx));
+    relax += sumRelax(breakdown && breakdown.relax); slots += slate.length;
+    if (ctx.mixState.deficits) Object.assign(deficits, ctx.mixState.deficits);
+    const ids = new Set(slate.map(v => v.id));
+    for (let i = pool.length - 1; i >= 0; i--) if (ids.has(pool[i].id)) pool.splice(i, 1);
+    slate.forEach(v => { const r = rowOf(v, win.length); win.push(r); out.push(r); });
+  }
+  return { out, relax, slots };
+}
+function mixMetrics({ out, relax, slots }) {
+  let maxRun = 0, run = 0;
+  out.forEach((r, i) => { run = i && out[i - 1].cluster === r.cluster ? run + 1 : 1; maxRun = Math.max(maxRun, run); });
+  let dcSum = 0, dcN = 0;
+  for (let i = 0; i + 12 <= out.length; i += 12) { dcSum += new Set(out.slice(i, i + 12).map(r => r.cluster)).size; dcN++; }
+  const cnt = {}; out.forEach(r => { cnt[r.cluster] = (cnt[r.cluster] || 0) + 1; });
+  const xs = Object.values(cnt).sort((a, b) => a - b); let cum = 0; xs.forEach((x, i) => { cum += (i + 1) * x; });
+  return {
+    n: out.length, maxRunCluster: maxRun,
+    minGapCluster: minGapOf(out, "cluster"), minGapChannel: minGapOf(out, "channel"),
+    distinctClustersPer12: dcN ? dcSum / dcN : 0,
+    gini: xs.length ? (2 * cum) / (out.length * xs.length) - (xs.length + 1) / xs.length : 0,
+    relaxationRate: slots ? relax / slots : 0,
+  };
+}
+const mixFails = [];
+function checkMix(name, m, floors = MIX_FLOORS) {
+  const bad = [];
+  if (m.maxRunCluster > floors.maxRunCluster) bad.push("maxRunCluster");
+  if (m.minGapCluster < floors.minGap) bad.push("minGapCluster");
+  if (m.minGapChannel < floors.minGap) bad.push("minGapChannel");
+  if (m.distinctClustersPer12 < floors.distinctClustersPer12) bad.push("distinctClustersPer12");
+  if (m.gini > floors.gini) bad.push("gini");
+  if (m.relaxationRate >= floors.relaxationRate) bad.push("relaxationRate");
+  console.log(`${bad.length ? "❌" : "✅"} ${name.padEnd(22)} ${JSON.stringify(Object.fromEntries(Object.entries(m).map(([k, v]) => [k, +v.toFixed(3)])))}`);
+  if (bad.length) mixFails.push(`${name}: ${bad.join(", ")} ${JSON.stringify(m)}`);
+}
+const countCluster = (p, c) => p.reduce((n, v) => n + (clusterOf(v._topic) === c), 0);
+
+// A. Skewed supply: 80% in one cluster, the rest across many.
+{
+  const pool = [];
+  const refill = p => {
+    for (let i = countCluster(p, "c0"); i < 160; i++) p.push(mkm("c0", { _rankScore: 100 }));
+    for (let c = 1; c <= 24; c++) for (let i = countCluster(p, "c" + c); i < 8; i++) p.push(mkm("c" + c));
+  };
+  checkMix("skewed supply", mixMetrics(runStream(pool, 12, 6, {}, refill)));
+}
+// B. Cold start: first batch only once >=3 clusters exist; supply then grows.
+{
+  const pool = [];
+  for (let c = 0; c < 6; c++) for (let i = 0; i < 6; i++) pool.push(mkm("c" + c));
+  assert.ok(get("canRenderFirstBatch")(pool), "6 clusters renders the first batch");
+  assert.ok(!get("canRenderFirstBatch")(pool.filter(v => clusterOf(v._topic) !== "c5")), "5 clusters must not render");
+  for (let c = 6; c < 24; c++) for (let i = 0; i < 4; i++) pool.push(mkm("c" + c));
+  checkMix("cold start", mixMetrics(runStream(pool, 6, 6)));
+}
+// C. Near-synonym labels: 8 labels of one cluster (clusterOf collapses them).
+{
+  const pool = [];
+  for (let i = 0; i < 80; i++) pool.push(mkm("c0", { _topic: `c0 gardening variant${i % 8}`, _rankScore: 100 }));
+  for (let c = 1; c <= 20; c++) for (let i = 0; i < 5; i++) pool.push(mkm("c" + c));
+  checkMix("near-synonym labels", mixMetrics(runStream(pool, 6, 6)));
+}
+// D. Rapid 6-batch append from one pool.
+{
+  const pool = [];
+  for (let c = 0; c < 30; c++) for (let i = 0; i < 10; i++) pool.push(mkm("c" + c, { _rankScore: 10 + (c % 5) }));
+  checkMix("rapid 6-batch append", mixMetrics(runStream(pool, 12, 6)));
+}
+// E. Fallback: one-topic empty-pool path caps at 2 per cluster, not 8.
+{
+  const pool = Array.from({ length: 20 }, () => mkm("c0"));
+  const { slate } = plain(composeSlate(pool, 8, { now, targetEra: eqEra, caps: { channel: 2, topic: Infinity, cluster: 2 }, exploreSlots: 0, clusterOf }));
+  const ok = slate.length <= 2;
+  console.log(`${ok ? "✅" : "❌"} ${"fallback".padEnd(22)} rendered ${slate.length} (cap 2)`);
+  if (!ok) mixFails.push(`fallback: rendered ${slate.length}, cluster cap 2 expected`);
+}
+// F. Provenance: secondary title phrase is side/adjacent <=6, primary core.
+{
+  const b = boot();
+  const T = "Hide Tanning- Traditional Scottish Methods & Peat Bog Survival Uses";
+  b.state.ratingStates.pv = { r: 5, t: now, v: { id: "pv", title: T } };
+  b.state.cache.videos.pv = { id: "pv", title: T };
+  b.get("applyMinedTopics")("pv", [{ topic: "traditional hide tanning", tier: "A" }, { topic: "peat bog survival", tier: "A" }]);
+  const peat = b.state.topics.find(t => t.phrase === "peat bog survival");
+  const ok = peat && peat.role === "adjacent" && peat.weight <= 6;
+  console.log(`${ok ? "✅" : "❌"} ${"provenance".padEnd(22)} peat bog survival role=${peat && peat.role} weight=${peat && peat.weight}`);
+  if (!ok) mixFails.push(`provenance: peat bog survival role=${peat && peat.role} weight=${peat && peat.weight}`);
+}
+
+if (mixFails.length) {
+  console.log("\nMixer floors:", JSON.stringify(MIX_FLOORS));
+  mixFails.forEach(f => console.log("❌ " + f));
+}
+assert.strictEqual(mixFails.length, 0, "mixer scenarios degraded:\n" + mixFails.join("\n"));
+
 console.log("\nEval bench passed — no degradation.");
