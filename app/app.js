@@ -12805,11 +12805,20 @@ async function loadNextSmartFeedBatch() {
         // the legacy 8-card fallback.
         const fallbackMixerOn = topicMixerOn();
         const fallbackShown = buildRecentShownVideoIds(Date.now()).ids;
-        const limited = composeSlate(deduplicated, fallbackMixerOn ? 1 : 8, {
+        const fallbackCtx = {
             targetEra: deriveEraPrior(),
             caps: { channel: 2, topic: Infinity, cluster: fallbackMixerOn ? 1 : 2 },
             exploreSlots: 0, clusterOf: topicClusterOf, shownIds: fallbackShown
-        }).slate;
+        };
+        if (fallbackMixerOn) {
+            // Respect the stream gaps even for one card: a recently emitted
+            // cluster/channel/topic must not return inside the 10-card window.
+            fallbackCtx.hardMix = true;
+            fallbackCtx.minGap = MIX_MIN_GAP;
+            fallbackCtx.mixWindow = buildMixWindow(Date.now());
+            fallbackCtx.mixState = buildMixState(Date.now());
+        }
+        const limited = composeSlate(deduplicated, fallbackMixerOn ? 1 : 8, fallbackCtx).slate;
         const limitedIds = new Set(limited.map(v => v.id));
         
         if (limited.length > 0) {

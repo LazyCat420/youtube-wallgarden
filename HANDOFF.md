@@ -26,8 +26,11 @@ design) shipped; implementation is in `app/app.js`, assets `v76`.
 - **Ledger.** `recordFeedShown` rows gain `cluster`, `sig`, `pos`; `mixWindow`
   is built from the ledger, `buildMixState` carries deficits across batches.
   Local-only (`feedMix` is not in `SYNC_FIELDS`).
-- **Legacy path preserved.** When `state.settings.topicMixerEnabled === false`
-  (or no `clusterOf`), `composeSlate` runs the previous greedy path unchanged.
+- **Flag scope.** `topicMixerEnabled === false` restores the previous greedy
+  slate, 12-card batch, fan-out 3, 8-card fallback and queue cluster caps.
+  Provenance (`minedTopicClass`, side weighting, second-like promotion), the
+  tier-B default and reset demotion are feature-wide and stay active: they
+  fix topic sourcing, not slate composition.
 
 Tests: `npm test` green (new `topic_cluster`, `mix_state`, `topic_mixer`,
 `coldstart_fallback`, `provenance` suites; `feed_latency` and `finance_pack`
