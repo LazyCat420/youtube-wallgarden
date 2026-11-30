@@ -27,6 +27,21 @@ prism-service (`:7777`) was retired: nginx proxies `/agent/` → `:5591`
 - **Manual management** — add/remove channels directly from the popup
 - **Export/Import** your blocklist as JSON
 
+### 🧩 Smart Feed topic mixer
+- **Subject clusters** — near-duplicate topics (token overlap + co-mining from
+  the same liked video) are merged, so "hip hop", "underground hip hop" and
+  "Memphis rap" don't each get their own run.
+- **6-card batches, hard gap 10** — a cluster, channel or topic label can only
+  return after 10 other cards; one video id never repeats.
+- **Cold-start gate** — the first batch renders only once the pool holds 6
+  distinct clusters, and the preload fans out 6 topics instead of 30 videos
+  from one.
+- **Provenance** — side topics mined from a liked title stay low-priority
+  (adjacent, weight ≤ 6) and keep being peppered into discovery; they promote
+  only on a second like or a play/open.
+- **Explore seat** — every batch reserves one slot for a zero-play cluster, so
+  unseen channels are not locked out by the same ~30-channel loop.
+
 ### 🏠 Homepage Cleanup
 | Filter | What it blocks |
 |--------|---------------|

@@ -1,3 +1,50 @@
+# Handoff — Smart Feed topic mixer (clusters, 6-card batches, provenance), 2026-11-30
+
+**The feed no longer spams one subject.** `plan/feed_topic_mixing.md` (audit +
+design) shipped; implementation is in `app/app.js`, assets `v76`.
+
+- **Topic clusters.** `buildTopicClusterIndex()` groups mined/queued phrases by
+  token-set Jaccard >= 0.5 (stopwords/filler stripped) plus co-mining edges
+  (phrases extracted from the same liked video), union-find, persisted as
+  `state.topicClusters` (version 2). Oversized clusters re-run at 0.65 and are
+  flagged; unknown phrases fall back to `solo:<phrase>`.
+- **6-card slate.** `SMART_FEED_BATCH_SIZE = 6`; `composeSlate(pool, n, ctx)`
+  with `hardMix` builds tempered (T=2) capped cluster targets, largest-remainder
+  quotas, a deficit/stride scheduler, earliest legal placement and one explore
+  seat from a zero-play cluster. Hard gaps: **10** for cluster, channel and
+  topic label; video ids never repeat. Relaxation ladder gap 6 -> gap 3 ->
+  adjacent -> fill is logged and counted (`breakdown.relax`,
+  `mixState.relaxations`), and under-fill is last resort.
+- **Cold start.** First render and batch load gate on
+  `distinctClusterCount(pool) >= 6` (`canRenderFirstBatch`). Preload fans out
+  6 topics on an empty pool and includes at least one zero-impression cluster;
+  fallback renders one card per available cluster plus skeletons.
+- **Mined-topic provenance.** `minedTopicClass(phrase, title)` (coverage >= 0.5)
+  marks primary vs side; side topics enter `adjacent` at weight <= 6 and stay
+  in the pool/explore band, promoting only on a second like or a play/open.
+  Remote replay (no title) defaults to primary. Missing tier falls back to "B".
+- **Ledger.** `recordFeedShown` rows gain `cluster`, `sig`, `pos`; `mixWindow`
+  is built from the ledger, `buildMixState` carries deficits across batches.
+  Local-only (`feedMix` is not in `SYNC_FIELDS`).
+- **Legacy path preserved.** When `state.settings.topicMixerEnabled === false`
+  (or no `clusterOf`), `composeSlate` runs the previous greedy path unchanged.
+
+Tests: `npm test` green (new `topic_cluster`, `mix_state`, `topic_mixer`,
+`coldstart_fallback`, `provenance` suites; `feed_latency` and `finance_pack`
+updated for 6-card fan-out and the wider ledger row). `node test/eval_bench.mjs`
+passes: main scorecard coverage 1.0, Gini 0.049, ILD 0.931, era KL 0.011;
+skewed/cold-start/near-synonym/append scenarios min gap 11, max run 1,
+relaxation 0; provenance bench `peat bog survival` -> adjacent weight 6.
+
+Traps: `topicClusterOf` only reads the persisted map, so synthetic tests must
+seed `state.topicClusters` (the bench does). `composeTopicQueue`'s cluster cap
+must use the same key calibration used (stored `cluster` stamp first), or a
+20% cap on a 10-topic queue defers the calibrated majority and randomises the
+first 6. `finance_pack` drip alternation depends on day parity — pin
+`Date.now` in any integration test.
+
+---
+
 # Handoff — Finance-feed measurement (server-side ledger + brainstorm telemetry), 2026-11-21
 
 **Measurement only; no ranking, threshold or prompt change.** The finance-feed
