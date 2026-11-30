@@ -32,7 +32,7 @@ prism-service (`:7777`) was retired: nginx proxies `/agent/` → `:5591`
   the same liked video) are merged, so "hip hop", "underground hip hop" and
   "Memphis rap" don't each get their own run.
 - **6-card batches, hard gap 10** — a cluster, channel or topic label can only
-  return after 10 other cards; one video id never repeats.
+  return after 10 other cards; one video id never repeats while an unseen candidate exists (last resort only when supply is exhausted).
 - **Cold-start gate** — the first batch renders only once the pool holds 6
   distinct clusters, and the preload fans out 6 topics instead of 30 videos
   from one.

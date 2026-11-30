@@ -33,7 +33,7 @@ const mk = (c, over = {}) => ({ id: "v" + seq, title: "title " + (seq++) + " " +
   console.log("✅ canRenderFirstBatch false for 1-5 clusters, true for 6");
 }
 
-// 2. Fallback compose (per-topic, cluster cap 2): one cluster renders <=2, not 8.
+// 2. Fallback compose (per-topic, cluster cap 1): one cluster renders <=1, not 8.
 {
   const { get } = boot();
   const pool = Array.from({ length: 20 }, () => mk("c0"));

@@ -316,7 +316,7 @@ Add scenarios the current bench cannot see:
    cap (today they are 8 distinct labels).
 4. **Rapid append:** 6 batches back-to-back from one pool; assert run length and
    window density across batch boundaries.
-5. **Fallback:** empty pool + one topic; assert cluster cap 2 + skeletons, not 8.
+5. **Fallback:** empty pool + one topic; assert cluster cap 1 + skeletons, not 8.
 6. **Provenance:** a like whose title has a secondary phrase; assert secondary
    topic is adjacent/weight <= 6, not core/12.
 
@@ -352,7 +352,7 @@ New test files: `test/topic_mixer.test.mjs` (selection + ordering),
   <= 1 and <= 2 per cluster per 12 after 200 shown cards.
 
 **Phase 3 — Cold start, fallback, queue, provenance.**
-- 3-cluster cold-start gate; fallback cluster cap 2 + skeletons; queue cluster
+- 6-cluster cold-start gate (6 distinct clusters); fallback cluster cap 1 + skeletons; queue cluster
   caps; provenance rules from §4.6.
 - Acceptance: cold-start bench scenario passes; a synthetic like with a secondary
   title phrase does not mint a core topic; reset keeps the topic but not core

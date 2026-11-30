@@ -12,7 +12,7 @@ design) shipped; implementation is in `app/app.js`, assets `v76`.
   with `hardMix` builds tempered (T=2) capped cluster targets, largest-remainder
   quotas, a deficit/stride scheduler, earliest legal placement and one explore
   seat from a cluster absent from the trailing 30 cards. Hard gaps: **10** for cluster, channel and
-  topic label; video ids never repeat. Relaxation ladder gap 6 -> gap 3 ->
+  topic label; video ids never repeat while an unseen candidate exists (last resort only when supply is exhausted). Relaxation ladder gap 6 -> gap 3 ->
   adjacent -> fill is logged and counted (`breakdown.relax`,
   `mixState.relaxations`), and under-fill is last resort.
 - **Cold start.** First render and batch load gate on

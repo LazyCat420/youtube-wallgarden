@@ -641,6 +641,7 @@ function adaptiveExploreShare(topics, likeCounts) {
  */
 function composeTopicQueue(topics, n) {
     try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
+    const mixerOn = topicMixerOn();
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
@@ -710,10 +711,6 @@ function composeTopicQueue(topics, n) {
         want -= more.length;
     }
 
-    // ── Cluster caps (§4.5) ──
-    // No cluster may take more than 20% of a 30-topic queue. The cap is
-    // water-filled so it stays satisfiable when the pool holds few clusters
-    // (2 clusters x 10 topics => cap 5, calibration order preserved).
     // The cap must use the SAME key calibration used: a topic's stored
     // `cluster` stamp wins; only unstamped topics fall back to the phrase map.
     const clusterKeyOf = (p) => {
@@ -722,11 +719,18 @@ function composeTopicQueue(topics, n) {
         if (t && t.cluster) return t.cluster;
         return topicClusterOf(p);
     };
+    let nClusters = 1;
+    let capQ = Infinity;
+    if (mixerOn) {
+    // ── Cluster caps (§4.5) ──
+    // No cluster may take more than 20% of a 30-topic queue. The cap is
+    // water-filled so it stays satisfiable when the pool holds few clusters
+    // (2 clusters x 10 topics => cap 5, calibration order preserved).
     const allPicked = [...picked.core, ...picked.adjacent, ...picked.explore];
     const clusterCount = {};
     allPicked.forEach(p => { const cl = clusterKeyOf(p); clusterCount[cl] = (clusterCount[cl] || 0) + 1; });
-    const nClusters = Math.max(1, new Set(allPicked.map(p => clusterKeyOf(p))).size);
-    const capQ = Math.max(Math.ceil(size * 0.2), Math.ceil(size / nClusters));
+    nClusters = Math.max(1, new Set(allPicked.map(p => clusterKeyOf(p))).size);
+    capQ = Math.max(Math.ceil(size * 0.2), Math.ceil(size / nClusters));
     const deferred = []; // { p, role } so short-supply re-adds keep their band
     ["core", "adjacent", "explore"].forEach(role => {
         const list = picked[role];
@@ -759,6 +763,7 @@ function composeTopicQueue(topics, n) {
     // Genuinely short supply: put back only the slots still unfilled (freed),
     // not every deferred topic — refills already consumed some of them.
     if (freed > 0) deferred.slice(0, freed).forEach(({ p, role }) => picked[role].push(p));
+    }
 
     // Interleave so explore is spread through the slate, not clumped at the end.
     const out = [];
@@ -769,7 +774,7 @@ function composeTopicQueue(topics, n) {
     // No two consecutive topics from one cluster. Skipped when the queue only
     // spans two clusters: strict alternation would destroy the calibrated
     // core order the like-share allocation produced.
-    if (nClusters >= 3) {
+    if (mixerOn && nClusters >= 3) {
         for (let i = 1; i < out.length; i++) {
             if (clusterKeyOf(out[i]) !== clusterKeyOf(out[i - 1])) continue;
             for (let j = i + 1; j < out.length; j++) {
@@ -12794,12 +12799,15 @@ async function loadNextSmartFeedBatch() {
         const videos = await fetchVideosForTopic(topic);
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
         const deduplicated = videos.filter(v => !existingIds.has(v.id));
-        // Empty-pool fallback: one topic's fetch is one cluster. Render ONE
-        // card from it (no adjacent repeat, no recently shown video) and let
-        // the preloader fetch other clusters for the next batch.
+        // Empty-pool fallback: with the mixer on, one topic's fetch is one
+        // cluster, so render ONE card (no adjacent repeat, no recently shown
+        // video) and let the preloader fetch other clusters. Flag off keeps
+        // the legacy 8-card fallback.
+        const fallbackMixerOn = topicMixerOn();
         const fallbackShown = buildRecentShownVideoIds(Date.now()).ids;
-        const limited = composeSlate(deduplicated, 1, {
-            targetEra: deriveEraPrior(), caps: { channel: 2, topic: Infinity, cluster: 1 },
+        const limited = composeSlate(deduplicated, fallbackMixerOn ? 1 : 8, {
+            targetEra: deriveEraPrior(),
+            caps: { channel: 2, topic: Infinity, cluster: fallbackMixerOn ? 1 : 2 },
             exploreSlots: 0, clusterOf: topicClusterOf, shownIds: fallbackShown
         }).slate;
         const limitedIds = new Set(limited.map(v => v.id));
