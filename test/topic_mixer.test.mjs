@@ -199,4 +199,18 @@ console.log("Running Topic Mixer Tests...\n");
   console.log("✅ cluster map revalidates at batch boundary");
 }
 
+
+// 11. Last-resort fill prefers an unseen candidate that clears the sig gap.
+{
+  const pool = [];
+  for (let i = 0; i < 10; i++) pool.push(mk("c0", { title: "Repeated Title" }));
+  pool.push(mk("c0", { title: "Different Subject Entirely" }));
+  const win = [{ id: "old", topic: "c0 t", cluster: "c0", channel: "ch", sig: sigOf("Repeated Title"), pos: 0 }];
+  const ms = newState();
+  const ctx = { now, targetEra: eq, hardMix: true, clusterOf, mixWindow: win, mixState: ms, minGap: 10 };
+  const { slate } = plain(composeSlate(pool, 6, ctx));
+  assert.strictEqual(slate[0].title, "Different Subject Entirely", "sig-clear candidate wins before a repeated title");
+  console.log("✅ last-resort fill honors the title-signature gap");
+}
+
 console.log("\nAll topic mixer tests passed.");

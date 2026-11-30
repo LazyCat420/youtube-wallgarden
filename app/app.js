@@ -10901,15 +10901,23 @@ function composeHardSlate(cand, n, o) {
                 // first; legal() already rejects priorIds (recently shown).
                 relaxed = bestIn(clusterList, pos, 0, true);
                 if (!relaxed) {
-                    // Genuine last resort: allow a recently shown video only
-                    // when no unseen candidate exists in the whole pool.
-                    let best = null, bestScore = -Infinity;
-                    cand.forEach(c => {
-                        if (used.has(c.i) || (c.id && windowIds.has(c.id))) return;
-                        const sc = itemScore(c);
-                        if (sc > bestScore) { bestScore = sc; best = c; }
-                    });
-                    relaxed = best;
+                    // Genuine last resort. Prefer an unseen candidate that
+                    // still clears the 50-position title-signature gap; only
+                    // when no such candidate exists allow a near-identical
+                    // title, and only then allow a recently shown video.
+                    const sigLegal = (c) => !lastSig.has(c.sig) || pos - lastSig.get(c.sig) - 1 >= MIX_SIG_GAP;
+                    const scan = (allowSigRepeat, allowPrior) => {
+                        let best = null, bestScore = -Infinity;
+                        cand.forEach(c => {
+                            if (used.has(c.i) || (c.id && windowIds.has(c.id))) return;
+                            if (!allowPrior && c.id && priorIds && priorIds.has(c.id)) return;
+                            if (!allowSigRepeat && !sigLegal(c)) return;
+                            const sc = itemScore(c);
+                            if (sc > bestScore) { bestScore = sc; best = c; }
+                        });
+                        return best;
+                    };
+                    relaxed = scan(false, false) || scan(true, false) || scan(true, true);
                 }
             }
             if (relaxed) { step = s; break; }
