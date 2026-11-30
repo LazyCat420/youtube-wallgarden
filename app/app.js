@@ -391,9 +391,11 @@ function minedTopicClass(phrase, title) {
     if (!topic.length) return "primary";
     const raw = String(title || "");
     if (!raw.trim()) return "primary";
-    const head = raw.split(/[-–—|:•·]/)[0];
+    // Split only on delimiters that are actual separators, not intra-word
+    // hyphens ("Lo-Fi" must not become head "Lo").
+    const head = raw.split(/\s[-–—|:•·]\s|[-–—|:•·]\s|\s[-–—|:•·]|[|:•·]/)[0];
     let headTokens = clusterTokens(head);
-    if (!headTokens.length) headTokens = clusterTokens(raw);
+    if (headTokens.length < 2) headTokens = clusterTokens(raw);
     if (!headTokens.length) return "primary";
     const set = new Set(headTokens);
     const covered = new Set(topic.filter(t => set.has(t))).size;
@@ -582,10 +584,7 @@ function buildTopicClusterIndex() {
 function topicClusterOf(phrase) {
     const k = normalizeTopic(phrase);
     if (!k) return "solo:";
-    if (!state.topicClusters || state.topicClusters.version !== TOPIC_CLUSTER_VERSION ||
-        state.topicClusters.signature !== topicClusterSignature()) {
-        ensureTopicClusterIndex();
-    }
+    if (!state.topicClusters || state.topicClusters.version !== TOPIC_CLUSTER_VERSION) ensureTopicClusterIndex();
     const id = state.topicClusters && state.topicClusters.byTopic[k];
     return id || ("solo:" + k);
 }
@@ -641,6 +640,7 @@ function adaptiveExploreShare(topics, likeCounts) {
  * the weighted sampler and the ledger/like reads.
  */
 function composeTopicQueue(topics, n) {
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
@@ -5124,6 +5124,7 @@ const FEED_COMPOSE_MODE = "slate";
 
 function recordFeedShown(videos, mode) {
     if (!state.feedMix || !Array.isArray(state.feedMix.shown)) state.feedMix = { shown: [] };
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     const now = Date.now();
     const shown = state.feedMix.shown;
     // Positions are the stream clock the gap checks read. Derive from the
@@ -9914,6 +9915,21 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
           state.cache.videos[videoId].title) || "");
     const acceptedClasses = {};
 
+    // Distinct liked videos carrying a phrase, excluding the video being mined.
+    // likeCounts is decayed weight; promotion needs "2 liked videos", so count
+    // videos instead, then add the current like (which is not written yet).
+    const likedVideoCountForPhrase = (phrase, excludeId) => {
+        let n = 0;
+        Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
+            if (id === excludeId || !st || st.r !== 5) return;
+            const labels = new Set();
+            ((st.v && st.v.matchedTopics) || []).forEach(t => labels.add(normalizeTopic(t)));
+            (((state.minedVideos || {})[id] || {}).topics || []).forEach(t => labels.add(normalizeTopic(t)));
+            if (labels.has(phrase)) n += 1;
+        });
+        return n;
+    };
+
     ratedTopics.forEach(rt => {
         const raw = (typeof rt === "string") ? { topic: rt } : (rt || {});
         const phrase = normalizeTopic(raw.topic);
@@ -9923,7 +9939,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         // Provenance: a side mention of a liked title enters as a low-priority
         // adjacent topic unless evidence (>=2 liked videos, a play or an open)
         // promotes it. The phrase stays in the pool and explore band.
-        const evidence = (likeCounts[phrase] || 0) >= 2 ||
+        const evidence = (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2 ||
             topicSignalTotal(phrase, "play") > 0 || topicSignalTotal(phrase, "open") > 0;
         const cls = raw.class || minedTopicClass(phrase, title);
         let primary = cls === "primary" || evidence;
@@ -10020,6 +10036,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
     // browser can replay the extraction at the right weight and provenance
     // instead of forcing tier B / primary.
     state.minedVideos[videoId] = { t: Date.now(), topics: acceptedLabels, tiers: acceptedTiers, classes: acceptedClasses };
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
 
     if (!quiet && acceptedLabels.length > 0) {
         debug(`[Mining] ${videoId}: ${acceptedLabels.join(", ")}`);
@@ -11146,6 +11163,7 @@ function topicMixerOn() {
 const MIX_RELAX_STEPS = ["gap6", "gap3", "adjacent", "fill"];
 
 function buildMixWindow(now) {
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     const rows = (state.feedMix && Array.isArray(state.feedMix.shown)) ? state.feedMix.shown : [];
     const start = Math.max(0, rows.length - MIX_WINDOW_SIZE);
     const out = [];
@@ -11190,6 +11208,7 @@ function buildMixState(now) {
 
 /** Distinct subject clusters in a candidate pool. */
 function distinctClusterCount(pool) {
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     return new Set((pool || []).map(v => topicClusterOf(v && (v._topic || v.discoveryTopic || "")))).size;
 }
 
@@ -11267,6 +11286,7 @@ window.wgMixReport = function () {
 };
 
 function buildSlateCtx() {
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     const now = Date.now();
     const likedChannels = new Set(getLikedChannelAffinity().keys());
     const shownInfo = buildRecentShownVideoIds(now);
@@ -12462,6 +12482,7 @@ async function fillSmartFeedPreloadBuffer() {
     // legacy shift-the-queue selection, no cluster round.
     const queue = state.smartFeedTopicsQueue.slice();
     const topicsToFetch = [];
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     if (mixerOn) {
         const clusterImpressions = new Map();
         Object.keys(state.topicSignals || {}).forEach(k => {
@@ -12564,7 +12585,7 @@ async function fillSmartFeedPreloadBuffer() {
                     if (limitedVideos.length && state.currentView === "smart-feed" &&
                         state.smartFeedVideos.length === 0 && !state.smartFeedLoading &&
                         distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&
-                        canRenderFirstBatch(state.smartFeedSuggestionPool)) {
+                        (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) {
                         loadNextSmartFeedBatch();
                     }
                 } else {

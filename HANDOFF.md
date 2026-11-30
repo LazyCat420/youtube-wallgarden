@@ -11,7 +11,7 @@ design) shipped; implementation is in `app/app.js`, assets `v76`.
 - **6-card slate.** `SMART_FEED_BATCH_SIZE = 6`; `composeSlate(pool, n, ctx)`
   with `hardMix` builds tempered (T=2) capped cluster targets, largest-remainder
   quotas, a deficit/stride scheduler, earliest legal placement and one explore
-  seat from a zero-play cluster. Hard gaps: **10** for cluster, channel and
+  seat from a cluster absent from the trailing 30 cards. Hard gaps: **10** for cluster, channel and
   topic label; video ids never repeat. Relaxation ladder gap 6 -> gap 3 ->
   adjacent -> fill is logged and counted (`breakdown.relax`,
   `mixState.relaxations`), and under-fill is last resort.
@@ -36,8 +36,11 @@ passes: main scorecard coverage 1.0, Gini 0.049, ILD 0.931, era KL 0.011;
 skewed/cold-start/near-synonym/append scenarios min gap 11, max run 1,
 relaxation 0; provenance bench `peat bog survival` -> adjacent weight 6.
 
-Traps: `topicClusterOf` only reads the persisted map, so synthetic tests must
-seed `state.topicClusters` (the bench does). `composeTopicQueue`'s cluster cap
+Traps: the cluster map is validated by node signature at batch boundaries
+(`buildSlateCtx`, preload round, ledger write, mining) and rebuilt when topics,
+mined videos or the pool change — synthetic tests must seed `state.topics` /
+`state.minedVideos`, not a hand-written `state.topicClusters`, or call
+`ensureTopicClusterIndex()` after mutating. `composeTopicQueue`'s cluster cap
 must use the same key calibration used (stored `cluster` stamp first), or a
 20% cap on a 10-topic queue defers the calibrated majority and randomises the
 first 6. `finance_pack` drip alternation depends on day parity — pin

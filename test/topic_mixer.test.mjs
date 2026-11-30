@@ -193,10 +193,10 @@ console.log("Running Topic Mixer Tests...\n");
   g("buildTopicClusterIndex")();
   const before = g("topicClusterSignature")();
   state.topics.push({ phrase: "fresh topic node", weight: 4 });
-  g("topicClusterOf")("fresh topic node");
+  g("ensureTopicClusterIndex")();
   assert.notStrictEqual(g("topicClusterSignature")(), before, "signature reflects the new node");
   assert.strictEqual(state.topicClusters.signature, g("topicClusterSignature")(), "map rebuilt to the new signature");
-  console.log("✅ cluster map revalidates on topic changes");
+  console.log("✅ cluster map revalidates at batch boundary");
 }
 
 console.log("\nAll topic mixer tests passed.");

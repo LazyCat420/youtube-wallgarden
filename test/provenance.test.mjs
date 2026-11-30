@@ -14,7 +14,8 @@ console.log("Running Provenance Tests...\n");
   const cls = get("minedTopicClass");
   assert.strictEqual(cls("traditional hide tanning", TITLE), "primary");
   assert.strictEqual(cls("peat bog survival", TITLE), "side");
-  console.log("✅ minedTopicClass: primary vs side");
+  assert.strictEqual(cls("lo-fi hip hop", "Lo-Fi Hip Hop Beats"), "primary", "intra-word hyphens are not title separators");
+  console.log("✅ minedTopicClass: primary vs side, hyphenated titles");
 }
 
 const setupLike = (b, id, title) => {
@@ -41,12 +42,12 @@ const setupLike = (b, id, title) => {
 {
   const b = boot();
   setupLike(b, "MdMHIwh_Lss", TITLE);
-  b.get("applyMinedTopics")("MdMHIwh_Lss", [{ topic: "peat bog survival", tier: "A" }]);
-  b.state.minedVideos.MdMHIwh_Lss = { t: now, topics: ["peat bog survival"], tiers: { "peat bog survival": "A" } };
-  const T2 = "Peat Bog Survival Skills of the Old Highlands";
+  b.get("applyMinedTopics")("MdMHIwh_Lss", [{ topic: "traditional hide tanning", tier: "A" }, { topic: "peat bog survival", tier: "A" }]);
+  const T2 = "Hide Tanning in the Old Highlands";
   setupLike(b, "v2", T2);
-  b.state.minedVideos.v2 = { t: now, topics: ["peat bog survival"], tiers: { "peat bog survival": "A" } };
-  b.get("applyMinedTopics")("v2", [{ topic: "peat bog survival", tier: "A" }]);
+  // No pre-populated minedVideos.v2: the promotion must count the current
+  // like against the first liked video's mined phrase.
+  b.get("applyMinedTopics")("v2", [{ topic: "traditional hide tanning", tier: "A" }, { topic: "peat bog survival", tier: "A" }]);
   const peat = b.state.topics.find(t => t.phrase === "peat bog survival");
   assert.strictEqual(peat.role, "core", "2 liked videos promote");
   assert.ok(peat.weight >= 10, "promoted weight " + peat.weight);

@@ -39,7 +39,7 @@ prism-service (`:7777`) was retired: nginx proxies `/agent/` → `:5591`
 - **Provenance** — side topics mined from a liked title stay low-priority
   (adjacent, weight ≤ 6) and keep being peppered into discovery; they promote
   only on a second like or a play/open.
-- **Explore seat** — every batch reserves one slot for a zero-play cluster, so
+- **Explore seat** — every batch reserves one slot for a cluster not shown in the trailing 30 cards, so
   unseen channels are not locked out by the same ~30-channel loop.
 
 ### 🏠 Homepage Cleanup
