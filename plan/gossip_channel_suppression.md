@@ -208,9 +208,9 @@ a semantic classifier only for ambiguous channels.
 
 1. Offline benchmark: `test/gossip_gate_bench.mjs` prints precision, recall,
    false-positive list.
-2. Live A/B for 3 days behind `gossipChannelGate`: gossip-channel impressions,
+2. Live A/B for 3 days by reverting the gate commit (no runtime flag): gossip-channel impressions,
    user block rate, play rate, and `wgFeedMix()` must not regress.
-3. Default ON only after benchmark + live smoke; keep flag for rollback.
+3. Default ON only after benchmark + live smoke; revert the commit for rollback.
 
 ## 5. Data contracts
 
@@ -273,7 +273,7 @@ before landing.
 | Learn from blocks | D4 | 3 | learned-signature test |
 | Cross-browser | D5 | 3 | sync pytest + merge test |
 | Cheap | D2, D6 | 1, 4 | cache/route tests |
-| Reversible | D7 | 5 | flag-off test |
+| Reversible | D7 | 5 | commit-revert restores exact-channel block path |
 
 ## 10. Probe results (2026-11-30, throwaway scripts in `/tmp`, no repo code changed)
 

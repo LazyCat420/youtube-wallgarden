@@ -583,6 +583,40 @@ console.log("Running Channel Gossip Gate Tests...\n");
     console.log("✅ cached profile keeps titles and durations aligned");
 }
 
+// 8h. Re-block/re-negative timestamps outrun tombstones and revocations;
+// duplicate titles cannot add a second duration.
+{
+    resetState();
+    state.blockedChannelTombstones = {
+        UCtmz: { name: "TMZ", id: "UCtmz", t: now + 1000 },
+        tmz: { name: "TMZ", id: "UCtmz", t: now + 1000 },
+        Ucold: { name: "Cold", id: "Ucold", t: now + 500 },
+    };
+    state.blockedChannels = [{ name: "TMZ", id: "", t: 0 }];
+    saveBlocked();
+    assert(state.blockedChannels[0].t > now + 1000, "re-block stamp outruns the tombstone");
+    assert.strictEqual(state.blockedChannelTombstones.UCtmz, undefined, "name-only re-block retires the ID tombstone");
+    assert.strictEqual(state.blockedChannelTombstones.tmz, undefined, "name-only re-block retires the name tombstone");
+    assert(state.blockedChannelTombstones.Ucold, "unrelated tombstone kept");
+
+    resetState();
+    state.channelNegatives = {
+        UCtmz: { tokens: ["tmz", "drama"], t: now + 5000, revoked: true, channelName: "TMZ", channelId: "UCtmz" },
+    };
+    recordChannelNegative("TMZ", "UCtmz", "block", ["TMZ drama"]);
+    assert(state.channelNegatives.UCtmz.t > now + 5000, "re-negative stamp outruns the revocation");
+    assert.strictEqual(state.channelNegatives.UCtmz.revoked, undefined, "re-negative replaces the revoked signature");
+
+    resetState();
+    const dup = plain(buildChannelProfiles([
+        { id: "d1", title: "Same", channelName: "Dup", channelId: "UCdup", duration: 700 },
+        { id: "d2", title: "Same", channelName: "Dup", channelId: "UCdup", duration: 900 },
+    ])).UCdup;
+    assert.deepStrictEqual(dup.titles, ["Same"], "duplicate title deduped");
+    assert.deepStrictEqual(dup.durations, [700], "duplicate title adds no duration");
+    console.log("✅ re-block/re-negative timestamps monotonic; duplicate titles stay duration-aligned");
+}
+
 // 9. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
 // mixed channels abstain.
 {

@@ -2214,11 +2214,26 @@ function saveBlocked() {
     let tombsChanged = false;
     state.blockedChannels.forEach(bc => {
         if (!bc) return;
-        bc.t = bc.t || now;
         const key = blockedChannelKey(bc);
         const nameKey = String(bc.name || "").trim().toLowerCase();
-        [key, nameKey].filter(Boolean).forEach(k => {
-            if (tombs[k] && (tombs[k].t || 0) <= bc.t) { delete tombs[k]; tombsChanged = true; }
+        if (!bc.t) {
+            // A re-block must outrun any matching unblock tombstone so the
+            // LWW merge cannot resurrect the old tombstone over this block.
+            let t = now;
+            Object.entries(tombs).forEach(([k, tomb]) => {
+                if (!tomb) return;
+                const tombName = String(tomb.name || "").trim().toLowerCase();
+                const matches = k === key || k === nameKey || (nameKey && tombName === nameKey);
+                if (matches && (tomb.t || 0) >= t) t = (tomb.t || 0) + 1;
+            });
+            bc.t = t;
+        }
+        Object.keys(tombs).forEach(k => {
+            const tomb = tombs[k];
+            if (!tomb) return;
+            const tombName = String(tomb.name || "").trim().toLowerCase();
+            const matches = k === key || k === nameKey || (nameKey && tombName === nameKey);
+            if (matches && (tomb.t || 0) <= bc.t) { delete tombs[k]; tombsChanged = true; }
         });
     });
     persistField("blocked_channels", state.blockedChannels);
@@ -4314,7 +4329,8 @@ function deleteProfile(profileName) {
         "discovered_channels", "smart_feed_pool", "liked_topics",
         "disliked_topics", "burned_queries", "playlists", "liked_videos",
         "news_ratings", "queue", "ontology_graph",
-        "mined_videos", "taste_profile", "grounding_verdicts", "pool_version"
+        "mined_videos", "taste_profile", "grounding_verdicts", "pool_version",
+        "channel_profiles", "channel_negatives", "blocked_channel_tombstones"
     ];
     keysToRemove.forEach(k => {
         localStorage.removeItem(`wallgarden_${profileName}_${k}`);
@@ -8933,7 +8949,7 @@ const WG_NON_MUSIC_PREFIX_RE = /\b(how\s+to|how\s+|what\s+is|why\s+|slipcasting|
 // ── Gossip-channel gate (plan/gossip_channel_suppression.md, Steps 1-3) ──
 // Gossip is a channel FORMAT, not a topic: the gate scores a channel from its
 // name + recent titles + durations and drops the channel, never the topic.
-const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(down|his\s+|her\s+|their\s+)?silence|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside)\b/i;
+const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(?:down|(?:his\s+|her\s+|their\s+)?silence)|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside)\b/i;
 // Explicit gossip brands may drop with a small sample. Generic format words
 // ("news", "podcast", "clips", ...) are not gossip name evidence; every other
 // channel must pass the sample-size and title-hit-rate guards, so
@@ -8977,9 +8993,12 @@ function buildChannelProfiles(videos) {
         if (!p.name && v.channelName) p.name = v.channelName;
         if (!p.channelId && v.channelId) p.channelId = v.channelId;
         const title = String(v.title || "").trim();
-        if (title && p.titles.length < 10 && !p.titles.includes(title)) p.titles.push(title);
         const dur = v.duration === null || v.duration === undefined || v.duration === "" ? NaN : Number(v.duration);
-        if (Number.isFinite(dur) && p.durations.length < 10) p.durations.push(dur);
+        if (title && p.titles.length < 10 && !p.titles.includes(title)) {
+            p.titles.push(title);
+            // Keep durations index-aligned with titles; consumers ignore nulls.
+            p.durations.push(Number.isFinite(dur) ? dur : null);
+        }
         const subsRaw = v.channelSubs !== undefined && v.channelSubs !== null ? v.channelSubs : v.subs;
         const subs = subsRaw === null || subsRaw === undefined ? NaN : Number(subsRaw);
         if (Number.isFinite(subs) && (p.subs === null || subs > p.subs)) p.subs = subs;
@@ -8999,7 +9018,7 @@ function buildChannelProfiles(videos) {
             if (p.titles.length >= 10 || !title || p.titles.includes(title)) return;
             p.titles.push(title);
             const d = cachedDurations[idx];
-            if (typeof d === "number" && Number.isFinite(d) && p.durations.length < 10) p.durations.push(d);
+            p.durations.push(typeof d === "number" && Number.isFinite(d) ? d : null);
         });
         if (p.subs === null && Number.isFinite(Number(cached.subs)) && cached.subs !== null) p.subs = Number(cached.subs);
         if (cached.verified === true) p.verified = true;
@@ -9201,9 +9220,17 @@ function recordChannelNegative(channelName, channelId, reason, titles) {
     const key = channelId || name.toLowerCase();
     if (!key) return;
     if (!state.channelNegatives) state.channelNegatives = {};
+    const nameKey = name.toLowerCase();
+    let prevT = 0;
+    Object.entries(state.channelNegatives).forEach(([k, sig]) => {
+        if (!sig) return;
+        const matches = k === key || (channelId && sig.channelId === channelId)
+            || (nameKey && (k === nameKey || String(sig.channelName || "").trim().toLowerCase() === nameKey));
+        if (matches) prevT = Math.max(prevT, sig.t || 0);
+    });
     state.channelNegatives[key] = {
         tokens: channelNegativeTokens(name, titles || []),
-        t: Date.now(),
+        t: Math.max(Date.now(), prevT + 1),
         source: reason || "block",
         channelName: name,
         channelId: channelId || ""
