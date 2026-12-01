@@ -148,7 +148,11 @@ function buildSyncFields(ev) {
             return { queue: { [id]: { p: 0, t, v } } };
         case "BLOCK_CHANNEL": {
             if (!ev.channelName && !ev.channelId) return null;
-            const key = String(ev.channelId || ev.channelName).trim().toLowerCase();
+            // Same key rule as app.js blockedChannelKey(): a channel id is
+            // case-sensitive, only a name-only fallback is lowercased.
+            const key = ev.channelId
+                ? String(ev.channelId).trim()
+                : String(ev.channelName).trim().toLowerCase();
             return {
                 blocked_channels: {
                     [key]: {

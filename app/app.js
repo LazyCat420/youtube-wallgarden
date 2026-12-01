@@ -3226,10 +3226,20 @@ function _wgApplyRemoteFields(fields) {
             let tombsChanged = false;
             Object.entries(fields.blocked_channels).forEach(([key, rec]) => {
                 if (!rec || typeof rec.t !== "number") return;
-                const idx = state.blockedChannels.findIndex(bc => blockedChannelKey(bc) === key);
+                // Match by key, channel id, or name: older clients sent a
+                // lowercased id as the key, which must still cancel the same
+                // channel instead of creating a duplicate block.
+                const sameChannel = bc => blockedChannelKey(bc) === key
+                    || (rec.id && bc.id === rec.id)
+                    || (!rec.id && rec.name && bc.name
+                        && String(bc.name).trim().toLowerCase() === String(rec.name).trim().toLowerCase());
+                const idx = state.blockedChannels.findIndex(sameChannel);
                 const local = idx >= 0 ? state.blockedChannels[idx] : null;
+                const tombKeys = rec.id && rec.id !== key ? [key, rec.id] : [key];
+                const tomb = tombKeys.map(k => tombs[k]).filter(Boolean)
+                    .sort((a, b) => (b.t || 0) - (a.t || 0))[0] || null;
                 if (rec.blocked === true) {
-                    if (tombs[key] && (tombs[key].t || 0) >= rec.t) return;
+                    if (tomb && (tomb.t || 0) >= rec.t) return;
                     let learned = false;
                     if (local) {
                         if ((local.t || 0) < rec.t) { local.t = rec.t; blockedChanged = true; learned = true; }
@@ -3238,19 +3248,23 @@ function _wgApplyRemoteFields(fields) {
                         blockedChanged = true;
                         learned = true;
                     }
-                    if (tombs[key]) { delete tombs[key]; tombsChanged = true; }
+                    tombKeys.forEach(k => {
+                        if (tombs[k] && (tombs[k].t || 0) <= rec.t) { delete tombs[k]; tombsChanged = true; }
+                    });
                     // A block pulled from another device teaches the gate too.
                     if (learned) recordChannelNegative(rec.name || rec.id || key, rec.id || "", "block", []);
                 } else if (rec.blocked === false) {
                     if (local && (local.t || 0) >= rec.t) return;
                     if (local) {
-                        state.blockedChannels = state.blockedChannels.filter(bc => blockedChannelKey(bc) !== key);
+                        state.blockedChannels = state.blockedChannels.filter(bc => !sameChannel(bc));
                         blockedChanged = true;
                     }
-                    if (!tombs[key] || (tombs[key].t || 0) < rec.t) {
-                        tombs[key] = { name: rec.name || "", id: rec.id || "", t: rec.t };
-                        tombsChanged = true;
-                    }
+                    tombKeys.forEach(k => {
+                        if (!tombs[k] || (tombs[k].t || 0) < rec.t) {
+                            tombs[k] = { name: rec.name || "", id: rec.id || "", t: rec.t };
+                            tombsChanged = true;
+                        }
+                    });
                 }
             });
             if (blockedChanged) {

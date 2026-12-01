@@ -19,6 +19,9 @@ const isMusicDiscoveryTopic = get("isMusicDiscoveryTopic");
 const recordChannelNegative = get("recordChannelNegative");
 const isChannelGossipSimilar = get("isChannelGossipSimilar");
 const gate = get("gateAndRankDiscoveryVideos");
+const applyRemote = get("_wgApplyRemoteFields");
+const syncSnapshot = get("_wgSyncSnapshot");
+const blockedSyncMap = get("blockedChannelSyncMap");
 const policyFor = get("getTopicPolicy");
 const invalidateLiked = get("invalidateLikedChannelCache");
 const flush = ctx.window.wgFlushFeedCandidates;
@@ -301,7 +304,35 @@ console.log("Running Channel Gossip Gate Tests...\n");
     console.log("✅ learned negative: similar unseen channel rejected, liked/- Topic tokens kept");
 }
 
-// 8. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
+// 8. Remote sync: an older lowercased-id key still cancels the same channel,
+// a newer tombstone cannot be resurrected, and a newer block clears it.
+{
+    resetState();
+    state.blockedChannels = [{ name: "TMZ", id: "UCtmz", t: 100 }];
+    state.blockedChannelTombstones = {};
+    applyRemote({ blocked_channels: { uctmz: { name: "TMZ", id: "UCtmz", t: 50, blocked: true } } });
+    assert.strictEqual(state.blockedChannels.length, 1, "legacy lowercased key does not duplicate the block");
+    assert.strictEqual(state.blockedChannels[0].t, 100, "older remote block does not lower the timestamp");
+
+    applyRemote({ blocked_channels: { uctmz: { name: "TMZ", id: "UCtmz", t: 200, blocked: false } } });
+    assert.strictEqual(state.blockedChannels.length, 0, "newer tombstone removes the block");
+    assert.strictEqual(state.blockedChannelTombstones.UCtmz.t, 200, "tombstone keyed by channel id");
+
+    applyRemote({ blocked_channels: { uctmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
+    assert.strictEqual(state.blockedChannels.length, 0, "stale block cannot resurrect a tombstoned channel");
+
+    applyRemote({ blocked_channels: { uctmz: { name: "TMZ", id: "UCtmz", t: 300, blocked: true } } });
+    assert.strictEqual(state.blockedChannels.length, 1, "newer block wins");
+    assert.strictEqual(state.blockedChannels[0].id, "UCtmz");
+    assert.strictEqual(state.blockedChannelTombstones.UCtmz, undefined, "newer block retires the tombstone");
+
+    const snap = syncSnapshot();
+    assert.deepStrictEqual(plain(blockedSyncMap()), plain(snap.blocked_channels), "snapshot carries the same map");
+    assert.strictEqual(snap.blocked_channels.UCtmz.blocked, true);
+    console.log("✅ remote sync: legacy key match, tombstone, stale resurrection blocked, newer block wins");
+}
+
+// 9. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
 // mixed channels abstain.
 {
     resetState();
