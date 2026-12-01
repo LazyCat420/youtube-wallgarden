@@ -61,7 +61,14 @@ async function fetchGoogleApiKey() {
 let state = {
     channels: [],
     topics: [],
-    blockedChannels: [], // Array of { name: string, id: string }
+    blockedChannels: [], // Array of { name: string, id: string, t?: number }
+    // Unblock tombstones keyed like blockedChannelSyncMap, so a sync pull
+    // cannot resurrect a channel the user unblocked: key -> { name, id, t }.
+    blockedChannelTombstones: {},
+    // Gossip-channel gate: per-channel evidence cache (30-day TTL) and learned
+    // negative signatures from blocks. Both keyed by channelId || lower(name).
+    channelProfiles: {},
+    channelNegatives: {},
     avoidedVideos: {}, // Map of videoId -> { t: timestamp, channelName: string, reason: string }
     musicFeedVideos: [],
     musicFeedLoading: false,
@@ -1945,6 +1952,17 @@ function loadState() {
         state.channelStats = JSON.parse(getStoredItem("channel_stats") || "{}");
     } catch (e) { state.channelStats = null; }
     if (!state.channelStats || typeof state.channelStats !== "object") state.channelStats = {};
+    // Gossip-channel gate: cached channel profiles, learned negative
+    // signatures, and unblock tombstones (all synced LWW by `t`).
+    const parseObjectField = (key) => {
+        try {
+            const parsed = JSON.parse(getStoredItem(key) || "{}");
+            return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+        } catch (e) { return {}; }
+    };
+    state.channelProfiles = parseObjectField("channel_profiles");
+    state.channelNegatives = parseObjectField("channel_negatives");
+    state.blockedChannelTombstones = parseObjectField("blocked_channel_tombstones");
     state.brainstormTopics = rawBrainstorm ? JSON.parse(rawBrainstorm) : [];
     state.videoRatings = rawVideoRatings ? JSON.parse(rawVideoRatings) : {};
     const rawRatingStates = getStoredItem("rating_states");
@@ -2189,8 +2207,62 @@ function persistField(key, value) {
 function saveSettings() { persistField("settings", state.settings); }
 
 function saveBlocked() {
+    // Every entry carries `t` so the sync merge is LWW; a (re)block newer
+    // than an unblock tombstone retires that tombstone.
+    const now = Date.now();
+    const tombs = state.blockedChannelTombstones || (state.blockedChannelTombstones = {});
+    let tombsChanged = false;
+    state.blockedChannels.forEach(bc => {
+        if (!bc) return;
+        bc.t = bc.t || now;
+        const key = blockedChannelKey(bc);
+        if (key && tombs[key] && (tombs[key].t || 0) <= bc.t) { delete tombs[key]; tombsChanged = true; }
+    });
     persistField("blocked_channels", state.blockedChannels);
-    document.getElementById("blocked-count").textContent = state.blockedChannels.length;
+    if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
+    const countEl = typeof document !== "undefined" && document.getElementById("blocked-count");
+    if (countEl) countEl.textContent = state.blockedChannels.length;
+    schedulePushRemoteState();
+}
+
+/** Sync key of a blocked-channel entry: channelId, else lowercased name. */
+function blockedChannelKey(bc) {
+    return (bc && (bc.id || String(bc.name || "").trim().toLowerCase())) || "";
+}
+
+/**
+ * Unblock one entry (already removed from state.blockedChannels by the
+ * caller): leave a tombstone so a sync pull cannot resurrect it, and revoke
+ * the negative signature the block taught the gossip gate.
+ */
+function tombstoneBlockedChannel(bc) {
+    const key = blockedChannelKey(bc);
+    if (!key) return;
+    const now = Date.now();
+    if (!state.blockedChannelTombstones) state.blockedChannelTombstones = {};
+    state.blockedChannelTombstones[key] = { name: bc.name || "", id: bc.id || "", t: Math.max(now, (bc.t || 0) + 1) };
+    persistField("blocked_channel_tombstones", state.blockedChannelTombstones);
+    const sig = state.channelNegatives && state.channelNegatives[key];
+    if (sig && !sig.revoked) {
+        state.channelNegatives[key] = { ...sig, revoked: true, t: now };
+        persistField("channel_negatives", state.channelNegatives);
+    }
+}
+
+/** Sync form of the blocklist plus unblock tombstones, keyed by blockedChannelKey. */
+function blockedChannelSyncMap() {
+    const out = {};
+    Object.entries(state.blockedChannelTombstones || {}).forEach(([key, tomb]) => {
+        if (tomb && typeof tomb.t === "number") out[key] = { name: tomb.name || "", id: tomb.id || "", t: tomb.t, blocked: false };
+    });
+    (state.blockedChannels || []).forEach(bc => {
+        const key = blockedChannelKey(bc);
+        if (!key) return;
+        const t = bc.t || 0;
+        if (out[key] && out[key].t > t) return;
+        out[key] = { name: bc.name || "", id: bc.id || "", t, blocked: true };
+    });
+    return out;
 }
 
 // Save helpers
@@ -2980,6 +3052,9 @@ function _wgSyncSnapshot() {
         topicSignals: state.topicSignals || {},
         avoided: state.avoidedVideos || {},
         rejectedFacets: state.rejectedFacets || {},
+        blocked_channels: blockedChannelSyncMap(),
+        channel_negatives: state.channelNegatives || {},
+        channel_profiles: state.channelProfiles || {},
         resetAt: state.resetAt || 0
     };
     // Only ship a profile that exists — an empty object would fight the
@@ -3140,6 +3215,57 @@ function _wgApplyRemoteFields(fields) {
             if (!state.rejectedFacets) state.rejectedFacets = {};
             if (_wgMergeLwwInto(state.rejectedFacets, fields.rejectedFacets)) {
                 persistField("rejected_facets", state.rejectedFacets);
+            }
+        }
+        if (fields.blocked_channels && typeof fields.blocked_channels === "object") {
+            // LWW per channel key: a newer block adds, a newer unblock removes
+            // (and becomes the local tombstone so our next push agrees).
+            if (!state.blockedChannelTombstones) state.blockedChannelTombstones = {};
+            const tombs = state.blockedChannelTombstones;
+            let blockedChanged = false;
+            let tombsChanged = false;
+            Object.entries(fields.blocked_channels).forEach(([key, rec]) => {
+                if (!rec || typeof rec.t !== "number") return;
+                const idx = state.blockedChannels.findIndex(bc => blockedChannelKey(bc) === key);
+                const local = idx >= 0 ? state.blockedChannels[idx] : null;
+                if (rec.blocked === true) {
+                    if (tombs[key] && (tombs[key].t || 0) >= rec.t) return;
+                    if (local) {
+                        if ((local.t || 0) < rec.t) { local.t = rec.t; blockedChanged = true; }
+                    } else {
+                        state.blockedChannels.push({ name: rec.name || rec.id || key, id: rec.id || "", t: rec.t });
+                        blockedChanged = true;
+                    }
+                    if (tombs[key]) { delete tombs[key]; tombsChanged = true; }
+                } else if (rec.blocked === false) {
+                    if (local && (local.t || 0) >= rec.t) return;
+                    if (local) {
+                        state.blockedChannels = state.blockedChannels.filter(bc => blockedChannelKey(bc) !== key);
+                        blockedChanged = true;
+                    }
+                    if (!tombs[key] || (tombs[key].t || 0) < rec.t) {
+                        tombs[key] = { name: rec.name || "", id: rec.id || "", t: rec.t };
+                        tombsChanged = true;
+                    }
+                }
+            });
+            if (blockedChanged) {
+                persistField("blocked_channels", state.blockedChannels);
+                const countEl = typeof document !== "undefined" && document.getElementById("blocked-count");
+                if (countEl) countEl.textContent = state.blockedChannels.length;
+            }
+            if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
+        }
+        if (fields.channel_negatives && typeof fields.channel_negatives === "object") {
+            if (!state.channelNegatives) state.channelNegatives = {};
+            if (_wgMergeLwwInto(state.channelNegatives, fields.channel_negatives)) {
+                persistField("channel_negatives", state.channelNegatives);
+            }
+        }
+        if (fields.channel_profiles && typeof fields.channel_profiles === "object") {
+            if (!state.channelProfiles) state.channelProfiles = {};
+            if (_wgMergeLwwInto(state.channelProfiles, fields.channel_profiles)) {
+                persistChannelProfiles();
             }
         }
         if (fields.watched) {
@@ -3660,6 +3786,7 @@ function setupTopicPrefListeners() {
         if (!state.blockedChannels.some(bc => (id && bc.id === id) || (!id && bc.name.toLowerCase() === query.toLowerCase()))) {
             state.blockedChannels.push({ name, id });
             saveBlocked();
+            recordChannelNegative(name, id, "block", []);
             renderBlockedList();
             inputBlockChannel.value = "";
         } else {
@@ -3670,6 +3797,7 @@ function setupTopicPrefListeners() {
     // Clear blocked channels
     document.getElementById("btn-clear-blocked").addEventListener("click", () => {
         if (confirm("Are you sure you want to clear the blocklist?")) {
+            state.blockedChannels.forEach(tombstoneBlockedChannel);
             state.blockedChannels = [];
             saveBlocked();
             renderBlockedList();
@@ -4575,6 +4703,7 @@ async function syncFeeds() {
         // Auto-suppress channels the graph has learned to avoid
         if (state.ontologyGraph) {
             const graphBlocked = graphGetDislikedChannels(state.ontologyGraph, -6);
+            const autoBlockedNames = [];
             graphBlocked.forEach(gc => {
                 // gc.id is the channel NAME: graphGetDislikedChannels returns
                 // n.label, and every label is overwritten with the human name
@@ -4587,9 +4716,11 @@ async function syncFeeds() {
                 if (!already) {
                     debug(`[Ontology] Auto-suppressing channel ${gc.id} (graph weight: ${gc.weight})`);
                     state.blockedChannels.push({ name: gc.id, id: "", autoBlocked: true });
+                    autoBlockedNames.push(String(gc.id));
                 }
             });
             saveBlocked();
+            autoBlockedNames.forEach(name => recordChannelNegative(name, "", "block", []));
         }
 
         state.cache.lastSync = Date.now();
@@ -5235,6 +5366,10 @@ function feedCandidateRow(v, topic, trustMap) {
         accepted: false,
         rejected: null,
         scam_pattern: null,
+        // Gossip-channel gate verdict when it CAUSED the rejection.
+        channel_gate: null,
+        channel_score: null,
+        channel_evidence: null,
         tickers: financeTickers(v.title),
         drip_mode: dripMode,
         t: Date.now()
@@ -5976,6 +6111,7 @@ function wireCardActionMenu(card, video, isSubscribed) {
             if (channelName && !state.blockedChannels.some(bc => bc && bc.name && bc.name.toLowerCase() === channelName.toLowerCase())) {
                 state.blockedChannels.push({ name: channelName, id: channelId });
                 saveBlocked();
+                recordChannelNegativeFromVideo(video, "block");
             }
             dropdown.remove();
             showToast(`Blocked ${channelName || 'Channel'}`, "danger");
@@ -6493,6 +6629,7 @@ function renderFeed() {
             if (!state.blockedChannels.some(bc => bc.id === channelId)) {
                 state.blockedChannels.push({ name: channelName, id: channelId });
                 saveBlocked();
+                recordChannelNegative(channelName, channelId, "block", []);
             }
             showToast(`Blocked ${channelName}`, "danger");
             if (state.lastViewBeforeInspect) {
@@ -6976,6 +7113,7 @@ function playVideo(video) {
             if (!state.blockedChannels.some(bc => bc.id === videoChannelId)) {
                 state.blockedChannels.push({ id: videoChannelId, name: videoChannelName });
                 saveBlocked();
+                recordChannelNegativeFromVideo(video, "block");
                 renderBlockedList();
             }
             showToast(`Blocked ${videoChannelName}`, "danger");
@@ -8005,7 +8143,7 @@ function renderBlockedList() {
         `;
         
         row.querySelector(".btn-remove").addEventListener("click", (e) => {
-            state.blockedChannels.splice(e.target.dataset.idx, 1);
+            state.blockedChannels.splice(e.target.dataset.idx, 1).forEach(tombstoneBlockedChannel);
             saveBlocked();
             renderBlockedList();
         });
@@ -8722,6 +8860,297 @@ function isDjMixOrCompilation(video) {
 const WG_MUSIC_GENRE_RE = /\b(synthwave|ambient|techno|house|electronic|hip hop|rap|jazz|funk|soul|indie|rock|metal|reggae|pop|r&b|disco|shoegaze|idm|lofi|folk|classical|punk|trap|edm|dreampop|synthpop|post-punk|downtempo|trance|drum & bass|dnb|garage|dubstep)\b/i;
 const WG_MUSIC_TITLE_HINT_RE = /\b(official\s+(audio|music\s+video|video|lyric\s+video)|lyric\s+video|full\s+album)\b|\((official|audio|video|lyric)[^)]*\)/i;
 const WG_NON_MUSIC_PREFIX_RE = /\b(how\s+to|how\s+|what\s+is|why\s+|slipcasting|soil\s+biology|cooking\s+show|episode\s*\d+|ep\.?\s*\d+|tutorial|explained|documentary|stock|podcast|interview|lecture|review)\b/i;
+
+// ── Gossip-channel gate (plan/gossip_channel_suppression.md, Steps 1-3) ──
+// Gossip is a channel FORMAT, not a topic: the gate scores a channel from its
+// name + recent titles + durations and drops the channel, never the topic.
+const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(his\s+|her\s+|their\s+)?silence|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leaked|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|podcast|interview\s+clip|reactions?)\b/i;
+const WG_GOSSIP_NAME_RE = /\b(gossip|shade|tea|drama|rumou?rs?|exposed|clips|reactions?|podcast|news|uncensored|akademiks|vlad|tmz|hollywood|love\s*&\s*hip\s*hop)\b/i;
+// Music-media channels whose titles read like gossip (guest names, "vs.")
+// but are music talk; never dropped. Compared on lowercased name, with and
+// without spaces ("NardwuarServiette", "NPR Music").
+const WG_MUSIC_MEDIA_ALLOWLIST = new Set(["nardwuarserviette", "genius", "kexp", "npr music", "pitchfork"]);
+const WG_CHANNEL_PROFILE_TTL_MS = 30 * 86400e3;
+// localStorage + sync-payload bound for the profile cache (newest kept).
+const WG_CHANNEL_PROFILE_MAX = 400;
+// Function words carry no channel identity; they would inflate the Jaccard
+// overlap between any two English-titled channels.
+const WG_CHANNEL_TOKEN_STOPWORDS = new Set(["the", "and", "for", "with", "you", "your", "this", "that", "from", "are", "was", "were", "his", "her", "him", "she", "they", "them", "their", "what", "when", "who", "how", "why", "not", "but", "has", "have", "had", "all", "its", "our", "out", "about", "after", "before", "into", "over", "just", "will"]);
+
+function channelProfileKey(v) {
+    return (v && (v.channelId || String(v.channelName || "").trim().toLowerCase())) || "";
+}
+
+/**
+ * Group candidates by channel into gate profiles. Titles/durations from a
+ * fresh cached profile (state.channelProfiles, 30-day TTL, synced) extend
+ * the current batch, so a channel seen once now is judged on its history.
+ */
+function buildChannelProfiles(videos) {
+    const profiles = {};
+    (videos || []).forEach(v => {
+        if (!v) return;
+        const key = channelProfileKey(v);
+        if (!key) return;
+        let p = profiles[key];
+        if (!p) {
+            p = profiles[key] = {
+                key, name: v.channelName || "", channelId: v.channelId || "",
+                titles: [], durations: [], subs: null, verified: false,
+                topics: [], forms: [], t: Date.now()
+            };
+        }
+        if (!p.name && v.channelName) p.name = v.channelName;
+        if (!p.channelId && v.channelId) p.channelId = v.channelId;
+        const title = String(v.title || "").trim();
+        if (title && p.titles.length < 10 && !p.titles.includes(title)) p.titles.push(title);
+        const dur = v.duration === null || v.duration === undefined || v.duration === "" ? NaN : Number(v.duration);
+        if (Number.isFinite(dur) && p.durations.length < 10) p.durations.push(dur);
+        const subsRaw = v.channelSubs !== undefined && v.channelSubs !== null ? v.channelSubs : v.subs;
+        const subs = subsRaw === null || subsRaw === undefined ? NaN : Number(subsRaw);
+        if (Number.isFinite(subs) && (p.subs === null || subs > p.subs)) p.subs = subs;
+        if (v.channelVerified === true || v.verified === true) p.verified = true;
+        const topic = v._topic || v.discoveryTopic;
+        if (topic && !p.topics.includes(topic)) p.topics.push(topic);
+        if (v._form && !p.forms.includes(v._form)) p.forms.push(v._form);
+    });
+    const cache = state.channelProfiles || {};
+    const now = Date.now();
+    Object.values(profiles).forEach(p => {
+        const cached = cache[p.key];
+        if (!cached || (now - (cached.t || 0)) >= WG_CHANNEL_PROFILE_TTL_MS) return;
+        (Array.isArray(cached.titles) ? cached.titles : []).forEach(title => {
+            if (p.titles.length < 10 && title && !p.titles.includes(title)) p.titles.push(title);
+        });
+        (Array.isArray(cached.durations) ? cached.durations : []).forEach(d => {
+            if (p.durations.length < 10 && typeof d === "number" && Number.isFinite(d)) p.durations.push(d);
+        });
+        if (p.subs === null && Number.isFinite(Number(cached.subs)) && cached.subs !== null) p.subs = Number(cached.subs);
+        if (cached.verified === true) p.verified = true;
+    });
+    return profiles;
+}
+
+/** Persist the profile cache: drop expired entries, keep the newest WG_CHANNEL_PROFILE_MAX. */
+function persistChannelProfiles() {
+    const now = Date.now();
+    const live = Object.entries(state.channelProfiles || {})
+        .filter(([, p]) => p && typeof p.t === "number" && (now - p.t) < WG_CHANNEL_PROFILE_TTL_MS)
+        .sort((a, b) => b[1].t - a[1].t)
+        .slice(0, WG_CHANNEL_PROFILE_MAX);
+    state.channelProfiles = Object.fromEntries(live);
+    // A quota error must never take the feed gate down with it.
+    try { persistField("channel_profiles", state.channelProfiles); } catch (e) {
+        debug("[Gossip Gate] channel_profiles persist failed:", e && e.message);
+    }
+}
+
+/** Merge this batch's profiles into the cached, synced profile map. */
+function rememberChannelProfiles(profiles) {
+    if (!state.channelProfiles) state.channelProfiles = {};
+    Object.values(profiles || {}).forEach(p => {
+        if (!p || !p.key) return;
+        state.channelProfiles[p.key] = {
+            key: p.key, name: p.name, channelId: p.channelId,
+            titles: p.titles.slice(0, 10), durations: p.durations.slice(0, 10),
+            subs: p.subs, verified: p.verified,
+            topics: p.topics.slice(0, 10), forms: p.forms.slice(0, 10), t: p.t
+        };
+    });
+    persistChannelProfiles();
+}
+
+function isAllowlistedMusicMedia(name) {
+    const lower = String(name || "").trim().toLowerCase();
+    return !!lower && (WG_MUSIC_MEDIA_ALLOWLIST.has(lower) || WG_MUSIC_MEDIA_ALLOWLIST.has(lower.replace(/\s+/g, "")));
+}
+
+/** Liked (positive channel affinity) or subscribed. */
+function isChannelLikedOrSubscribed(name, channelId) {
+    const lower = String(name || "").trim().toLowerCase();
+    if (lower && getLikedChannelAffinity().has(lower)) return true;
+    return (state.channels || []).some(ch => ch && (
+        (ch.id && channelId && ch.id === channelId) ||
+        (ch.name && lower && String(ch.name).trim().toLowerCase() === lower)));
+}
+
+/** Compact artist form: lowercase alphanumerics with " - Topic"/VEVO/official stripped. */
+function compactArtistName(name) {
+    return String(name || "").toLowerCase()
+        .replace(/\s*-\s*topic$/, "")
+        .replace(/vevo|official/g, "")
+        .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/**
+ * 0..1 music evidence for a channel. 1 = hard exemption (liked/subscribed,
+ * liked-channel supply, allowlisted music media, "- Topic").
+ * ctx.musicArtists (Set of compact names) avoids rebuilding the seeds per call.
+ */
+function channelMusicEvidence(profile, ctx) {
+    if (!profile) return 0;
+    const c = ctx || {};
+    if (c.likedExempt) return 1;
+    const forms = profile.forms || [];
+    if (forms.includes("liked-channel") || forms.includes("liked-channel-finance")) return 1;
+    const name = String(profile.name || "").trim();
+    if (isAllowlistedMusicMedia(name)) return 1;
+    if (isChannelLikedOrSubscribed(name, profile.channelId)) return 1;
+    if (/\s-\sTopic$/i.test(name)) return 1;
+    let evidence = 0;
+    if (/vevo|records|official/i.test(name)) evidence = Math.max(evidence, 0.8);
+    if ((profile.titles || []).some(t => WG_MUSIC_TITLE_HINT_RE.test(t))) evidence = Math.max(evidence, 0.8);
+    if (evidence < 0.7) {
+        const artists = c.musicArtists || new Set((getMusicSeeds().artists || []).map(compactArtistName).filter(Boolean));
+        const compact = compactArtistName(name);
+        if (compact && artists.has(compact)) evidence = Math.max(evidence, 0.7);
+    }
+    return evidence;
+}
+
+/** Score components + total; positive = gossip-shaped. */
+function channelGossipParts(profile, ctx) {
+    const titles = profile.titles || [];
+    const titleHitRate = titles.length ? titles.filter(t => WG_GOSSIP_TITLE_RE.test(t)).length / titles.length : 0;
+    const nameHit = WG_GOSSIP_NAME_RE.test(profile.name || "") ? 1 : 0;
+    const durations = (profile.durations || []).filter(d => Number.isFinite(d));
+    let formatMismatch = 0;
+    if (durations.length) {
+        const sorted = durations.slice().sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        const longShare = durations.filter(d => d > 600).length / durations.length;
+        formatMismatch = (median > 480 || longShare > 0.6) ? 1 : 0;
+    }
+    const userNegative = isChannelGossipSimilar(profile) ? 1 : 0;
+    const musicEvidence = channelMusicEvidence(profile, ctx);
+    const score = 0.55 * titleHitRate + 0.20 * nameHit + 0.15 * formatMismatch + 0.10 * userNegative - 0.50 * musicEvidence;
+    return { score, titleHitRate, nameHit, formatMismatch, userNegative, musicEvidence };
+}
+
+function channelGossipScore(profile, ctx) {
+    return profile ? channelGossipParts(profile, ctx).score : 0;
+}
+
+/**
+ * Deterministic channel verdict. Never drops a music-evidenced, allowlisted,
+ * liked or subscribed channel. Music topics use the stricter 0.45 threshold
+ * (gossip rides hip-hop/pop topics); a drop also needs >=25% gossip titles.
+ * ctx: { likedExempt, musicTopic?, musicArtists? }.
+ */
+function shouldDropGossipChannel(profile, topic, ctx) {
+    const c = ctx || {};
+    if (!profile) return { drop: false, score: 0, reason: null, evidence: { exempt: false } };
+    const parts = channelGossipParts(profile, c);
+    // channelMusicEvidence is 1 for likedExempt, liked/subscribed and the
+    // allowlist, so this one test covers every exemption.
+    const exempt = parts.musicEvidence >= 0.5;
+    const musicTopic = typeof c.musicTopic === "boolean" ? c.musicTopic : isMusicDiscoveryTopic(topic);
+    const threshold = musicTopic ? 0.45 : 0.60;
+    const drop = !exempt && parts.score >= threshold && parts.titleHitRate >= 0.25;
+    return {
+        drop,
+        score: parts.score,
+        reason: drop ? "channel-gossip" : null,
+        evidence: {
+            score: parts.score,
+            titleHitRate: parts.titleHitRate,
+            nameHit: parts.nameHit,
+            formatMismatch: parts.formatMismatch,
+            userNegative: parts.userNegative,
+            musicEvidence: parts.musicEvidence,
+            threshold,
+            exempt
+        }
+    };
+}
+
+/** Distinctive lowercased tokens (>=3 chars, deduped) from a channel name + titles. */
+function channelNegativeTokens(name, titles) {
+    const text = [name || "", ...(Array.isArray(titles) ? titles : [titles || ""])].join(" ").toLowerCase();
+    const out = [];
+    const seen = new Set();
+    text.split(/[^\p{L}\p{N}]+/u).forEach(tok => {
+        if (tok.length < 3 || WG_CHANNEL_TOKEN_STOPWORDS.has(tok) || seen.has(tok)) return;
+        seen.add(tok);
+        out.push(tok);
+    });
+    return out;
+}
+
+function jaccardSimilarity(a, b) {
+    const setA = a instanceof Set ? a : new Set(a || []);
+    const setB = b instanceof Set ? b : new Set(b || []);
+    if (!setA.size && !setB.size) return 0;
+    let shared = 0;
+    setA.forEach(x => { if (setB.has(x)) shared++; });
+    return shared / (setA.size + setB.size - shared);
+}
+
+/** True when a learned (non-revoked) block signature is Jaccard >=0.6 with >=2 shared tokens. */
+function isChannelGossipSimilar(profile) {
+    if (!profile) return false;
+    const sigs = Object.values(state.channelNegatives || {});
+    if (!sigs.length) return false;
+    const mine = new Set(channelNegativeTokens(profile.name, profile.titles));
+    if (mine.size < 2) return false;
+    return sigs.some(sig => {
+        if (!sig || sig.revoked || !Array.isArray(sig.tokens)) return false;
+        const theirs = new Set(sig.tokens);
+        let shared = 0;
+        theirs.forEach(x => { if (mine.has(x)) shared++; });
+        return shared >= 2 && jaccardSimilarity(mine, theirs) >= 0.6;
+    });
+}
+
+/** Learn a negative channel signature from a block (synced LWW as channel_negatives). */
+function recordChannelNegative(channelName, channelId, reason, titles) {
+    const name = String(channelName || "").trim();
+    const key = channelId || name.toLowerCase();
+    if (!key) return;
+    if (!state.channelNegatives) state.channelNegatives = {};
+    state.channelNegatives[key] = {
+        tokens: channelNegativeTokens(name, titles || []),
+        t: Date.now(),
+        source: reason || "block",
+        channelName: name,
+        channelId: channelId || ""
+    };
+    persistField("channel_negatives", state.channelNegatives);
+    schedulePushRemoteState();
+}
+
+function recordChannelNegativeFromVideo(v, reason) {
+    if (!v) return;
+    recordChannelNegative(v.channelName, v.channelId || "", reason, v.title ? [v.title] : []);
+}
+
+/** Music topic: a genre phrase (not a how-to/podcast/review shape) or a seeded music genre. */
+function isMusicDiscoveryTopic(topic) {
+    const t = String(topic || "").trim().toLowerCase();
+    if (!t) return false;
+    if (WG_MUSIC_GENRE_RE.test(t) && !WG_NON_MUSIC_PREFIX_RE.test(t)) return true;
+    return (getMusicSeeds().genres || []).includes(t);
+}
+
+/**
+ * Up to two music-supply queries for a music topic: one liked artist and one
+ * liked track; a genre query fills in when either is missing.
+ */
+function musicSupplyQueriesForTopic(topic) {
+    const { artists, genres, tracks } = getMusicSeeds();
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+    const queries = [];
+    if (artists.length) queries.push(`${pick(artists)} official audio`);
+    const track = tracks.length ? pick(tracks) : null;
+    if (track) queries.push(`${track.artist} ${track.title} official audio`);
+    if (queries.length < 2) {
+        const t = String(topic || "").trim().toLowerCase();
+        const genre = genres.find(g => g === t) || genres.find(g => t.includes(g) || g.includes(t)) || genres[0] || t;
+        if (genre) queries.push(`${genre} official audio`);
+    }
+    return Array.from(new Set(queries)).slice(0, 2);
+}
 
 // Client-side scraper concurrency gate shared across Music Feed (priority 0)
 // and Discovery Feed preload (priority 1). Capped at 4 concurrent requests so
@@ -11536,6 +11965,24 @@ async function fetchVideosForTopic(topic) {
                 }
             });
 
+            // Music-topic supply shaping: a genre query also surfaces gossip
+            // channels, so add up to two artist/track queries from the user's
+            // music seeds beside the generic forms (which stay as the
+            // exploration fallback). Filed under this topic, tagged "music".
+            if (isMusicDiscoveryTopic(topic)) {
+                const musicQueries = musicSupplyQueriesForTopic(topic);
+                const musicBatches = await Promise.all(musicQueries.map(q => fetchMusicVideosForQuery(q)));
+                let musicAdded = 0;
+                musicBatches.forEach(batch => (batch || []).forEach(v => {
+                    if (!v || !v.id || seenIds.has(v.id)) return;
+                    seenIds.add(v.id);
+                    v.discoveryTopic = topic;
+                    videos.push(v);
+                    musicAdded++;
+                }));
+                debug(`[Smart Feed Fetch] music supply for "${topic}": +${musicAdded} from ${JSON.stringify(musicQueries)}`);
+            }
+
             if (videos.length > 0) {
                 success = true;
                 const formBreakdown = {
@@ -11659,6 +12106,13 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
     // never dropped for channel history, same rule as the low-views floor.
     const channelQuality = buildChannelQuality();
     const channelPoolStats = buildChannelPoolStats();
+    // Gossip-channel gate: one profile per channel in this batch (extended by
+    // the cached history), one verdict per channel, seeds built once.
+    const channelProfiles = buildChannelProfiles(videos);
+    rememberChannelProfiles(channelProfiles);
+    const gossipMusicTopic = isMusicDiscoveryTopic(topic);
+    const gossipMusicArtists = new Set((getMusicSeeds().artists || []).map(compactArtistName).filter(Boolean));
+    const gossipVerdicts = new Map();
     // Ledger rows for every candidate this pipeline evaluates. Built here, not
     // in recordFeedShown: the rejected half of the supply is the whole point
     // (the pump gate's yield), and it never reaches the shown ledger.
@@ -11671,12 +12125,17 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
         }
         return row;
     };
-    const rejectCandidate = (v, reason) => {
+    const rejectCandidate = (v, reason, verdict) => {
         const row = rowFor(v);
         row.rejected = reason;
         // The pump gate's pattern string only counts when it CAUSED the
         // rejection; a liked channel is exempt and is not a scam rejection.
         if (reason === "finance-scam") row.scam_pattern = reason;
+        if (reason.startsWith("channel-gossip")) {
+            row.channel_gate = reason;
+            row.channel_score = verdict && typeof verdict.score === "number" ? verdict.score : null;
+            row.channel_evidence = (verdict && verdict.evidence) || null;
+        }
     };
     const kept = videos.filter(v => {
         // Hard spam-shape gate first — cheaper than scoring, far cheaper
@@ -11701,6 +12160,30 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
             if (cq.impressions >= 8 && cq.plays === 0) {
                 spamDropped["channel-unengaged"] = (spamDropped["channel-unengaged"] || 0) + 1;
                 rejectCandidate(v, "channel-unengaged");
+                return false;
+            }
+        }
+
+        // Gossip-channel gate. A liked channel is never dropped; a blocked
+        // one is left to the blocked-channel rejection below so the ledger
+        // keeps that reason.
+        const profile = channelProfiles[channelProfileKey(v)];
+        if (profile && !likedExempt && !isChannelBlocked(v.channelId, v.channelName)) {
+            let verdict = gossipVerdicts.get(profile);
+            if (!verdict) {
+                verdict = shouldDropGossipChannel(profile, topic, {
+                    likedExempt, musicTopic: gossipMusicTopic, musicArtists: gossipMusicArtists
+                });
+                gossipVerdicts.set(profile, verdict);
+            }
+            if (verdict.drop) {
+                spamDropped["channel-gossip"] = (spamDropped["channel-gossip"] || 0) + 1;
+                rejectCandidate(v, "channel-gossip", verdict);
+                return false;
+            }
+            if (!verdict.evidence.exempt && verdict.evidence.userNegative) {
+                spamDropped["channel-gossip-similar"] = (spamDropped["channel-gossip-similar"] || 0) + 1;
+                rejectCandidate(v, "channel-gossip-similar", verdict);
                 return false;
             }
         }
@@ -14197,6 +14680,7 @@ function handleExtensionSyncEvent(payload) {
             if (!state.blockedChannels.some(bc => (bc.name || "").toLowerCase() === lc)) {
                 state.blockedChannels.push({ name: payload.channelName, id: payload.channelId || "" });
                 saveBlocked();
+                recordChannelNegative(payload.channelName, payload.channelId || "", "block", []);
                 if (typeof renderFeed === "function") renderFeed();
                 if (typeof showToast === "function") {
                     showToast(`Blocked channel ${payload.channelName} (synced)`, "info");
