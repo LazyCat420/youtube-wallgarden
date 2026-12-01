@@ -17,6 +17,7 @@ const shouldDropGossipChannel = get("shouldDropGossipChannel");
 const channelMusicEvidence = get("channelMusicEvidence");
 const isMusicDiscoveryTopic = get("isMusicDiscoveryTopic");
 const recordChannelNegative = get("recordChannelNegative");
+const revokeChannelNegative = get("revokeChannelNegative");
 const isChannelGossipSimilar = get("isChannelGossipSimilar");
 const gate = get("gateAndRankDiscoveryVideos");
 const applyRemote = get("_wgApplyRemoteFields");
@@ -305,6 +306,92 @@ console.log("Running Channel Gossip Gate Tests...\n");
     }
     await flush();
     console.log("✅ learned negative: similar unseen channel rejected, liked/- Topic tokens kept");
+}
+
+// 7b. Learned-negative exemption: with nothing liked, channels that share the
+// blocked signature but carry music evidence ("- Topic" name, music-media
+// allowlist) are accepted on a music topic and never `channel-gossip-similar`.
+{
+    resetState();
+    const titles = [
+        "Nicki Minaj and Drake studio session",
+        "Kendrick Lamar album rollout",
+        "Lil Wayne tour announcement",
+    ];
+    recordChannelNegative("The Shade Room", "UCshade", "block", titles);
+    await flush();
+
+    const exempt = [
+        ["t", "Culture Desk - Topic", "UCculturetopic"],
+        ["a", "NPR Music", "UCnpr"],
+    ];
+    const videos = [
+        ...titles.map((title, i) => video(`x${i}`, "Culture Desk", "UCculture", title)),
+        ...exempt.flatMap(([p, name, id]) => titles.map((title, i) => video(`${p}${i}`, name, id, title))),
+    ];
+    const profiles = plain(buildChannelProfiles(videos));
+    for (const [, name, id] of exempt) {
+        assert.strictEqual(isChannelGossipSimilar(profiles[id]), true, `${name} shares the blocked signature`);
+        const verdict = plain(shouldDropGossipChannel(profiles[id], "hip hop", {}));
+        assert.strictEqual(verdict.evidence.exempt, true, `${name} has music evidence`);
+        assert.strictEqual(verdict.drop, false);
+    }
+
+    const ranked = gate(videos, "hip hop", policyFor("hip hop"));
+    const ids = new Set(ranked.map(v => v.id));
+    const rows = buffered().filter(r => videos.some(v => v.id === r.video_id));
+    const byId = Object.fromEntries(rows.map(r => [r.video_id, r]));
+    for (let i = 0; i < titles.length; i++) {
+        // Control: the same tokens without music evidence are still rejected.
+        assert.strictEqual(byId[`x${i}`].rejected, "channel-gossip-similar");
+        for (const [p, name] of exempt) {
+            const row = byId[`${p}${i}`];
+            assert.ok(ids.has(`${p}${i}`), `${p}${i} (${name}) survives the gate`);
+            assert.ok(row, `${p}${i} has a ledger row`);
+            assert.strictEqual(row.accepted, true, `${p}${i} (${name}) accepted`);
+            assert.notStrictEqual(row.rejected, "channel-gossip-similar");
+            assert.strictEqual(row.rejected, null);
+            assert.strictEqual(row.channel_gate, null);
+        }
+    }
+    await flush();
+    console.log("✅ learned-negative exemption: - Topic and allowlisted channels accepted on a music topic");
+}
+
+// 7c. Dislike-to-like revocation: revoking marks the stored signature
+// `revoked` with a strictly newer timestamp, and a repeat call never lowers it.
+{
+    resetState();
+    const titles = ["Nicki Minaj and Drake studio session", "Kendrick Lamar album rollout"];
+    recordChannelNegative("The Shade Room", "UCshade", "dislike", titles);
+    // A clock that has not advanced past the record must still move `t` forward.
+    const originalT = Date.now() + 60e3;
+    state.channelNegatives.UCshade.t = originalT;
+    const tokens = plain(state.channelNegatives.UCshade.tokens);
+
+    revokeChannelNegative("The Shade Room", "UCshade");
+    const first = plain(state.channelNegatives.UCshade);
+    assert.strictEqual(first.revoked, true, "signature is revoked");
+    assert.ok(first.t > originalT, `revocation t is strictly newer (${first.t} > ${originalT})`);
+    assert.deepStrictEqual(first.tokens, tokens, "revocation keeps the tokens");
+
+    revokeChannelNegative("The Shade Room", "UCshade");
+    const second = plain(state.channelNegatives.UCshade);
+    assert.strictEqual(second.revoked, true, "still revoked after a second call");
+    assert.ok(second.t >= first.t, `second revocation does not lower t (${second.t} >= ${first.t})`);
+
+    const profile = plain(buildChannelProfiles(titles.map((title, i) => (
+        { id: `r${i}`, title, channelName: "Culture Desk", channelId: "UCculture" }
+    )))).UCculture;
+    assert.strictEqual(isChannelGossipSimilar(profile), false, "a revoked signature no longer matches");
+
+    // Name-keyed signature (no channel id) revokes through the lowercased name.
+    recordChannelNegative("Say Cheese", "", "dislike", titles);
+    const nameT = state.channelNegatives["say cheese"].t;
+    revokeChannelNegative("Say Cheese", "");
+    assert.strictEqual(state.channelNegatives["say cheese"].revoked, true, "name-keyed signature revoked");
+    assert.ok(state.channelNegatives["say cheese"].t > nameT, "name-keyed revocation t is strictly newer");
+    console.log("✅ dislike-to-like revocation: revoked, t strictly newer, monotonic on repeat");
 }
 
 // 8. Remote sync: an older lowercased-id key still cancels the same channel,
