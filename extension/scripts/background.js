@@ -146,6 +146,20 @@ function buildSyncFields(ev) {
         case "WATCHLIST_REMOVE":
             if (!id) return null;
             return { queue: { [id]: { p: 0, t, v } } };
+        case "BLOCK_CHANNEL": {
+            if (!ev.channelName && !ev.channelId) return null;
+            const key = String(ev.channelId || ev.channelName).trim().toLowerCase();
+            return {
+                blocked_channels: {
+                    [key]: {
+                        name: String(ev.channelName || ""),
+                        id: String(ev.channelId || ""),
+                        t,
+                        blocked: true
+                    }
+                }
+            };
+        }
         default:
             return null;
     }
