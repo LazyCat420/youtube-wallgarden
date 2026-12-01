@@ -527,6 +527,33 @@ console.log("Running Channel Gossip Gate Tests...\n");
     console.log("✅ non-music scope: generic podcast kept, explicit brand dropped");
 }
 
+// 8f. Name-only local blocks merge with ID-carrying remote records; revoke
+// resolves signatures by id and normalized name.
+{
+    resetState();
+    state.blockedChannels = [{ name: "TMZ", id: "", t: 100 }];
+    applyRemote({ blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
+    assert.strictEqual(state.blockedChannels.length, 1, "name-only local block is matched by remote id record");
+    assert.strictEqual(state.blockedChannels[0].id, "UCtmz", "local block backfills the remote channel id");
+    assert.strictEqual(state.blockedChannels[0].t, 150, "newer remote block wins");
+
+    resetState();
+    state.channelNegatives = {
+        tmz: { tokens: ["tmz"], t: 100, channelName: "TMZ", channelId: "" },
+        UCtmz: { tokens: ["tmz", "drama"], t: 110, channelName: "TMZ", channelId: "UCtmz" },
+    };
+    revokeChannelNegative("TMZ", "UCtmz");
+    assert.strictEqual(state.channelNegatives.tmz.revoked, true, "name-key signature revoked");
+    assert.strictEqual(state.channelNegatives.UCtmz.revoked, true, "id-key signature revoked");
+    assert.ok(state.channelNegatives.UCtmz.t > 110, "revocation timestamp is newer");
+
+    resetState();
+    recordChannelNegative("TMZ", "", "dislike", ["TMZ drama"]);
+    revokeChannelNegative("TMZ", "UCtmz");
+    assert.strictEqual(state.channelNegatives.tmz.revoked, true, "name-only signature revoked when the video has an id");
+    console.log("✅ name-only block/id merge and cross-key revocation");
+}
+
 // 9. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
 // mixed channels abstain.
 {

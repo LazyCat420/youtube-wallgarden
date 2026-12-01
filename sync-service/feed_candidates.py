@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -71,12 +72,14 @@ def _as_float(value, default: float = 0.0) -> float:
 
 
 def _as_score(value):
-    """Nullable channel score in [-0.5, 1.0]; absent stays None."""
-    if value is None:
+    """Nullable channel score in [-0.5, 1.0]; absent/invalid stays None."""
+    if value is None or isinstance(value, bool):
         return None
     try:
         out = float(value)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
         return None
     return max(-0.5, min(1.0, out))
 

@@ -3251,7 +3251,7 @@ function _wgApplyRemoteFields(fields) {
                 // channel instead of creating a duplicate block.
                 const sameChannel = bc => blockedChannelKey(bc) === key
                     || (rec.id && bc.id === rec.id)
-                    || (!rec.id && rec.name && bc.name
+                    || ((!rec.id || !bc.id) && rec.name && bc.name
                         && String(bc.name).trim().toLowerCase() === String(rec.name).trim().toLowerCase());
                 const idx = state.blockedChannels.findIndex(sameChannel);
                 const local = idx >= 0 ? state.blockedChannels[idx] : null;
@@ -3263,7 +3263,12 @@ function _wgApplyRemoteFields(fields) {
                     if (tomb && (tomb.t || 0) >= rec.t) return;
                     let learned = false;
                     if (local) {
-                        if ((local.t || 0) < rec.t) { local.t = rec.t; blockedChanged = true; learned = true; }
+                        if ((local.t || 0) < rec.t) {
+                            local.t = rec.t;
+                            if (!local.id && rec.id) local.id = rec.id;
+                            blockedChanged = true;
+                            learned = true;
+                        }
                     } else {
                         state.blockedChannels.push({ name: rec.name || rec.id || key, id: rec.id || "", t: rec.t });
                         blockedChanged = true;
@@ -9216,11 +9221,21 @@ function recordChannelNegativeFromVideo(v, reason) {
 
 /** Revoke a learned negative when the user takes the signal back. */
 function revokeChannelNegative(channelName, channelId) {
-    const key = channelId || String(channelName || "").trim().toLowerCase();
-    const sig = key && state.channelNegatives && state.channelNegatives[key];
-    if (!sig || sig.revoked) return;
-    state.channelNegatives[key] = { ...sig, revoked: true, t: Math.max(Date.now(), (sig.t || 0) + 1) };
-    persistField("channel_negatives", state.channelNegatives);
+    const negatives = state.channelNegatives;
+    if (!negatives) return;
+    const nameKey = String(channelName || "").trim().toLowerCase();
+    let changed = false;
+    Object.entries(negatives).forEach(([key, sig]) => {
+        if (!sig || sig.revoked) return;
+        const matches = (channelId && (key === channelId || sig.channelId === channelId))
+            || (nameKey && (key === nameKey
+                || String(sig.channelName || "").trim().toLowerCase() === nameKey));
+        if (!matches) return;
+        negatives[key] = { ...sig, revoked: true, t: Math.max(Date.now(), (sig.t || 0) + 1) };
+        changed = true;
+    });
+    if (!changed) return;
+    persistField("channel_negatives", negatives);
     schedulePushRemoteState();
 }
 

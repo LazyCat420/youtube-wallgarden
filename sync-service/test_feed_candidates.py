@@ -94,6 +94,8 @@ def test_normalize_keeps_negative_and_null_scores():
     assert normalize_row({"video_id": "v1"})["channel_score"] is None
     assert normalize_row({"video_id": "v1", "channel_score": -0.25})["channel_score"] == -0.25
     assert normalize_row({"video_id": "v1", "channel_score": 2})["channel_score"] == 1.0
+    assert normalize_row({"video_id": "v1", "channel_score": True})["channel_score"] is None
+    assert normalize_row({"video_id": "v1", "channel_score": float("nan")})["channel_score"] is None
 
 
 def test_normalize_caps_tickers():
