@@ -86,8 +86,14 @@ def test_normalize_cleans_bad_channel_evidence():
     doc = normalize_row({"video_id": "v1", "channel_gate": 7, "channel_score": "high",
                          "channel_evidence": {"score": "x", "exempt": "yes", "titleCount": True}})
     assert doc["channel_gate"] is None
-    assert doc["channel_score"] == 0.0
+    assert doc["channel_score"] is None
     assert doc["channel_evidence"] == {}
+
+
+def test_normalize_keeps_negative_and_null_scores():
+    assert normalize_row({"video_id": "v1"})["channel_score"] is None
+    assert normalize_row({"video_id": "v1", "channel_score": -0.25})["channel_score"] == -0.25
+    assert normalize_row({"video_id": "v1", "channel_score": 2})["channel_score"] == 1.0
 
 
 def test_normalize_caps_tickers():

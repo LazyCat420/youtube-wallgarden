@@ -70,6 +70,17 @@ def _as_float(value, default: float = 0.0) -> float:
     return max(0.0, min(1.0, out))
 
 
+def _as_score(value):
+    """Nullable channel score in [-0.5, 1.0]; absent stays None."""
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(-0.5, min(1.0, out))
+
+
 def _clean_str(value, limit: int = 200) -> str:
     if not isinstance(value, str):
         return ""
@@ -133,7 +144,7 @@ def normalize_row(row, received_at: datetime | None = None) -> dict | None:
         "rejected": rejected,
         "scam_pattern": scam_pattern,
         "channel_gate": _clean_str(row.get("channel_gate"), 60) or None,
-        "channel_score": _as_float(row.get("channel_score")),
+        "channel_score": _as_score(row.get("channel_score")),
         "channel_evidence": _clean_evidence(row.get("channel_evidence")),
         "tickers": _clean_tickers(row.get("tickers")),
         "drip_mode": _clean_str(row.get("drip_mode"), 20),

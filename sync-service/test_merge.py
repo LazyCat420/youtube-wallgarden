@@ -9,6 +9,7 @@ Runs with plain asserts so no pytest install is needed:
 """
 
 import os
+import time
 
 # main.py requires MONGO_URI at import and constructs a MongoClient (lazy — it
 # does not connect here), so hand it a dummy so we can import the pure mergers.
@@ -801,7 +802,7 @@ def test_merge_fields_carries_gossip_fields():
     blocked = {"ucx": {"name": "Chan", "id": "ucx", "t": 100, "blocked": True}}
     negatives = {"ucx": {"tokens": ["a"], "t": 100, "source": "x", "channelName": "Chan", "channelId": "ucx"}}
     profiles = {"p1": {"key": "p1", "name": "Chan", "channelId": "ucx", "titles": ["t1"], "durations": [10],
-                       "subs": 5, "verified": False, "topics": ["a"], "forms": ["f"], "t": 1_800_000_000_000}}
+                       "subs": 5, "verified": False, "topics": ["a"], "forms": ["f"], "t": int(time.time() * 1000)}}
     existing = {}
     incoming = {"blocked_channels": blocked, "channel_negatives": negatives, "channel_profiles": profiles}
     merged = _merge_fields(existing, incoming)

@@ -417,6 +417,29 @@ console.log("Running Channel Gossip Gate Tests...\n");
     console.log("✅ generic names need title hits; explicit brands keep the small-sample drop");
 }
 
+// 8e. Outside music topics only explicit brands drop; a legitimate podcast
+// whose titles contain gossip-shaped words is kept.
+{
+    resetState();
+    const videos = [
+        video("jp1", "Jazz Podcast", "UCjazzpod", "Artist responds to fan questions"),
+        video("jp2", "Jazz Podcast", "UCjazzpod", "Artist responds to criticism"),
+        video("jp3", "Jazz Podcast", "UCjazzpod", "Artist responds to rumours"),
+    ];
+    const ranked = gate(videos, "joinery", policyFor("joinery"));
+    assert.strictEqual(ranked.length, 3, "generic podcast is not dropped outside music topics");
+
+    const brandVideos = [
+        video("tmz1", "TMZ", "UCtmz", "Artist responds to fan questions"),
+        video("tmz2", "TMZ", "UCtmz", "Artist responds to criticism"),
+        video("tmz3", "TMZ", "UCtmz", "Artist responds to rumours"),
+    ];
+    const brandRanked = gate(brandVideos, "joinery", policyFor("joinery"));
+    assert.strictEqual(brandRanked.length, 0, "explicit gossip brand still drops outside music topics");
+    await flush();
+    console.log("✅ non-music scope: generic podcast kept, explicit brand dropped");
+}
+
 // 9. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
 // mixed channels abstain.
 {

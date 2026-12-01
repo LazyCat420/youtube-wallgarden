@@ -51,7 +51,7 @@ a semantic classifier only for ambiguous channels.
 | R4 | A block/dislike teaches a reusable negative channel signature | unseen similar gossip channel rejected; liked channel sharing tokens kept |
 | R5 | Blocked channels and channel verdicts survive browser/device changes | sync merge tests; extension block persists server-side |
 | R6 | Gate is cheap and bounded | deterministic gate per candidate; optional classifier ≤1 batch/topic, cached 30d, failure = keep |
-| R7 | Gate quality is measurable and reversible | fixture precision ≥ 0.90, recall ≥ 0.70; feature flag rollback |
+| R7 | Gate quality is measurable and reversible | fixture precision ≥ 0.90, recall ≥ 0.70; rollback by reverting the gate commit |
 
 ## 3. Design decisions
 
@@ -77,8 +77,10 @@ a semantic classifier only for ambiguous channels.
   misclassified an interview/gossip channel as a music artist in the probe).
   Failure keeps the channel (never drop on classifier failure). Disabled until
   the fixture benchmark proves it adds recall without false positives.
-- **D7 — Feature flag `gossipChannelGate`.** Default ON only after the fixture
-  and live smoke pass; OFF is the immediate rollback.
+- **D7 — Rollback is a commit revert, not a runtime flag.** The implemented
+  gate has no `gossipChannelGate` setting; reverting the gate commit restores
+  the exact-channel block path. A runtime flag can be added later if live A/B
+  needs it.
 
 ## 4. Implementation steps
 
@@ -251,13 +253,13 @@ before landing.
 | A2 | Assumption | Music-evidence exemption avoids killing artist channels | Fixture includes artist interviews/diss responses; holdout set |
 | A3 | Risk | Threshold overfits a small fixture | Holdout rows + 3-day A/B; tune thresholds only on train split |
 | A4 | Risk | Learned signatures over-suppress | Require ≥2 shared distinctive tokens + Jaccard ≥0.6; liked exemption |
-| A5 | Risk | Syncing blocked_channels changes per-browser semantics | LWW by timestamp; flag off restores local-only path |
+| A5 | Risk | Syncing blocked_channels changes per-browser semantics | LWW by timestamp; reverting the sync commit restores the local-only path |
 | A6 | Assumption | Optional classifier route has Jetson headroom | Gate on JetsonGate; cache; disabled by default |
 
 ## 8. Rollback
 
-- Set `gossipChannelGate = false` to restore the current exact-channel block
-  path.
+- Revert the deterministic-gate commit to restore the exact-channel block path;
+  there is no `gossipChannelGate` runtime flag in the implemented code.
 - Revert sync additions if merge conflicts appear; local `blocked_channels`
   remains functional.
 - Remove the optional classifier route if it exceeds the Jetson budget.
@@ -467,7 +469,8 @@ papers below map directly to guardrails that prevent false positives.
      abstain rate, missed-drop rate; re-calibrate on model/quantization change.
    - adversarial fixture: Nardwuar, Tiny Desk, beef documentary, mixed outlet,
      neutral gossip, diss tracks, industry analysis.
-   - rollback flag `gossipChannelGate`; kill switch for the classifier.
+   - rollback by commit revert; the classifier route stays disabled until a
+     live smoke, and its route can be removed without touching the gate.
 
 ### Build order
 

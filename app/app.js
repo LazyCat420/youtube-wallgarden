@@ -2255,7 +2255,7 @@ function tombstoneBlockedChannel(bc) {
     [key, nameKey].filter(Boolean).forEach(sigKey => {
         const sig = state.channelNegatives && state.channelNegatives[sigKey];
         if (sig && !sig.revoked) {
-            state.channelNegatives[sigKey] = { ...sig, revoked: true, t: now };
+            state.channelNegatives[sigKey] = { ...sig, revoked: true, t: Math.max(now, (sig.t || 0) + 1) };
             persistField("channel_negatives", state.channelNegatives);
         }
     });
@@ -5991,6 +5991,7 @@ function wireCardRatingButtons(card, video, videoTopicForRating) {
             ev.stopPropagation();
             const rating = parseInt(ev.currentTarget.dataset.rating, 10);
             const isAlreadyActive = ev.currentTarget.classList.contains("active");
+            const previousRating = state.videoRatings[video.id];
             
             if (isAlreadyActive) {
                 // Toggle OFF
@@ -6007,6 +6008,7 @@ function wireCardRatingButtons(card, video, videoTopicForRating) {
                 // Toggle ON or Switch rating
                 state.videoRatings[video.id] = rating;
                 if (rating === 5) {
+                    if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
                     if (!state.likedVideos.some(v => v.id === video.id)) {
                         state.likedVideos.push(video);
                     }
@@ -7089,11 +7091,13 @@ function playVideo(video) {
             e.preventDefault();
             e.stopPropagation();
             let graphRating;
-            if (state.videoRatings[video.id] === 5) {
+            const previousRating = state.videoRatings[video.id];
+            if (previousRating === 5) {
                 delete state.videoRatings[video.id];
                 state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
                 graphRating = -1; // Reverse like
             } else {
+                if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
                 state.videoRatings[video.id] = 5;
                 if (!state.likedVideos.some(v => v.id === video.id)) {
                     state.likedVideos.push(video);
@@ -8928,13 +8932,13 @@ const WG_NON_MUSIC_PREFIX_RE = /\b(how\s+to|how\s+|what\s+is|why\s+|slipcasting|
 // ── Gossip-channel gate (plan/gossip_channel_suppression.md, Steps 1-3) ──
 // Gossip is a channel FORMAT, not a topic: the gate scores a channel from its
 // name + recent titles + durations and drops the channel, never the topic.
-const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(down|his\s+|her\s+|their\s+)?silence|breaks?\s+down|talks?|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|podcast|interview|breaking|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside|reactions?)\b/i;
+const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(down|his\s+|her\s+|their\s+)?silence|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside)\b/i;
 // Explicit gossip brands may drop with a small sample. Generic format words
 // ("news", "podcast", "clips", ...) only add score; they must still pass the
 // sample-size and title-hit-rate guards, so "Jazz Podcast" is not dropped on
 // its name alone.
 const WG_GOSSIP_BRAND_RE = /\b(shade\s*room|say\s+cheese|hot\s*97|xxl|hip\s*hop\s+news|hiphop\s+history|willie\s+d|louaista|akademiks|big\s+ak|djvlad|vlad|tmz|hollywood\s+unlocked|love\s*&\s*hip\s*hop)\b/i;
-const WG_GOSSIP_NAME_RE = /\b(gossip|shade|tea|drama|rumou?rs?|exposed|clips|reactions?|podcast|news|uncensored|akademiks|djvlad|vlad|tmz|hollywood)\b/i;
+const WG_GOSSIP_NAME_RE = /\b(gossip|shade|tea|drama|rumou?rs?|exposed|uncensored|akademiks|djvlad|vlad|tmz|hollywood)\b/i;
 // Music-media channels whose titles read like gossip (guest names, "vs.")
 // but are music talk; never dropped. Compared on lowercased name, with and
 // without spaces ("NardwuarServiette", "NPR Music").
@@ -9112,7 +9116,7 @@ function channelGossipScore(profile, ctx) {
 /**
  * Deterministic channel verdict. Never drops a music-evidenced, allowlisted,
  * liked or subscribed channel. Music topics use the stricter 0.45 threshold
- * (gossip rides hip-hop/pop topics); a drop also needs >=25% gossip titles.
+ * (gossip rides hip-hop/pop topics); a drop also needs >=35% gossip titles.
  * ctx: { likedExempt, musicTopic?, musicArtists? }.
  */
 function shouldDropGossipChannel(profile, topic, ctx) {
@@ -9215,7 +9219,7 @@ function revokeChannelNegative(channelName, channelId) {
     const key = channelId || String(channelName || "").trim().toLowerCase();
     const sig = key && state.channelNegatives && state.channelNegatives[key];
     if (!sig || sig.revoked) return;
-    state.channelNegatives[key] = { ...sig, revoked: true, t: Date.now() };
+    state.channelNegatives[key] = { ...sig, revoked: true, t: Math.max(Date.now(), (sig.t || 0) + 1) };
     persistField("channel_negatives", state.channelNegatives);
     schedulePushRemoteState();
 }
@@ -12271,12 +12275,16 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
                 });
                 gossipVerdicts.set(profile, verdict);
             }
-            if (verdict.drop) {
+            // Outside music topics only an explicit gossip brand may drop:
+            // generic "podcast"/"news"/"interview" shapes must not kill a
+            // legitimate hobby channel.
+            const gossipScope = gossipMusicTopic || verdict.evidence.brandHit === 1;
+            if (verdict.drop && gossipScope) {
                 spamDropped["channel-gossip"] = (spamDropped["channel-gossip"] || 0) + 1;
                 rejectCandidate(v, "channel-gossip", verdict);
                 return false;
             }
-            if (!verdict.evidence.exempt && verdict.evidence.userNegative) {
+            if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) {
                 spamDropped["channel-gossip-similar"] = (spamDropped["channel-gossip-similar"] || 0) + 1;
                 rejectCandidate(v, "channel-gossip-similar", verdict);
                 return false;
