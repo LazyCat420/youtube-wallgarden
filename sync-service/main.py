@@ -51,6 +51,8 @@ from feed_candidates import record_candidates
 MONGO_URI = os.environ.get("MONGO_URI")
 DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 DOC_ID = "global"  # single monolithic document
+CHANNEL_PROFILE_TTL_MS = 30 * 86_400_000
+CHANNEL_PROFILE_MAX = 400
 
 # The music player's sync webhook: called after ratings change so the player
 # pulls the new likes without waiting for its own poll interval.
@@ -182,6 +184,27 @@ def _merge_blocked_channels(base, incoming):
     return out
 
 
+def _merge_channel_profiles(base, incoming, now_ms=None):
+    """LWW channel profiles, bounded like the client: drop entries older than
+    30 days and keep only the 400 newest. A profile is a cache, not a record;
+    unbounded growth would bloat the single global sync document."""
+    merged = _merge_lww_map(base, incoming)
+    if now_ms is None:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    live = []
+    for key, rec in merged.items():
+        if not isinstance(rec, dict):
+            continue
+        t = rec.get("t")
+        if isinstance(t, bool) or not isinstance(t, (int, float)):
+            continue
+        if now_ms - t > CHANNEL_PROFILE_TTL_MS:
+            continue
+        live.append((t, key, rec))
+    live.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return {key: rec for _, key, rec in live[:CHANNEL_PROFILE_MAX]}
+
+
 def _merge_playlists(base, incoming):
     """Merge { plId: { name, createdAt, deleted, t, videos: {vId:{p,t,v}} } }.
     Playlist meta (name/deleted/createdAt) is LWW on the playlist `t`; the
@@ -306,7 +329,7 @@ _MERGERS = {
     "resetAt": _merge_reset_at,
     "blocked_channels": _merge_blocked_channels,
     "channel_negatives": _merge_lww_map,
-    "channel_profiles": _merge_lww_map,
+    "channel_profiles": _merge_channel_profiles,
 }
 
 

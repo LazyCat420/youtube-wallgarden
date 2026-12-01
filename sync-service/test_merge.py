@@ -16,6 +16,7 @@ os.environ.setdefault("MONGO_URI", "mongodb://localhost:27017/?serverSelectionTi
 
 from main import (  # noqa: E402
     _merge_blocked_channels,
+    _merge_channel_profiles,
     _merge_fields,
     _merge_lww_map,
     _merge_playlists,
@@ -31,6 +32,32 @@ from brain_graph import (  # noqa: E402
     is_rejected_by_facets,
     rank_brain_topics,
 )
+
+
+# ── channel profiles: LWW plus client-matching TTL and cap ──────────────────
+
+def test_channel_profiles_expire_after_30_days():
+    now = 1_800_000_000_000
+    day = 86_400_000
+    out = _merge_channel_profiles(
+        {"old": {"t": now - 31 * day}, "fresh": {"t": now - day}},
+        {},
+        now_ms=now,
+    )
+    assert set(out) == {"fresh"}
+
+
+def test_channel_profiles_cap_at_400_newest():
+    now = 1_800_000_000_000
+    incoming = {f"c{i}": {"t": now - i} for i in range(450)}
+    out = _merge_channel_profiles({}, incoming, now_ms=now)
+    assert len(out) == 400
+    assert "c0" in out and "c399" in out and "c400" not in out
+
+
+def test_channel_profiles_ignore_missing_timestamps():
+    out = _merge_channel_profiles({"bad": {"name": "no t"}}, {}, now_ms=1_800_000_000_000)
+    assert out == {}
 
 
 # ── ratings / queue: per-key last-write-wins ────────────────────────────────
@@ -774,7 +801,7 @@ def test_merge_fields_carries_gossip_fields():
     blocked = {"ucx": {"name": "Chan", "id": "ucx", "t": 100, "blocked": True}}
     negatives = {"ucx": {"tokens": ["a"], "t": 100, "source": "x", "channelName": "Chan", "channelId": "ucx"}}
     profiles = {"p1": {"key": "p1", "name": "Chan", "channelId": "ucx", "titles": ["t1"], "durations": [10],
-                       "subs": 5, "verified": False, "topics": ["a"], "forms": ["f"], "t": 100}}
+                       "subs": 5, "verified": False, "topics": ["a"], "forms": ["f"], "t": 1_800_000_000_000}}
     existing = {}
     incoming = {"blocked_channels": blocked, "channel_negatives": negatives, "channel_profiles": profiles}
     merged = _merge_fields(existing, incoming)

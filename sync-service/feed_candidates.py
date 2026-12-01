@@ -76,6 +76,26 @@ def _clean_str(value, limit: int = 200) -> str:
     return value.strip()[:limit]
 
 
+_EVIDENCE_KEYS = (
+    "score", "titleCount", "titleHitRate", "nameHit", "brandHit",
+    "formatMismatch", "userNegative", "musicEvidence", "threshold", "exempt",
+)
+
+
+def _clean_evidence(value) -> dict:
+    """Keep only the bounded numeric/boolean channel-gate evidence fields."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key in _EVIDENCE_KEYS:
+        item = value.get(key)
+        if key == "exempt" and isinstance(item, bool):
+            out[key] = item
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            out[key] = float(item)
+    return out
+
+
 def _clean_tickers(value) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -112,6 +132,9 @@ def normalize_row(row, received_at: datetime | None = None) -> dict | None:
         "accepted": bool(row.get("accepted")),
         "rejected": rejected,
         "scam_pattern": scam_pattern,
+        "channel_gate": _clean_str(row.get("channel_gate"), 60) or None,
+        "channel_score": _as_float(row.get("channel_score")),
+        "channel_evidence": _clean_evidence(row.get("channel_evidence")),
         "tickers": _clean_tickers(row.get("tickers")),
         "drip_mode": _clean_str(row.get("drip_mode"), 20),
         "t": _as_int(row.get("t")),

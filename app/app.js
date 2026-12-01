@@ -2239,14 +2239,23 @@ function tombstoneBlockedChannel(bc) {
     const key = blockedChannelKey(bc);
     if (!key) return;
     const now = Date.now();
+    const t = Math.max(now, (bc.t || 0) + 1);
     if (!state.blockedChannelTombstones) state.blockedChannelTombstones = {};
-    state.blockedChannelTombstones[key] = { name: bc.name || "", id: bc.id || "", t: Math.max(now, (bc.t || 0) + 1) };
-    persistField("blocked_channel_tombstones", state.blockedChannelTombstones);
-    const sig = state.channelNegatives && state.channelNegatives[key];
-    if (sig && !sig.revoked) {
-        state.channelNegatives[key] = { ...sig, revoked: true, t: now };
-        persistField("channel_negatives", state.channelNegatives);
+    state.blockedChannelTombstones[key] = { name: bc.name || "", id: bc.id || "", t };
+    // Also tombstone the lowercased-name key: an extension block can arrive
+    // name-only, and that older record must not resurrect the channel.
+    const nameKey = String(bc.name || "").trim().toLowerCase();
+    if (nameKey && nameKey !== key) {
+        state.blockedChannelTombstones[nameKey] = { name: bc.name || "", id: bc.id || "", t };
     }
+    persistField("blocked_channel_tombstones", state.blockedChannelTombstones);
+    [key, nameKey].filter(Boolean).forEach(sigKey => {
+        const sig = state.channelNegatives && state.channelNegatives[sigKey];
+        if (sig && !sig.revoked) {
+            state.channelNegatives[sigKey] = { ...sig, revoked: true, t: now };
+            persistField("channel_negatives", state.channelNegatives);
+        }
+    });
 }
 
 /** Sync form of the blocklist plus unblock tombstones, keyed by blockedChannelKey. */
@@ -3235,7 +3244,8 @@ function _wgApplyRemoteFields(fields) {
                         && String(bc.name).trim().toLowerCase() === String(rec.name).trim().toLowerCase());
                 const idx = state.blockedChannels.findIndex(sameChannel);
                 const local = idx >= 0 ? state.blockedChannels[idx] : null;
-                const tombKeys = rec.id && rec.id !== key ? [key, rec.id] : [key];
+                const nameKey = String(rec.name || "").trim().toLowerCase();
+                const tombKeys = Array.from(new Set([key, rec.id, nameKey].filter(Boolean)));
                 const tomb = tombKeys.map(k => tombs[k]).filter(Boolean)
                     .sort((a, b) => (b.t || 0) - (a.t || 0))[0] || null;
                 if (rec.blocked === true) {
@@ -3252,7 +3262,25 @@ function _wgApplyRemoteFields(fields) {
                         if (tombs[k] && (tombs[k].t || 0) <= rec.t) { delete tombs[k]; tombsChanged = true; }
                     });
                     // A block pulled from another device teaches the gate too.
-                    if (learned) recordChannelNegative(rec.name || rec.id || key, rec.id || "", "block", []);
+                    // Use the block's own timestamp and never clobber a richer
+                    // synced signature (which may arrive later in this payload).
+                    if (learned) {
+                        const negKey = rec.id || key;
+                        const existing = state.channelNegatives[negKey]
+                            || state.channelNegatives[key]
+                            || (nameKey && state.channelNegatives[nameKey]);
+                        if (!existing || !Array.isArray(existing.tokens) || existing.tokens.length === 0) {
+                            if (!state.channelNegatives) state.channelNegatives = {};
+                            state.channelNegatives[negKey] = {
+                                tokens: channelNegativeTokens(rec.name || rec.id || key, []),
+                                t: rec.t,
+                                source: "block",
+                                channelName: rec.name || "",
+                                channelId: rec.id || ""
+                            };
+                            persistField("channel_negatives", state.channelNegatives);
+                        }
+                    }
                 } else if (rec.blocked === false) {
                     if (local && (local.t || 0) >= rec.t) return;
                     if (local) {
@@ -8885,7 +8913,12 @@ const WG_NON_MUSIC_PREFIX_RE = /\b(how\s+to|how\s+|what\s+is|why\s+|slipcasting|
 // Gossip is a channel FORMAT, not a topic: the gate scores a channel from its
 // name + recent titles + durations and drops the channel, never the topic.
 const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(down|his\s+|her\s+|their\s+)?silence|breaks?\s+down|talks?|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|podcast|interview|breaking|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside|reactions?)\b/i;
-const WG_GOSSIP_NAME_RE = /\b(gossip|shade\s*room|say\s+cheese|hot\s*97|xxl|hip\s*hop\s+news|hiphop\s+history|willie\s+d|louaista|shade|tea|drama|rumou?rs?|exposed|clips|reactions?|podcast|news|uncensored|akademiks|djvlad|vlad|tmz|hollywood|love\s*&\s*hip\s*hop)\b/i;
+// Explicit gossip brands may drop with a small sample. Generic format words
+// ("news", "podcast", "clips", ...) only add score; they must still pass the
+// sample-size and title-hit-rate guards, so "Jazz Podcast" is not dropped on
+// its name alone.
+const WG_GOSSIP_BRAND_RE = /\b(shade\s*room|say\s+cheese|hot\s*97|xxl|hip\s*hop\s+news|hiphop\s+history|willie\s+d|louaista|akademiks|big\s+ak|djvlad|vlad|tmz|hollywood\s+unlocked|love\s*&\s*hip\s*hop)\b/i;
+const WG_GOSSIP_NAME_RE = /\b(gossip|shade|tea|drama|rumou?rs?|exposed|clips|reactions?|podcast|news|uncensored|akademiks|djvlad|vlad|tmz|hollywood)\b/i;
 // Music-media channels whose titles read like gossip (guest names, "vs.")
 // but are music talk; never dropped. Compared on lowercased name, with and
 // without spaces ("NardwuarServiette", "NPR Music").
@@ -9036,7 +9069,9 @@ function channelMusicEvidence(profile, ctx) {
 function channelGossipParts(profile, ctx) {
     const titles = profile.titles || [];
     const titleHitRate = titles.length ? titles.filter(t => WG_GOSSIP_TITLE_RE.test(t)).length / titles.length : 0;
-    const nameHit = WG_GOSSIP_NAME_RE.test(profile.name || "") ? 1 : 0;
+    const name = profile.name || "";
+    const nameHit = WG_GOSSIP_NAME_RE.test(name) ? 1 : 0;
+    const brandHit = WG_GOSSIP_BRAND_RE.test(name) ? 1 : 0;
     const durations = (profile.durations || []).filter(d => Number.isFinite(d));
     let formatMismatch = 0;
     if (durations.length) {
@@ -9051,7 +9086,7 @@ function channelGossipParts(profile, ctx) {
     // The channel NAME is a stronger gossip signal than one title hit; titles
     // still have to agree (or the name has to be explicit) before a drop.
     const score = 0.45 * titleHitRate + 0.30 * nameHit + 0.15 * formatMismatch + 0.10 * userNegative - 0.50 * musicEvidence;
-    return { score, titleHitRate, nameHit, formatMismatch, userNegative, musicEvidence };
+    return { score, titleHitRate, nameHit, brandHit, formatMismatch, userNegative, musicEvidence };
 }
 
 function channelGossipScore(profile, ctx) {
@@ -9073,12 +9108,13 @@ function shouldDropGossipChannel(profile, topic, ctx) {
     const exempt = parts.musicEvidence >= 0.5;
     const musicTopic = typeof c.musicTopic === "boolean" ? c.musicTopic : isMusicDiscoveryTopic(topic);
     const threshold = musicTopic ? 0.45 : 0.60;
-    // An explicit gossip name is enough with any sample; an unnamed channel
-    // needs at least 4 titles before a drop is safe.
+    // An explicit gossip BRAND is enough with any sample; a generic name word
+    // ("news", "podcast", ...) is not. Every other channel needs at least 4
+    // titles and a real title-hit rate before a drop is safe.
     const titleCount = (profile.titles || []).length;
-    const enoughSample = parts.nameHit === 1 || titleCount >= 4;
+    const enoughSample = parts.brandHit === 1 || titleCount >= 4;
     const drop = !exempt && enoughSample && parts.score >= threshold - 1e-9
-        && (parts.nameHit === 1 || parts.titleHitRate >= 0.35);
+        && (parts.brandHit === 1 || parts.titleHitRate >= 0.35);
     return {
         drop,
         score: parts.score,
@@ -9088,6 +9124,7 @@ function shouldDropGossipChannel(profile, topic, ctx) {
             titleCount,
             titleHitRate: parts.titleHitRate,
             nameHit: parts.nameHit,
+            brandHit: parts.brandHit,
             formatMismatch: parts.formatMismatch,
             userNegative: parts.userNegative,
             musicEvidence: parts.musicEvidence,

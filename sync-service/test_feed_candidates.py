@@ -62,6 +62,34 @@ def test_normalize_clamps_and_types_fields():
     assert "junk" not in doc
 
 
+def test_normalize_retains_channel_gate_fields():
+    doc = normalize_row({
+        "video_id": "v1",
+        "channel_gate": "channel-gossip",
+        "channel_score": 0.81,
+        "channel_evidence": {
+            "score": 0.81, "titleCount": 5, "titleHitRate": 0.8,
+            "nameHit": 1, "brandHit": 0, "formatMismatch": 1,
+            "userNegative": 0, "musicEvidence": 0.0, "threshold": 0.45,
+            "exempt": False, "junk": "ignored",
+        },
+    })
+    assert doc["channel_gate"] == "channel-gossip"
+    assert doc["channel_score"] == 0.81
+    assert doc["channel_evidence"]["score"] == 0.81
+    assert doc["channel_evidence"]["titleCount"] == 5.0
+    assert doc["channel_evidence"]["exempt"] is False
+    assert "junk" not in doc["channel_evidence"]
+
+
+def test_normalize_cleans_bad_channel_evidence():
+    doc = normalize_row({"video_id": "v1", "channel_gate": 7, "channel_score": "high",
+                         "channel_evidence": {"score": "x", "exempt": "yes", "titleCount": True}})
+    assert doc["channel_gate"] is None
+    assert doc["channel_score"] == 0.0
+    assert doc["channel_evidence"] == {}
+
+
 def test_normalize_caps_tickers():
     doc = normalize_row({"video_id": "v1", "tickers": [f"T{i}" for i in range(20)]})
     assert len(doc["tickers"]) == 8

@@ -22,6 +22,7 @@ const gate = get("gateAndRankDiscoveryVideos");
 const applyRemote = get("_wgApplyRemoteFields");
 const syncSnapshot = get("_wgSyncSnapshot");
 const blockedSyncMap = get("blockedChannelSyncMap");
+const tombstoneBlockedChannel = get("tombstoneBlockedChannel");
 const policyFor = get("getTopicPolicy");
 const invalidateLiked = get("invalidateLikedChannelCache");
 const flush = ctx.window.wgFlushFeedCandidates;
@@ -37,6 +38,7 @@ const resetState = () => {
     state.ratingStates = {};
     state.channels = [];
     state.blockedChannels = [];
+    state.blockedChannelTombstones = {};
     invalidateLiked();
 };
 
@@ -330,6 +332,64 @@ console.log("Running Channel Gossip Gate Tests...\n");
     assert.deepStrictEqual(plain(blockedSyncMap()), plain(snap.blocked_channels), "snapshot carries the same map");
     assert.strictEqual(snap.blocked_channels.UCtmz.blocked, true);
     console.log("✅ remote sync: legacy key match, tombstone, stale resurrection blocked, newer block wins");
+}
+
+// 8b. Name-only remote blocks cannot bypass an ID-keyed tombstone, and
+// unblocking a channel also tombstones its lowercased-name key.
+{
+    resetState();
+    state.blockedChannelTombstones = { tmz: { name: "TMZ", id: "UCtmz", t: 200 } };
+    applyRemote({ blocked_channels: { tmz: { name: "TMZ", id: "", t: 100, blocked: true } } });
+    assert.strictEqual(state.blockedChannels.length, 0, "name-only block is cancelled by the name tombstone");
+
+    resetState();
+    state.blockedChannels = [{ name: "TMZ", id: "UCtmz", t: 100 }];
+    state.blockedChannelTombstones = {};
+    tombstoneBlockedChannel(state.blockedChannels[0]);
+    assert.strictEqual(state.blockedChannelTombstones.UCtmz.t > 100, true, "id tombstone written");
+    assert.strictEqual(state.blockedChannelTombstones.tmz.t > 100, true, "lowercased-name tombstone written");
+    console.log("✅ name-only remote block blocked by name tombstone; unblock tombstones both keys");
+}
+
+// 8c. A remote block must not clobber a richer synced negative signature
+// with a title-less fallback stamped Date.now().
+{
+    resetState();
+    state.channelNegatives = {
+        UCtmz: { tokens: ["tmz", "drama", "exclusive"], t: 100, source: "block", channelName: "TMZ", channelId: "UCtmz" },
+    };
+    applyRemote({ blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
+    assert.deepStrictEqual(state.channelNegatives.UCtmz.tokens, ["tmz", "drama", "exclusive"], "richer signature preserved");
+    assert.strictEqual(state.channelNegatives.UCtmz.t, 100, "timestamp not replaced by Date.now()");
+
+    resetState();
+    applyRemote({ blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
+    assert.ok(state.channelNegatives.UCtmz, "remote block still teaches a fallback signature");
+    assert.strictEqual(state.channelNegatives.UCtmz.t, 150, "fallback uses the block timestamp");
+    assert.ok(state.channelNegatives.UCtmz.tokens.length >= 1, "fallback has name tokens");
+    console.log("✅ remote block preserves richer negatives and stamps fallback with block time");
+}
+
+// 8d. Generic name words do not bypass sample/title guards; explicit brands do.
+{
+    resetState();
+    const generic = { name: "Jazz Podcast", titles: ["Live at the Village Vanguard"], durations: [1200], forms: [] };
+    const genericVerdict = plain(shouldDropGossipChannel(generic, "hip hop", { musicTopic: true }));
+    assert.strictEqual(genericVerdict.drop, false, "generic name word + 0% gossip titles does not drop");
+    assert.strictEqual(genericVerdict.evidence.brandHit, 0);
+
+    const news = {
+        name: "BBC News",
+        titles: ["Election results explained", "Budget statement live", "Storm damage report", "Court ruling today", "Market update"],
+        durations: [700, 700, 700, 700, 700], forms: [],
+    };
+    assert.strictEqual(plain(shouldDropGossipChannel(news, "hip hop", { musicTopic: true })).drop, false, "generic news channel with no gossip titles does not drop");
+
+    const brand = { name: "THE SHADE ROOM", titles: ["Chris Brown Reacts to Leaked Track"], durations: [700], forms: [] };
+    const brandVerdict = plain(shouldDropGossipChannel(brand, "hip hop", { musicTopic: true }));
+    assert.strictEqual(brandVerdict.drop, true, "explicit gossip brand drops with a small sample");
+    assert.strictEqual(brandVerdict.evidence.brandHit, 1);
+    console.log("✅ generic names need title hits; explicit brands keep the small-sample drop");
 }
 
 // 9. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
