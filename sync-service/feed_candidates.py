@@ -103,9 +103,10 @@ def _clean_evidence(value) -> dict:
     out = {}
     for key in _EVIDENCE_KEYS:
         item = value.get(key)
-        if key == "exempt" and isinstance(item, bool):
-            out[key] = item
-        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+        if key == "exempt":
+            if isinstance(item, bool):
+                out[key] = item
+        elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
             out[key] = float(item)
     return out
 

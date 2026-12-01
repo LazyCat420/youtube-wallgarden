@@ -2252,13 +2252,9 @@ function tombstoneBlockedChannel(bc) {
         state.blockedChannelTombstones[nameKey] = { name: bc.name || "", id: bc.id || "", t };
     }
     persistField("blocked_channel_tombstones", state.blockedChannelTombstones);
-    [key, nameKey].filter(Boolean).forEach(sigKey => {
-        const sig = state.channelNegatives && state.channelNegatives[sigKey];
-        if (sig && !sig.revoked) {
-            state.channelNegatives[sigKey] = { ...sig, revoked: true, t: Math.max(now, (sig.t || 0) + 1) };
-            persistField("channel_negatives", state.channelNegatives);
-        }
-    });
+    // Scan by id and normalized name so a name-only block still revokes the
+    // ID-keyed signature recorded from a video.
+    revokeChannelNegative(bc.name, bc.id);
 }
 
 /** Sync form of the blocklist plus unblock tombstones, keyed by blockedChannelKey. */
@@ -3279,14 +3275,14 @@ function _wgApplyRemoteFields(fields) {
                     });
                     // A block pulled from another device teaches the gate too.
                     // Use the block's own timestamp and never clobber a richer
-                    // synced signature (which may arrive later in this payload).
+                    // synced signature (merged before this block).
                     if (learned) {
                         const negKey = rec.id || key;
                         if (!state.channelNegatives) state.channelNegatives = {};
                         const existing = state.channelNegatives[negKey]
                             || state.channelNegatives[key]
                             || (nameKey && state.channelNegatives[nameKey]);
-                        if (existing && existing.revoked) {
+                        if (existing && existing.revoked && rec.t > (existing.t || 0)) {
                             // A newer remote block re-teaches a signature this
                             // device had unlearned; keep its richer tokens.
                             state.channelNegatives[negKey] = {
@@ -8939,9 +8935,9 @@ const WG_NON_MUSIC_PREFIX_RE = /\b(how\s+to|how\s+|what\s+is|why\s+|slipcasting|
 // name + recent titles + durations and drops the channel, never the topic.
 const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(down|his\s+|her\s+|their\s+)?silence|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside)\b/i;
 // Explicit gossip brands may drop with a small sample. Generic format words
-// ("news", "podcast", "clips", ...) only add score; they must still pass the
-// sample-size and title-hit-rate guards, so "Jazz Podcast" is not dropped on
-// its name alone.
+// ("news", "podcast", "clips", ...) are not gossip name evidence; every other
+// channel must pass the sample-size and title-hit-rate guards, so
+// "Jazz Podcast" is not dropped on its name alone.
 const WG_GOSSIP_BRAND_RE = /\b(shade\s*room|say\s+cheese|hot\s*97|xxl|hip\s*hop\s+news|hiphop\s+history|willie\s+d|louaista|akademiks|big\s+ak|djvlad|vlad|tmz|hollywood\s+unlocked|love\s*&\s*hip\s*hop)\b/i;
 const WG_GOSSIP_NAME_RE = /\b(gossip|shade|tea|drama|rumou?rs?|exposed|uncensored|akademiks|djvlad|vlad|tmz|hollywood)\b/i;
 // Music-media channels whose titles read like gossip (guest names, "vs.")
@@ -8997,11 +8993,13 @@ function buildChannelProfiles(videos) {
     Object.values(profiles).forEach(p => {
         const cached = cache[p.key];
         if (!cached || (now - (cached.t || 0)) >= WG_CHANNEL_PROFILE_TTL_MS) return;
-        (Array.isArray(cached.titles) ? cached.titles : []).forEach(title => {
-            if (p.titles.length < 10 && title && !p.titles.includes(title)) p.titles.push(title);
-        });
-        (Array.isArray(cached.durations) ? cached.durations : []).forEach(d => {
-            if (p.durations.length < 10 && typeof d === "number" && Number.isFinite(d)) p.durations.push(d);
+        const cachedTitles = Array.isArray(cached.titles) ? cached.titles : [];
+        const cachedDurations = Array.isArray(cached.durations) ? cached.durations : [];
+        cachedTitles.forEach((title, idx) => {
+            if (p.titles.length >= 10 || !title || p.titles.includes(title)) return;
+            p.titles.push(title);
+            const d = cachedDurations[idx];
+            if (typeof d === "number" && Number.isFinite(d) && p.durations.length < 10) p.durations.push(d);
         });
         if (p.subs === null && Number.isFinite(Number(cached.subs)) && cached.subs !== null) p.subs = Number(cached.subs);
         if (cached.verified === true) p.verified = true;
@@ -12299,7 +12297,7 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
                 rejectCandidate(v, "channel-gossip", verdict);
                 return false;
             }
-            if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) {
+            if (!verdict.evidence.exempt && verdict.evidence.userNegative) {
                 spamDropped["channel-gossip-similar"] = (spamDropped["channel-gossip-similar"] || 0) + 1;
                 rejectCandidate(v, "channel-gossip-similar", verdict);
                 return false;

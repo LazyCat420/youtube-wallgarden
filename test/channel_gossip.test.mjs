@@ -443,7 +443,15 @@ console.log("Running Channel Gossip Gate Tests...\n");
     saveBlocked();
     assert.strictEqual(state.blockedChannelTombstones.UCtmz, undefined, "local re-block retires id tombstone");
     assert.strictEqual(state.blockedChannelTombstones.tmz, undefined, "local re-block retires name tombstone");
-    console.log("✅ name-only remote block blocked by name tombstone; unblock tombstones both keys; re-block retires both");
+
+    resetState();
+    state.channelNegatives = {
+        UCtmz: { tokens: ["tmz", "drama"], t: 100, source: "block", channelName: "TMZ", channelId: "UCtmz" },
+    };
+    state.blockedChannels = [{ name: "TMZ", id: "", t: 100 }];
+    tombstoneBlockedChannel(state.blockedChannels[0]);
+    assert.strictEqual(state.channelNegatives.UCtmz.revoked, true, "name-only unblock revokes the ID-keyed signature");
+    console.log("✅ name-only remote block blocked by name tombstone; unblock tombstones both keys; re-block retires both; name-only unblock revokes ID signature");
 }
 
 // 8c. A remote block must not clobber a richer synced negative signature
@@ -479,6 +487,13 @@ console.log("Running Channel Gossip Gate Tests...\n");
     applyRemote({ blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
     assert.strictEqual(state.channelNegatives.UCtmz.revoked, false, "remote re-block re-teaches a revoked signature");
     assert.deepStrictEqual(state.channelNegatives.UCtmz.tokens, ["tmz", "drama"], "re-taught signature keeps richer tokens");
+
+    resetState();
+    state.channelNegatives = {
+        UCtmz: { tokens: ["tmz", "drama"], t: 200, source: "block", revoked: true, channelName: "TMZ", channelId: "UCtmz" },
+    };
+    applyRemote({ blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
+    assert.strictEqual(state.channelNegatives.UCtmz.revoked, true, "older remote block cannot undo a newer revocation");
     console.log("✅ remote block preserves richer negatives and stamps fallback with block time");
 }
 
@@ -552,6 +567,20 @@ console.log("Running Channel Gossip Gate Tests...\n");
     revokeChannelNegative("TMZ", "UCtmz");
     assert.strictEqual(state.channelNegatives.tmz.revoked, true, "name-only signature revoked when the video has an id");
     console.log("✅ name-only block/id merge and cross-key revocation");
+}
+
+// 8g. Cached durations are added only with their new title, so repeated
+// gating passes cannot duplicate a duration.
+{
+    resetState();
+    state.channelProfiles = {
+        UCcache: { titles: ["Trap House"], durations: [700], t: now, name: "Cached", channelId: "UCcache" },
+    };
+    const videos = [{ id: "c1", title: "Trap House", channelName: "Cached", channelId: "UCcache", duration: 700 }];
+    const profile = plain(buildChannelProfiles(videos)).UCcache;
+    assert.deepStrictEqual(profile.titles, ["Trap House"], "cached title deduped");
+    assert.deepStrictEqual(profile.durations, [700], "cached duration not duplicated");
+    console.log("✅ cached profile keeps titles and durations aligned");
 }
 
 // 9. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
