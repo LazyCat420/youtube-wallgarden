@@ -8870,8 +8870,8 @@ const WG_NON_MUSIC_PREFIX_RE = /\b(how\s+to|how\s+|what\s+is|why\s+|slipcasting|
 // ── Gossip-channel gate (plan/gossip_channel_suppression.md, Steps 1-3) ──
 // Gossip is a channel FORMAT, not a topic: the gate scores a channel from its
 // name + recent titles + durations and drops the channel, never the topic.
-const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(his\s+|her\s+|their\s+)?silence|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leaked|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|podcast|interview\s+clip|reactions?)\b/i;
-const WG_GOSSIP_NAME_RE = /\b(gossip|shade|tea|drama|rumou?rs?|exposed|clips|reactions?|podcast|news|uncensored|akademiks|vlad|tmz|hollywood|love\s*&\s*hip\s*hop)\b/i;
+const WG_GOSSIP_TITLE_RE = /\b(respond(s|ed|ing)?\s+to|react(s|ed|ing)?\s+to|claps?\s+back|address(es|ed)|breaks?\s+(down|his\s+|her\s+|their\s+)?silence|breaks?\s+down|talks?|sues?|sued|arrest(ed|s)?|jail|court|custody|divorce|ex[- ]|girlfriend|boyfriend|wife|husband|mother|cousin|first\s+words|speaks?|alleged|affair|cheat(s|ed|ing)?|diss(es|ed)?|expos(es|ed)|shade|beef|drama|tea|rumou?rs?|leak(s|ed)?|claims?|accus(es|ed|e)|call(s|ed|ing)?\s+out|podcast|interview|breaking|unreleased|disturbing|downfall|getting\s+worse|files?|tells?\s+(his|her|their)\s+side|shares?\s+(his|her|their)\s+side|falling\s+out|tried\s+to\s+warn|figured\s+out|was\s+right\s+about|running\s+from|the\s+real\s+reason|inside|reactions?)\b/i;
+const WG_GOSSIP_NAME_RE = /\b(gossip|shade\s*room|say\s+cheese|hot\s*97|xxl|hip\s*hop\s+news|hiphop\s+history|willie\s+d|louaista|shade|tea|drama|rumou?rs?|exposed|clips|reactions?|podcast|news|uncensored|akademiks|djvlad|vlad|tmz|hollywood|love\s*&\s*hip\s*hop)\b/i;
 // Music-media channels whose titles read like gossip (guest names, "vs.")
 // but are music talk; never dropped. Compared on lowercased name, with and
 // without spaces ("NardwuarServiette", "NPR Music").
@@ -9005,7 +9005,11 @@ function channelMusicEvidence(profile, ctx) {
     if (/\s-\sTopic$/i.test(name)) return 1;
     let evidence = 0;
     if (/vevo|records|official/i.test(name)) evidence = Math.max(evidence, 0.8);
-    if ((profile.titles || []).some(t => WG_MUSIC_TITLE_HINT_RE.test(t))) evidence = Math.max(evidence, 0.8);
+    // A single official-video title must not exempt a gossip-heavy channel:
+    // scale the hint by the share of titles that look like releases.
+    const titles = profile.titles || [];
+    const hintShare = titles.length ? titles.filter(t => WG_MUSIC_TITLE_HINT_RE.test(t)).length / titles.length : 0;
+    if (hintShare > 0) evidence = Math.max(evidence, 0.8 * hintShare);
     if (evidence < 0.7) {
         const artists = c.musicArtists || new Set((getMusicSeeds().artists || []).map(compactArtistName).filter(Boolean));
         const compact = compactArtistName(name);
@@ -9030,7 +9034,9 @@ function channelGossipParts(profile, ctx) {
     }
     const userNegative = isChannelGossipSimilar(profile) ? 1 : 0;
     const musicEvidence = channelMusicEvidence(profile, ctx);
-    const score = 0.55 * titleHitRate + 0.20 * nameHit + 0.15 * formatMismatch + 0.10 * userNegative - 0.50 * musicEvidence;
+    // The channel NAME is a stronger gossip signal than one title hit; titles
+    // still have to agree (or the name has to be explicit) before a drop.
+    const score = 0.45 * titleHitRate + 0.30 * nameHit + 0.15 * formatMismatch + 0.10 * userNegative - 0.50 * musicEvidence;
     return { score, titleHitRate, nameHit, formatMismatch, userNegative, musicEvidence };
 }
 
@@ -9053,13 +9059,19 @@ function shouldDropGossipChannel(profile, topic, ctx) {
     const exempt = parts.musicEvidence >= 0.5;
     const musicTopic = typeof c.musicTopic === "boolean" ? c.musicTopic : isMusicDiscoveryTopic(topic);
     const threshold = musicTopic ? 0.45 : 0.60;
-    const drop = !exempt && parts.score >= threshold && parts.titleHitRate >= 0.25;
+    // An explicit gossip name is enough with any sample; an unnamed channel
+    // needs at least 4 titles before a drop is safe.
+    const titleCount = (profile.titles || []).length;
+    const enoughSample = parts.nameHit === 1 || titleCount >= 4;
+    const drop = !exempt && enoughSample && parts.score >= threshold - 1e-9
+        && (parts.nameHit === 1 || parts.titleHitRate >= 0.35);
     return {
         drop,
         score: parts.score,
         reason: drop ? "channel-gossip" : null,
         evidence: {
             score: parts.score,
+            titleCount,
             titleHitRate: parts.titleHitRate,
             nameHit: parts.nameHit,
             formatMismatch: parts.formatMismatch,
