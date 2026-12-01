@@ -1,7 +1,9 @@
 # Gossip-channel suppression — plan
 
-Date: 2026-11-30. Status: **proposed, not built**.
-Sources: current `master` code in `app/app.js` (14,505 lines), `app/ontology.js`,
+Date: 2026-11-30. Status: **implemented** (deterministic gate, music supply,
+sync fields, extension block persistence, classifier route). The classifier
+route exists but app integration remains disabled/shadow until live smoke.
+Sources: current `master` code in `app/app.js`, `app/ontology.js`,
 `extension/scripts/*`, `sync-service/*`, and the existing classifier route in
 `agents/lazy-agent-service/src/routes/WallgardenRoutes.ts`.
 
