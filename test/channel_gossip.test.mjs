@@ -531,6 +531,10 @@ console.log("Running Channel Gossip Gate Tests...\n");
     const ranked = gate(videos, "joinery", policyFor("joinery"));
     assert.strictEqual(ranked.length, 3, "generic podcast is not dropped outside music topics");
 
+    recordChannelNegative("Jazz Podcast", "UCjazzpod", "dislike", ["Artist responds to fan questions"]);
+    const learnedRanked = gate(videos, "joinery", policyFor("joinery"));
+    assert.strictEqual(learnedRanked.length, 3, "learned signature does not drop a non-gossip channel outside music topics");
+
     const brandVideos = [
         video("tmz1", "TMZ", "UCtmz", "Artist responds to fan questions"),
         video("tmz2", "TMZ", "UCtmz", "Artist responds to criticism"),

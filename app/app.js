@@ -12324,7 +12324,10 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
                 rejectCandidate(v, "channel-gossip", verdict);
                 return false;
             }
-            if (!verdict.evidence.exempt && verdict.evidence.userNegative) {
+            // Learned signatures stay inside the gossip scope: a block/dislike
+            // teaches a format, and applying it to an unrelated non-gossip
+            // channel outside music topics risks false drops.
+            if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) {
                 spamDropped["channel-gossip-similar"] = (spamDropped["channel-gossip-similar"] || 0) + 1;
                 rejectCandidate(v, "channel-gossip-similar", verdict);
                 return false;
