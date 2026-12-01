@@ -9070,8 +9070,8 @@ function channelGossipParts(profile, ctx) {
     const titles = profile.titles || [];
     const titleHitRate = titles.length ? titles.filter(t => WG_GOSSIP_TITLE_RE.test(t)).length / titles.length : 0;
     const name = profile.name || "";
-    const nameHit = WG_GOSSIP_NAME_RE.test(name) ? 1 : 0;
     const brandHit = WG_GOSSIP_BRAND_RE.test(name) ? 1 : 0;
+    const nameHit = brandHit || WG_GOSSIP_NAME_RE.test(name) ? 1 : 0;
     const durations = (profile.durations || []).filter(d => Number.isFinite(d));
     let formatMismatch = 0;
     if (durations.length) {
