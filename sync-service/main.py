@@ -128,6 +128,9 @@ SYNC_FIELDS = [
     "avoided",
     "rejectedFacets",
     "resetAt",
+    "blocked_channels",
+    "channel_negatives",
+    "channel_profiles",
 ]
 
 
@@ -153,6 +156,29 @@ def _merge_watched(base, incoming):
             out[vid] = max(out.get(vid, 0) or 0, ts or 0)
         except TypeError:
             out[vid] = ts
+    return out
+
+
+def _merge_blocked_channels(base, incoming):
+    """Per-key LWW over { key: { name, id, t, blocked } }. The newest record
+    wins, so a `blocked:false` tombstone with a newer `t` overrides an older
+    active block instead of resurrecting it. Garbage keys/records are skipped
+    and a non-dict base is tolerated."""
+    out = dict(base) if isinstance(base, dict) else {}
+    for key, rec in (incoming or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        t = rec.get("t")
+        if isinstance(t, bool) or not isinstance(t, (int, float)):
+            t = 0
+        cur = out.get(key)
+        cur_t = 0
+        if isinstance(cur, dict):
+            ct = cur.get("t")
+            if isinstance(ct, (int, float)) and not isinstance(ct, bool):
+                cur_t = ct
+        if cur is None or t >= cur_t:
+            out[key] = rec
     return out
 
 
@@ -278,6 +304,9 @@ _MERGERS = {
     "avoided": _merge_lww_map,
     "rejectedFacets": _merge_lww_map,
     "resetAt": _merge_reset_at,
+    "blocked_channels": _merge_blocked_channels,
+    "channel_negatives": _merge_lww_map,
+    "channel_profiles": _merge_lww_map,
 }
 
 

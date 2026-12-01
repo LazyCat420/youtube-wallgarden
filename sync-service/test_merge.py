@@ -15,6 +15,7 @@ import os
 os.environ.setdefault("MONGO_URI", "mongodb://localhost:27017/?serverSelectionTimeoutMS=1")
 
 from main import (  # noqa: E402
+    _merge_blocked_channels,
     _merge_fields,
     _merge_lww_map,
     _merge_playlists,
@@ -698,6 +699,97 @@ def test_frontier_seeds_endpoint_empty_doc_returns_no_seeds():
         assert body["profile"] is None
     finally:
         sync_main._state = original
+
+
+# ── blocked_channels: per-key LWW with surviving tombstones ─────────────────
+
+def test_blocked_channels_newer_wins():
+    base = {"UCabc": {"name": "Chan", "id": "UCabc", "t": 100, "blocked": True}}
+    inc = {"UCabc": {"name": "Chan", "id": "UCabc", "t": 200, "blocked": False}}
+    out = _merge_blocked_channels(base, inc)
+    assert out["UCabc"]["blocked"] is False
+    assert out["UCabc"]["t"] == 200
+
+
+def test_blocked_channels_stale_ignored():
+    base = {"UCabc": {"name": "Chan", "id": "UCabc", "t": 100, "blocked": True}}
+    inc = {"UCabc": {"name": "Chan", "id": "UCabc", "t": 50, "blocked": False}}
+    out = _merge_blocked_channels(base, inc)
+    assert out["UCabc"]["blocked"] is True
+    assert out["UCabc"]["t"] == 100
+
+
+def test_blocked_channels_tombstone_propagates():
+    base = {"ucx": {"name": "Chan", "id": "ucx", "t": 100, "blocked": True}}
+    inc = {"ucx": {"name": "Chan", "id": "ucx", "t": 300, "blocked": False}}
+    assert _merge_blocked_channels(base, inc)["ucx"]["blocked"] is False
+
+
+def test_blocked_channels_disjoint_union():
+    base = {"a": {"name": "A", "id": "a", "t": 1, "blocked": True}}
+    inc = {"b": {"name": "B", "id": "b", "t": 1, "blocked": True}}
+    assert set(_merge_blocked_channels(base, inc)) == {"a", "b"}
+
+
+def test_blocked_channels_equal_t_takes_incoming():
+    base = {"a": {"name": "A", "id": "a", "t": 100, "blocked": True}}
+    inc = {"a": {"name": "A", "id": "a", "t": 100, "blocked": False}}
+    assert _merge_blocked_channels(base, inc)["a"]["blocked"] is False
+
+
+def test_blocked_channels_tolerates_garbage():
+    base = {"a": {"name": "A", "id": "a", "t": 1, "blocked": True}}
+    out = _merge_blocked_channels(base, {"a": "garbage", "b": None, "c": 5})
+    assert out == base
+    assert _merge_blocked_channels(None, {"x": {"name": "X", "id": "x", "t": 1, "blocked": True}})["x"]["blocked"] is True
+    assert _merge_blocked_channels("garbage", {}) == {}
+
+
+# ── channel_negatives / channel_profiles: per-key LWW ───────────────────────
+
+def test_channel_negatives_lww():
+    base = {"ucx": {"tokens": ["a"], "t": 100, "source": "x", "channelName": "Chan", "channelId": "ucx"}}
+    inc = {"ucx": {"tokens": ["a", "b"], "t": 200, "source": "y", "channelName": "Chan", "channelId": "ucx"}}
+    merged = _merge_lww_map(base, inc)
+    assert merged["ucx"]["tokens"] == ["a", "b"]
+    assert merged["ucx"]["source"] == "y"
+    stale = {"ucx": {"tokens": [], "t": 50, "source": "z", "channelName": "Chan", "channelId": "ucx"}}
+    assert _merge_lww_map(base, stale)["ucx"]["source"] == "x"
+
+
+def test_channel_profiles_lww():
+    base = {"p1": {"key": "p1", "name": "Chan", "channelId": "ucx", "titles": ["t1"],
+                   "durations": [10], "subs": 5, "verified": False, "topics": ["a"], "forms": ["f"], "t": 100}}
+    inc = {"p1": {"key": "p1", "name": "Chan", "channelId": "ucx", "titles": ["t1", "t2"],
+                  "durations": [10, 20], "subs": 6, "verified": True, "topics": ["a", "b"], "forms": ["f"], "t": 200}}
+    merged = _merge_lww_map(base, inc)
+    assert merged["p1"]["subs"] == 6
+    assert merged["p1"]["titles"] == ["t1", "t2"]
+    stale = {"p1": {"key": "p1", "name": "Chan", "channelId": "ucx", "titles": [], "durations": [],
+                    "subs": 1, "verified": False, "topics": [], "forms": [], "t": 50}}
+    assert _merge_lww_map(base, stale)["p1"]["subs"] == 5
+
+
+def test_merge_fields_carries_gossip_fields():
+    blocked = {"ucx": {"name": "Chan", "id": "ucx", "t": 100, "blocked": True}}
+    negatives = {"ucx": {"tokens": ["a"], "t": 100, "source": "x", "channelName": "Chan", "channelId": "ucx"}}
+    profiles = {"p1": {"key": "p1", "name": "Chan", "channelId": "ucx", "titles": ["t1"], "durations": [10],
+                       "subs": 5, "verified": False, "topics": ["a"], "forms": ["f"], "t": 100}}
+    existing = {}
+    incoming = {"blocked_channels": blocked, "channel_negatives": negatives, "channel_profiles": profiles}
+    merged = _merge_fields(existing, incoming)
+    assert merged["blocked_channels"] == blocked
+    assert merged["channel_negatives"] == negatives
+    assert merged["channel_profiles"] == profiles
+
+
+def test_merge_fields_keeps_gossip_fields_when_absent():
+    blocked = {"ucx": {"name": "Chan", "id": "ucx", "t": 100, "blocked": True}}
+    existing = {"blocked_channels": blocked, "channel_negatives": {}, "channel_profiles": {}}
+    merged = _merge_fields(existing, {"ratings": {"A": {"r": 5, "t": 1}}})
+    assert merged["blocked_channels"] == blocked
+    assert merged["channel_negatives"] == {}
+    assert merged["channel_profiles"] == {}
 
 
 def _run_all():
