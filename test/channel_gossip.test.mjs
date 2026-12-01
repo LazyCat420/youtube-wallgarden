@@ -23,6 +23,7 @@ const applyRemote = get("_wgApplyRemoteFields");
 const syncSnapshot = get("_wgSyncSnapshot");
 const blockedSyncMap = get("blockedChannelSyncMap");
 const tombstoneBlockedChannel = get("tombstoneBlockedChannel");
+const saveBlocked = get("saveBlocked");
 const policyFor = get("getTopicPolicy");
 const invalidateLiked = get("invalidateLikedChannelCache");
 const flush = ctx.window.wgFlushFeedCandidates;
@@ -348,7 +349,14 @@ console.log("Running Channel Gossip Gate Tests...\n");
     tombstoneBlockedChannel(state.blockedChannels[0]);
     assert.strictEqual(state.blockedChannelTombstones.UCtmz.t > 100, true, "id tombstone written");
     assert.strictEqual(state.blockedChannelTombstones.tmz.t > 100, true, "lowercased-name tombstone written");
-    console.log("✅ name-only remote block blocked by name tombstone; unblock tombstones both keys");
+
+    resetState();
+    state.blockedChannelTombstones = { UCtmz: { name: "TMZ", id: "UCtmz", t: 100 }, tmz: { name: "TMZ", id: "UCtmz", t: 100 } };
+    state.blockedChannels = [{ name: "TMZ", id: "UCtmz", t: 200 }];
+    saveBlocked();
+    assert.strictEqual(state.blockedChannelTombstones.UCtmz, undefined, "local re-block retires id tombstone");
+    assert.strictEqual(state.blockedChannelTombstones.tmz, undefined, "local re-block retires name tombstone");
+    console.log("✅ name-only remote block blocked by name tombstone; unblock tombstones both keys; re-block retires both");
 }
 
 // 8c. A remote block must not clobber a richer synced negative signature
@@ -367,6 +375,23 @@ console.log("Running Channel Gossip Gate Tests...\n");
     assert.ok(state.channelNegatives.UCtmz, "remote block still teaches a fallback signature");
     assert.strictEqual(state.channelNegatives.UCtmz.t, 150, "fallback uses the block timestamp");
     assert.ok(state.channelNegatives.UCtmz.tokens.length >= 1, "fallback has name tokens");
+
+    resetState();
+    applyRemote({
+        channel_negatives: {
+            UCtmz: { tokens: ["tmz", "drama", "exclusive"], t: 150, source: "block", channelName: "TMZ", channelId: "UCtmz" },
+        },
+        blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } },
+    });
+    assert.deepStrictEqual(state.channelNegatives.UCtmz.tokens, ["tmz", "drama", "exclusive"], "equal-timestamp synced signature wins over fallback");
+
+    resetState();
+    state.channelNegatives = {
+        UCtmz: { tokens: ["tmz", "drama"], t: 100, source: "block", revoked: true, channelName: "TMZ", channelId: "UCtmz" },
+    };
+    applyRemote({ blocked_channels: { UCtmz: { name: "TMZ", id: "UCtmz", t: 150, blocked: true } } });
+    assert.strictEqual(state.channelNegatives.UCtmz.revoked, false, "remote re-block re-teaches a revoked signature");
+    assert.deepStrictEqual(state.channelNegatives.UCtmz.tokens, ["tmz", "drama"], "re-taught signature keeps richer tokens");
     console.log("✅ remote block preserves richer negatives and stamps fallback with block time");
 }
 

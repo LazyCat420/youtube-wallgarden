@@ -2216,7 +2216,10 @@ function saveBlocked() {
         if (!bc) return;
         bc.t = bc.t || now;
         const key = blockedChannelKey(bc);
-        if (key && tombs[key] && (tombs[key].t || 0) <= bc.t) { delete tombs[key]; tombsChanged = true; }
+        const nameKey = String(bc.name || "").trim().toLowerCase();
+        [key, nameKey].filter(Boolean).forEach(k => {
+            if (tombs[k] && (tombs[k].t || 0) <= bc.t) { delete tombs[k]; tombsChanged = true; }
+        });
     });
     persistField("blocked_channels", state.blockedChannels);
     if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
@@ -3226,6 +3229,14 @@ function _wgApplyRemoteFields(fields) {
                 persistField("rejected_facets", state.rejectedFacets);
             }
         }
+        // Merge learned negatives BEFORE blocks: a block's fallback signature
+        // must not stamp over a richer synced signature with the same `t`.
+        if (fields.channel_negatives && typeof fields.channel_negatives === "object") {
+            if (!state.channelNegatives) state.channelNegatives = {};
+            if (_wgMergeLwwInto(state.channelNegatives, fields.channel_negatives)) {
+                persistField("channel_negatives", state.channelNegatives);
+            }
+        }
         if (fields.blocked_channels && typeof fields.blocked_channels === "object") {
             // LWW per channel key: a newer block adds, a newer unblock removes
             // (and becomes the local tombstone so our next push agrees).
@@ -3266,11 +3277,20 @@ function _wgApplyRemoteFields(fields) {
                     // synced signature (which may arrive later in this payload).
                     if (learned) {
                         const negKey = rec.id || key;
+                        if (!state.channelNegatives) state.channelNegatives = {};
                         const existing = state.channelNegatives[negKey]
                             || state.channelNegatives[key]
                             || (nameKey && state.channelNegatives[nameKey]);
-                        if (!existing || !Array.isArray(existing.tokens) || existing.tokens.length === 0) {
-                            if (!state.channelNegatives) state.channelNegatives = {};
+                        if (existing && existing.revoked) {
+                            // A newer remote block re-teaches a signature this
+                            // device had unlearned; keep its richer tokens.
+                            state.channelNegatives[negKey] = {
+                                ...existing,
+                                revoked: false,
+                                t: Math.max(existing.t || 0, rec.t)
+                            };
+                            persistField("channel_negatives", state.channelNegatives);
+                        } else if (!existing || !Array.isArray(existing.tokens) || existing.tokens.length === 0) {
                             state.channelNegatives[negKey] = {
                                 tokens: channelNegativeTokens(rec.name || rec.id || key, []),
                                 t: rec.t,
@@ -3301,12 +3321,6 @@ function _wgApplyRemoteFields(fields) {
                 if (countEl) countEl.textContent = state.blockedChannels.length;
             }
             if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
-        }
-        if (fields.channel_negatives && typeof fields.channel_negatives === "object") {
-            if (!state.channelNegatives) state.channelNegatives = {};
-            if (_wgMergeLwwInto(state.channelNegatives, fields.channel_negatives)) {
-                persistField("channel_negatives", state.channelNegatives);
-            }
         }
         if (fields.channel_profiles && typeof fields.channel_profiles === "object") {
             if (!state.channelProfiles) state.channelProfiles = {};
@@ -7103,6 +7117,7 @@ function playVideo(video) {
             let graphRating;
             if (state.videoRatings[video.id] === -5) {
                 delete state.videoRatings[video.id];
+                revokeChannelNegative(video.channelName, video.channelId || "");
                 graphRating = 1; // Reverse dislike
             } else {
                 state.videoRatings[video.id] = -5;
@@ -7114,6 +7129,7 @@ function playVideo(video) {
                     video.discoveryTopic || video._topic || video.topic,
                     video.channelName
                 );
+                recordChannelNegativeFromVideo(video, "dislike");
             }
             graphProcessRating(state.ontologyGraph, {
                 ...video,
