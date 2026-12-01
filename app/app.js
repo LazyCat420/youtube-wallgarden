@@ -3230,13 +3230,17 @@ function _wgApplyRemoteFields(fields) {
                 const local = idx >= 0 ? state.blockedChannels[idx] : null;
                 if (rec.blocked === true) {
                     if (tombs[key] && (tombs[key].t || 0) >= rec.t) return;
+                    let learned = false;
                     if (local) {
-                        if ((local.t || 0) < rec.t) { local.t = rec.t; blockedChanged = true; }
+                        if ((local.t || 0) < rec.t) { local.t = rec.t; blockedChanged = true; learned = true; }
                     } else {
                         state.blockedChannels.push({ name: rec.name || rec.id || key, id: rec.id || "", t: rec.t });
                         blockedChanged = true;
+                        learned = true;
                     }
                     if (tombs[key]) { delete tombs[key]; tombsChanged = true; }
+                    // A block pulled from another device teaches the gate too.
+                    if (learned) recordChannelNegative(rec.name || rec.id || key, rec.id || "", "block", []);
                 } else if (rec.blocked === false) {
                     if (local && (local.t || 0) >= rec.t) return;
                     if (local) {
@@ -5940,6 +5944,7 @@ function wireCardRatingButtons(card, video, videoTopicForRating) {
                     saveLikedVideos();
                 }
                 saveVideoRatings();
+                if (rating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
                 ev.currentTarget.classList.remove("active");
                 showToast(rating > 0 ? 'Removed Like' : 'Removed Dislike', "info");
             } else {
@@ -5970,6 +5975,7 @@ function wireCardRatingButtons(card, video, videoTopicForRating) {
                 }
                 if (rating === -5) {
                     evictPoolForDislike(videoTopicForRating, video.channelName);
+                    recordChannelNegativeFromVideo(video, "dislike");
                 }
                 
                 card.querySelectorAll(".title-rating-btn").forEach(b => b.classList.remove("active"));
@@ -9123,6 +9129,16 @@ function recordChannelNegative(channelName, channelId, reason, titles) {
 function recordChannelNegativeFromVideo(v, reason) {
     if (!v) return;
     recordChannelNegative(v.channelName, v.channelId || "", reason, v.title ? [v.title] : []);
+}
+
+/** Revoke a learned negative when the user takes the signal back. */
+function revokeChannelNegative(channelName, channelId) {
+    const key = channelId || String(channelName || "").trim().toLowerCase();
+    const sig = key && state.channelNegatives && state.channelNegatives[key];
+    if (!sig || sig.revoked) return;
+    state.channelNegatives[key] = { ...sig, revoked: true, t: Date.now() };
+    persistField("channel_negatives", state.channelNegatives);
+    schedulePushRemoteState();
 }
 
 /** Music topic: a genre phrase (not a how-to/podcast/review shape) or a seeded music genre. */
@@ -14680,7 +14696,7 @@ function handleExtensionSyncEvent(payload) {
             if (!state.blockedChannels.some(bc => (bc.name || "").toLowerCase() === lc)) {
                 state.blockedChannels.push({ name: payload.channelName, id: payload.channelId || "" });
                 saveBlocked();
-                recordChannelNegative(payload.channelName, payload.channelId || "", "block", []);
+                recordChannelNegative(payload.channelName, payload.channelId || "", "block", payload.title ? [payload.title] : []);
                 if (typeof renderFeed === "function") renderFeed();
                 if (typeof showToast === "function") {
                     showToast(`Blocked channel ${payload.channelName} (synced)`, "info");
