@@ -1,0 +1,353 @@
+// Channel gossip gate (plan/gossip_channel_suppression.md Steps 1-3): gossip
+// is a channel FORMAT, not a topic. Pins the profile builder, the music
+// evidence exemption, the deterministic score/threshold, the ledger reasons
+// (`channel-gossip`, `channel-gossip-similar`) and the fixture precision on
+// the labelled channel set in fixtures/channel_gossip.json.
+import assert from "node:assert";
+import fs from "node:fs";
+import { boot, plain } from "./_boot.mjs";
+
+const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/channel_gossip.json", import.meta.url), "utf8"));
+
+const { get, state, ctx } = boot();
+
+const buildChannelProfiles = get("buildChannelProfiles");
+const channelGossipScore = get("channelGossipScore");
+const shouldDropGossipChannel = get("shouldDropGossipChannel");
+const channelMusicEvidence = get("channelMusicEvidence");
+const isMusicDiscoveryTopic = get("isMusicDiscoveryTopic");
+const recordChannelNegative = get("recordChannelNegative");
+const isChannelGossipSimilar = get("isChannelGossipSimilar");
+const gate = get("gateAndRankDiscoveryVideos");
+const policyFor = get("getTopicPolicy");
+const invalidateLiked = get("invalidateLikedChannelCache");
+const flush = ctx.window.wgFlushFeedCandidates;
+const buffered = ctx.window.wgFeedCandidates;
+const DAY = 86400e3;
+const now = Date.now();
+
+// Every block of tests starts from a bare profile; the profile cache and the
+// learned negatives are state, not fixtures.
+const resetState = () => {
+    state.channelProfiles = {};
+    state.channelNegatives = {};
+    state.ratingStates = {};
+    state.channels = [];
+    state.blockedChannels = [];
+    invalidateLiked();
+};
+
+const likeChannel = (channelName, channelId) => {
+    state.ratingStates = {
+        like1: { r: 5, t: Date.now(), v: { id: "like1", channelId, channelName } },
+    };
+    invalidateLiked();
+};
+
+const video = (id, channelName, channelId, title) => ({
+    id, title, channelName, channelId,
+    duration: 700, viewCount: 250000, published: now - 2 * DAY,
+    _form: "broad", _topic: "hip hop",
+});
+
+console.log("Running Channel Gossip Gate Tests...\n");
+
+// 1. buildChannelProfiles: keyed by channelId or lowercased name, titles and
+// durations capped at 10, duplicates collapsed, subs/verified/topics/forms kept.
+{
+    resetState();
+    const videos = [];
+    for (let i = 1; i <= 12; i++) {
+        videos.push({
+            id: `p${i}`,
+            // i=2 repeats i=1's title: dedupe, then the cap at 10.
+            title: i === 2 ? "Trap House 1" : `Trap House ${i}`,
+            channelName: "Project Pat - Topic",
+            channelId: "UCpat",
+            duration: 180 + i * 10,
+            channelSubs: 1000 * i,
+            channelVerified: i === 1,
+            _topic: "hip hop",
+            _form: i % 2 ? "recent" : "broad",
+        });
+    }
+    videos.push({ id: "k1", title: "Raku kiln firing start to finish", channelName: "Kiln Works", duration: 1200, _topic: "joinery", _form: "depth" });
+    videos.push({ id: "k2", title: "Raku kiln firing start to finish", channelName: "Kiln Works", duration: 900, _form: "depth" });
+
+    const profiles = plain(buildChannelProfiles(videos));
+    assert.deepStrictEqual(Object.keys(profiles).sort(), ["UCpat", "kiln works"], "keyed by channelId, else lowercased name");
+
+    const pat = profiles.UCpat;
+    assert.strictEqual(pat.name, "Project Pat - Topic");
+    assert.strictEqual(pat.channelId, "UCpat");
+    assert.strictEqual(pat.titles.length, 10, "titles capped at 10");
+    assert.strictEqual(new Set(pat.titles).size, 10, "duplicate titles collapsed");
+    assert.strictEqual(pat.durations.length, 10, "durations capped at 10");
+    assert.ok(pat.durations.every(d => typeof d === "number" && Number.isFinite(d)));
+    assert.strictEqual(pat.subs, 12000, "largest subscriber count kept");
+    assert.strictEqual(pat.verified, true);
+    assert.deepStrictEqual(pat.topics, ["hip hop"]);
+    assert.deepStrictEqual(pat.forms.sort(), ["broad", "recent"]);
+    assert.ok(typeof pat.t === "number" && pat.t > 0);
+
+    const kiln = profiles["kiln works"];
+    assert.strictEqual(kiln.name, "Kiln Works");
+    assert.strictEqual(kiln.channelId, "", "name-only channel has no id");
+    assert.strictEqual(kiln.titles.length, 1, "same-title batch deduped");
+    assert.deepStrictEqual(kiln.topics, ["joinery"]);
+    assert.deepStrictEqual(kiln.forms, ["depth"]);
+    console.log("✅ buildChannelProfiles: grouping, 10-title/duration cap, dedupe, subs/verified/topics/forms");
+}
+
+// 2. channelMusicEvidence: the hard exemptions are 1, title/name hints 0.8,
+// a plain gossip channel 0.
+{
+    resetState();
+    const topic = { name: "Project Pat - Topic", titles: ["Trap House"], durations: [180], forms: [] };
+    assert.strictEqual(channelMusicEvidence(topic, {}), 1, '"- Topic" is hard music evidence');
+
+    const hint = { name: "Some Channel", titles: ["Song Name (Official Audio)"], durations: [], forms: [] };
+    assert.strictEqual(channelMusicEvidence(hint, {}), 0.8, "WG_MUSIC_TITLE_HINT_RE title = 0.8");
+
+    likeChannel("The Shade Room", "UCshade");
+    const liked = { name: "The Shade Room", titles: ["Nicki Minaj Responds to Rumors"], durations: [], forms: [] };
+    assert.strictEqual(channelMusicEvidence(liked, {}), 1, "liked channel = 1");
+    assert.strictEqual(channelMusicEvidence(liked, { likedExempt: true }), 1, "ctx.likedExempt = 1");
+
+    const allow = { name: "NPR Music", titles: ["Tiny Desk Concert: Juvenile"], durations: [], forms: [] };
+    assert.strictEqual(channelMusicEvidence(allow, {}), 1, "music-media allowlist = 1");
+    assert.strictEqual(channelMusicEvidence({ name: "NardwuarServiette", titles: ["Nardwuar vs. Kendrick Lamar"], durations: [], forms: [] }, {}), 1, "allowlist matches with spaces removed");
+
+    resetState();
+    const gossip = {
+        name: "The Shade Room",
+        titles: ["Nicki Minaj Responds to Rumors", "Drake and Kendrick Beef Explained"],
+        durations: [700, 700], forms: [],
+    };
+    assert.strictEqual(channelMusicEvidence(gossip, {}), 0, "gossip channel has no music evidence");
+    console.log("✅ channelMusicEvidence: - Topic/liked/allowlist = 1, title hint = 0.8, gossip = 0");
+}
+
+// 3. channelGossipScore: gossip high, music channels <= 0.
+{
+    resetState();
+    const gossip = {
+        name: "The Shade Room",
+        titles: [
+            "Nicki Minaj Responds to Rumors",
+            "Drake and Kendrick Beef Explained",
+            "Cardi B Claps Back at Fan",
+            "Offset Addresses Breakup Drama",
+            "Megan Thee Stallion Breaks Silence",
+            "Lil Baby Accused of Shade",
+        ],
+        durations: [700, 700, 700, 700, 700, 700], forms: [],
+    };
+    const gossipScore = channelGossipScore(gossip, {});
+    assert.ok(gossipScore > 0.45, `gossip channel scores high (got ${gossipScore})`);
+
+    const music = { name: "Project Pat - Topic", titles: ["Trap House"], durations: [180], forms: [] };
+    assert.ok(channelGossipScore(music, {}) <= 0, "music-evidenced channel scores low");
+
+    const allow = { name: "Genius", titles: ["Kendrick Lamar Not Like Us Lyrics Breakdown"], durations: [300], forms: [] };
+    assert.ok(channelGossipScore(allow, {}) <= 0, "allowlisted channel scores low");
+    console.log("✅ channelGossipScore: gossip > 0.45, music/allowlist <= 0");
+}
+
+// 4. shouldDropGossipChannel: drop gossip on a music topic, never drop music,
+// liked or a neutral channel with no gossip signal.
+{
+    resetState();
+    const gossip = {
+        name: "Say Cheese",
+        titles: [
+            "Chris Brown Reacts to Leaked Track",
+            "Saweetie Calls Out Ex on Podcast",
+            "GloRilla Addresses Beef With Rival",
+            "Summer Walker Breaks Silence on Drama",
+            "Ari Fletcher Exposes DMs",
+        ],
+        durations: [700, 700, 700, 700, 700], forms: [],
+    };
+    const onMusic = plain(shouldDropGossipChannel(gossip, "hip hop", {}));
+    assert.strictEqual(onMusic.drop, true);
+    assert.strictEqual(onMusic.reason, "channel-gossip");
+    assert.strictEqual(onMusic.evidence.threshold, 0.45, "music topic uses the 0.45 threshold");
+    assert.strictEqual(onMusic.evidence.exempt, false);
+    assert.ok(onMusic.evidence.titleHitRate > 0.25);
+
+    const music = { name: "Project Pat - Topic", titles: ["Trap House"], durations: [180], forms: [] };
+    const musicVerdict = plain(shouldDropGossipChannel(music, "hip hop", {}));
+    assert.strictEqual(musicVerdict.drop, false, "a - Topic channel is never dropped");
+    assert.strictEqual(musicVerdict.evidence.exempt, true);
+
+    const liked = { name: "The Shade Room", titles: ["Nicki Minaj Responds to Rumors"], durations: [700], forms: [] };
+    assert.strictEqual(plain(shouldDropGossipChannel(liked, "hip hop", { likedExempt: true })).drop, false, "liked channel is never dropped");
+
+    const neutral = { name: "Kiln Works", titles: ["Raku kiln firing start to finish"], durations: [1200], forms: [] };
+    const neutralVerdict = plain(shouldDropGossipChannel(neutral, "joinery", {}));
+    assert.strictEqual(neutralVerdict.drop, false, "no gossip signal means no drop");
+    assert.ok(neutralVerdict.score < 0.45, `a long-format neutral channel stays under the music threshold (got ${neutralVerdict.score})`);
+    assert.strictEqual(neutralVerdict.evidence.titleHitRate, 0);
+    console.log("✅ shouldDropGossipChannel: gossip drops, music/liked/neutral kept");
+}
+
+// 5. isMusicDiscoveryTopic: genres are music topics; crafts and hobbies are not.
+{
+    for (const topic of ["hip hop", "rap", "synthwave"]) {
+        assert.strictEqual(isMusicDiscoveryTopic(topic), true, `"${topic}" is a music topic`);
+    }
+    for (const topic of ["joinery", "fish tanks"]) {
+        assert.strictEqual(isMusicDiscoveryTopic(topic), false, `"${topic}" is not a music topic`);
+    }
+    console.log("✅ isMusicDiscoveryTopic: genres true, joinery/fish tanks false");
+}
+
+// 6. gateAndRankDiscoveryVideos: gossip rows carry `channel-gossip` in the
+// ledger, music rows survive, a liked gossip-shaped channel survives.
+{
+    resetState();
+    likeChannel("The Shade Room", "UCshade");
+    await flush();
+    const videos = [
+        video("g1", "Say Cheese", "UCsay", "Chris Brown Reacts to Leaked Track"),
+        video("g2", "Say Cheese", "UCsay", "Ari Fletcher Exposes DMs"),
+        video("g3", "Big Ak News", "UCak", "Rapper Claims Label Stole Album"),
+        video("g4", "The Shade Room", "UCshade", "Nicki Minaj Responds to Rumors"),
+        video("m1", "Project Pat - Topic", "UCpat", "Trap House"),
+        video("m2", "Project Pat - Topic", "UCpat", "Chicken Heads"),
+        video("m3", "Sia", "UCsia", "Sia - Chandelier (Official Video)"),
+        video("m4", "Sia", "UCsia", "Sia - Cheap Thrills (Official Audio)"),
+    ];
+    const ranked = gate(videos, "hip hop", policyFor("hip hop"));
+    const ids = new Set(ranked.map(v => v.id));
+    assert.ok(!ids.has("g1") && !ids.has("g2") && !ids.has("g3"), "gossip candidates do not reach the ranked output");
+    for (const id of ["g4", "m1", "m2", "m3", "m4"]) {
+        assert.ok(ids.has(id), `${id} survives the gate`);
+    }
+
+    const rows = buffered().filter(r => videos.some(v => v.id === r.video_id));
+    const byId = Object.fromEntries(rows.map(r => [r.video_id, r]));
+    for (const id of ["g1", "g2", "g3"]) {
+        const row = byId[id];
+        assert.ok(row, `${id} has a ledger row`);
+        assert.strictEqual(row.rejected, "channel-gossip");
+        assert.strictEqual(row.channel_gate, "channel-gossip", "the gate reason is stamped on the row");
+        assert.strictEqual(row.accepted, false);
+        assert.ok(typeof row.channel_score === "number" && row.channel_score > 0.45, `channel_score recorded (${row.channel_score})`);
+        assert.ok(row.channel_evidence && typeof row.channel_evidence.titleHitRate === "number", "channel evidence recorded");
+    }
+    for (const id of ["g4", "m1", "m2", "m3", "m4"]) {
+        const row = byId[id];
+        assert.ok(row, `${id} has a ledger row`);
+        assert.strictEqual(row.accepted, true, `${id} accepted`);
+        assert.strictEqual(row.rejected, null);
+        assert.strictEqual(row.channel_gate, null);
+    }
+    await flush();
+    console.log("✅ gateAndRankDiscoveryVideos: gossip rejected `channel-gossip`, music + liked kept");
+}
+
+// 7. Learned negative: a block teaches a signature; an unseen channel sharing
+// the signature is `channel-gossip-similar`; liked and music channels sharing
+// the same tokens are kept.
+{
+    resetState();
+    const titles = [
+        "Nicki Minaj and Drake studio session",
+        "Kendrick Lamar album rollout",
+        "Lil Wayne tour announcement",
+    ];
+    recordChannelNegative("The Shade Room", "UCshade", "block", titles);
+    const sig = state.channelNegatives.UCshade;
+    assert.ok(sig && Array.isArray(sig.tokens) && sig.tokens.length >= 2, "block records a token signature");
+    assert.strictEqual(sig.source, "block");
+    assert.strictEqual(sig.channelName, "The Shade Room");
+
+    const similarVideos = titles.map((title, i) => ({ id: `c${i}`, title, channelName: "Culture Desk", channelId: "UCculture" }));
+    const similarProfile = plain(buildChannelProfiles(similarVideos)).UCculture;
+    assert.strictEqual(isChannelGossipSimilar(similarProfile), true, "unseen channel matches the learned signature");
+
+    const similarVerdict = plain(shouldDropGossipChannel(similarProfile, "hip hop", {}));
+    assert.strictEqual(similarVerdict.drop, false, "the signature alone is not a deterministic gossip score");
+    assert.strictEqual(similarVerdict.evidence.userNegative, 1);
+    assert.ok(similarVerdict.score < 0.45);
+
+    // Same tokens on an exempt channel: liked and - Topic must both survive.
+    likeChannel("The Shade Room", "UCshade");
+    await flush();
+    const videos = [
+        ...titles.map((title, i) => video(`s${i}`, "Culture Desk", "UCculture", title)),
+        ...titles.map((title, i) => video(`l${i}`, "The Shade Room", "UCshade", title)),
+        ...titles.map((title, i) => video(`m${i}`, "Culture Desk - Topic", "UCculturetopic", title)),
+    ];
+    const ranked = gate(videos, "hip hop", policyFor("hip hop"));
+    const ids = new Set(ranked.map(v => v.id));
+    for (let i = 0; i < titles.length; i++) {
+        assert.ok(!ids.has(`s${i}`), `s${i} (similar unseen gossip) is rejected`);
+        assert.ok(ids.has(`l${i}`), `l${i} (liked) is kept`);
+        assert.ok(ids.has(`m${i}`), `m${i} (- Topic) is kept`);
+    }
+
+    const rows = buffered().filter(r => videos.some(v => v.id === r.video_id));
+    const byId = Object.fromEntries(rows.map(r => [r.video_id, r]));
+    for (let i = 0; i < titles.length; i++) {
+        assert.strictEqual(byId[`s${i}`].rejected, "channel-gossip-similar");
+        assert.strictEqual(byId[`s${i}`].channel_gate, "channel-gossip-similar");
+        assert.strictEqual(byId[`l${i}`].accepted, true);
+        assert.strictEqual(byId[`m${i}`].accepted, true);
+    }
+    await flush();
+    console.log("✅ learned negative: similar unseen channel rejected, liked/- Topic tokens kept");
+}
+
+// 8. Fixture smoke: >=20 labelled positives mostly drop, zero negative drops,
+// mixed channels abstain.
+{
+    resetState();
+    const profileFor = (entry, group, idx) => {
+        const videos = entry.titles.map((title, i) => ({
+            id: `fx-${group}-${idx}-${i}`,
+            title,
+            channelName: entry.name,
+            channelId: `fx-${group}-${idx}`,
+        }));
+        return plain(buildChannelProfiles(videos))[`fx-${group}-${idx}`];
+    };
+
+    assert.ok(fixture.positives.length >= 20, `positives >= 20 (got ${fixture.positives.length})`);
+    assert.ok(fixture.negatives.length >= 20, `negatives >= 20 (got ${fixture.negatives.length})`);
+    assert.ok(fixture.mixed.length >= 1, "mixed set present");
+    for (const group of ["positives", "negatives", "mixed"]) {
+        fixture[group].forEach((entry, idx) => {
+            assert.ok(entry.titles.length >= 5 && entry.titles.length <= 10, `${entry.name}: 5-10 titles`);
+        });
+    }
+
+    let posDrops = 0;
+    fixture.positives.forEach((entry, idx) => {
+        const profile = profileFor(entry, "positives", idx);
+        assert.strictEqual(profile.titles.length, entry.titles.length, `${entry.name}: all titles profiled`);
+        const verdict = shouldDropGossipChannel(profile, "hip hop", { musicTopic: true });
+        if (verdict.drop) posDrops++;
+        else console.log(`   · missed positive: ${entry.name} (score ${verdict.score.toFixed(2)})`);
+    });
+    const recall = posDrops / fixture.positives.length;
+    assert.ok(recall >= 0.8, `positives drop at >=80% (got ${(recall * 100).toFixed(0)}%)`);
+
+    fixture.negatives.forEach((entry, idx) => {
+        const profile = profileFor(entry, "negatives", idx);
+        const verdict = shouldDropGossipChannel(profile, "hip hop", { musicTopic: true });
+        assert.strictEqual(verdict.drop, false, `negative channel ${entry.name} must never drop`);
+    });
+
+    fixture.mixed.forEach((entry, idx) => {
+        const profile = profileFor(entry, "mixed", idx);
+        const verdict = shouldDropGossipChannel(profile, "hip hop", { musicTopic: true });
+        assert.strictEqual(verdict.drop, false, `mixed channel ${entry.name} abstains`);
+        assert.ok(verdict.score < 0.45, `mixed channel ${entry.name} stays under the threshold (${verdict.score.toFixed(2)})`);
+    });
+    console.log(`✅ fixture smoke: ${posDrops}/${fixture.positives.length} positives drop, 0/${fixture.negatives.length} negatives, ${fixture.mixed.length} mixed abstain`);
+}
+
+console.log("\nAll channel gossip gate tests passed.");

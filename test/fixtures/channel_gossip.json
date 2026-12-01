@@ -1,0 +1,513 @@
+{
+  "positives": [
+    {
+      "name": "The Shade Room",
+      "titles": [
+        "Nicki Minaj Responds to Rumors",
+        "Drake and Kendrick Beef Explained",
+        "Cardi B Claps Back at Fan",
+        "Offset Addresses Breakup Drama",
+        "Megan Thee Stallion Breaks Silence",
+        "Lil Baby Accused of Shade"
+      ]
+    },
+    {
+      "name": "Say Cheese",
+      "titles": [
+        "Chris Brown Reacts to Leaked Track",
+        "Saweetie Calls Out Ex on Podcast",
+        "GloRilla Addresses Beef With Rival",
+        "Summer Walker Breaks Silence on Drama",
+        "Ari Fletcher Exposes DMs",
+        "JT Responds to Fan Backlash"
+      ]
+    },
+    {
+      "name": "King Akademiks",
+      "titles": [
+        "Kendrick Lamar Diss Leaked Online",
+        "Drake Responds to Akademiks Question",
+        "J. Cole Podcast Drama Explained",
+        "Nicki Minaj Accuses Blogger",
+        "Lil Durk Beef Timeline",
+        "Interview Clip Goes Viral"
+      ]
+    },
+    {
+      "name": "Big Ak News",
+      "titles": [
+        "Rapper Claims Label Stole Album",
+        "Producer Exposes Studio Drama",
+        "Singer Breaks Silence on Lawsuit",
+        "Artist Accuses Manager of Shade",
+        "Leaked Verse Sparks Beef",
+        "DJ Reacts to Rumor"
+      ]
+    },
+    {
+      "name": "djvlad",
+      "titles": [
+        "Boosie Addresses Legal Drama",
+        "Soulja Boy Responds to Vlad",
+        "Interview Clip Sparks Beef",
+        "Rapper Breaks Silence on Leak",
+        "Podcast Clip Goes Viral",
+        "Producer Calls Out Label"
+      ]
+    },
+    {
+      "name": "TMZ",
+      "titles": [
+        "Singer Addresses Split Rumors",
+        "Actor Reacts to Leaked Video",
+        "Celebrity Breaks Silence on Drama",
+        "Rapper Accused of Shade",
+        "Star Calls Out Paparazzi",
+        "Wedding Rumors Explained"
+      ]
+    },
+    {
+      "name": "HOT 97",
+      "titles": [
+        "DJ Envy Responds to Lawsuit",
+        "Nicki Minaj Calls Out Host",
+        "Interview Clip Sparks Drama",
+        "Rapper Addresses Beef on Air",
+        "Singer Breaks Silence",
+        "Podcast Rumor Debunked"
+      ]
+    },
+    {
+      "name": "XXL",
+      "titles": [
+        "Rapper Reacts to Leaked Verse",
+        "Artist Accuses Rival of Shade",
+        "Beef Timeline Explained",
+        "Singer Addresses Album Rumors",
+        "Producer Exposes Studio Drama",
+        "Rapper Claims Charts Rigged"
+      ]
+    },
+    {
+      "name": "HipHop History",
+      "titles": [
+        "Biggie and Pac Beef Explained",
+        "Jay-Z Responds to Nas Diss",
+        "Rapper Addresses Old Rumor",
+        "Leaked Demo Sparks Drama",
+        "Producer Exposes 90s Beef",
+        "Singer Breaks Silence on Feud"
+      ]
+    },
+    {
+      "name": "Hollywood Unlocked",
+      "titles": [
+        "Actor Reacts to Split Rumor",
+        "Singer Addresses Leaked Photos",
+        "Celebrity Calls Out Blogger",
+        "Star Exposes Backstage Drama",
+        "Rapper Accused of Shade",
+        "Wedding Rumors Explained"
+      ]
+    },
+    {
+      "name": "Tea Time Daily",
+      "titles": [
+        "Nicki Minaj Shade Timeline",
+        "Rapper Breaks Silence on Beef",
+        "Singer Reacts to Leaked Demo",
+        "Celebrity Addresses Drama",
+        "Blogger Exposes DMs",
+        "Podcast Rumor Roundup"
+      ]
+    },
+    {
+      "name": "Culture Wire",
+      "titles": [
+        "Nicki Minaj Responds to Leaked Verse",
+        "Drake Reacts to Kendrick Diss",
+        "Cardi B Addresses Split Rumors",
+        "Lil Wayne Breaks Silence on Beef",
+        "Megan Thee Stallion Accuses Blogger",
+        "Offset Calls Out Fan"
+      ]
+    },
+    {
+      "name": "The Daily Lowdown",
+      "titles": [
+        "Rapper Addresses Legal Drama",
+        "Singer Reacts to Leaked Audio",
+        "Celebrity Breaks Silence on Rumor",
+        "Producer Exposes Label Beef",
+        "Star Claims Wedding Leaked",
+        "DJ Calls Out Rival"
+      ]
+    },
+    {
+      "name": "Clips & Reactions",
+      "titles": [
+        "Rapper Reacts to Diss Track",
+        "Singer Addresses Fan Drama",
+        "Celebrity Claps Back at Blogger",
+        "Podcast Clip Sparks Beef",
+        "Artist Exposes Studio Leak",
+        "Host Calls Out Guest"
+      ]
+    },
+    {
+      "name": "Rumor Mill Report",
+      "titles": [
+        "Singer Addresses Split Rumor",
+        "Rapper Reacts to Leaked Demo",
+        "Celebrity Breaks Silence on Beef",
+        "Producer Accuses Label",
+        "Star Exposes DMs",
+        "Wedding Drama Explained"
+      ]
+    },
+    {
+      "name": "Street News Live",
+      "titles": [
+        "Rapper Addresses Shooting Rumor",
+        "Singer Reacts to Leaked Video",
+        "Celebrity Breaks Silence",
+        "Producer Exposes Studio Beef",
+        "Artist Accuses Manager",
+        "DJ Calls Out Blogger"
+      ]
+    },
+    {
+      "name": "The Comment Section",
+      "titles": [
+        "Fans React to Leaked Verse",
+        "Rapper Addresses Comment Drama",
+        "Singer Claps Back at Fan",
+        "Celebrity Exposes DMs",
+        "Podcast Beef Explained",
+        "Host Calls Out Guest"
+      ]
+    },
+    {
+      "name": "Pop Culture Pulse",
+      "titles": [
+        "Singer Responds to Split Rumors",
+        "Actor Reacts to Leaked Clip",
+        "Celebrity Addresses Drama",
+        "Rapper Accuses Blogger of Shade",
+        "Star Breaks Silence on Beef",
+        "Wedding Rumor Debunked"
+      ]
+    },
+    {
+      "name": "Music Biz Buzz",
+      "titles": [
+        "Label Accused of Stealing Album",
+        "Producer Exposes Contract Drama",
+        "Artist Claims Royalties Leaked",
+        "Singer Responds to Rumor",
+        "Manager Calls Out Blogger",
+        "Podcast Explains Beef"
+      ]
+    },
+    {
+      "name": "Celebrity Watch HQ",
+      "titles": [
+        "Actor Reacts to Leaked Photos",
+        "Singer Addresses Wedding Rumor",
+        "Rapper Breaks Silence on Drama",
+        "Star Accuses Blogger of Shade",
+        "Celebrity Exposes DMs",
+        "Host Calls Out Guest"
+      ]
+    },
+    {
+      "name": "The Recap Desk",
+      "titles": [
+        "Rapper Responds to Diss Track",
+        "Singer Addresses Leaked Demo",
+        "Celebrity Reacts to Beef",
+        "Producer Exposes Drama",
+        "Artist Claims Shade",
+        "Podcast Rumor Roundup"
+      ]
+    },
+    {
+      "name": "Front Row Feed",
+      "titles": [
+        "Singer Claps Back at Blogger",
+        "Rapper Addresses Split Rumor",
+        "Celebrity Exposes Backstage Drama",
+        "Artist Reacts to Leaked Verse",
+        "DJ Calls Out Rival",
+        "Podcast Beef Explained"
+      ]
+    },
+    {
+      "name": "Unfiltered Clips",
+      "titles": [
+        "Rapper Reacts to Leaked Audio",
+        "Singer Addresses Drama",
+        "Celebrity Exposes DMs",
+        "Podcast Beef Explained",
+        "Host Calls Out Guest"
+      ]
+    }
+  ],
+  "negatives": [
+    {
+      "name": "Sia",
+      "titles": [
+        "Sia - Elastic Heart (Official Video)",
+        "Sia - Chandelier (Official Video)",
+        "Sia - Cheap Thrills (Official Audio)",
+        "Sia - Snowman (Official Video)",
+        "Sia - Unstoppable (Official Audio)"
+      ]
+    },
+    {
+      "name": "Jason Derulo",
+      "titles": [
+        "Jason Derulo - Want to Want Me (Official Video)",
+        "Jason Derulo - Talk Dirty (Official Video)",
+        "Jason Derulo - Savage Love (Official Audio)",
+        "Jason Derulo - Trumpets (Official Video)",
+        "Jason Derulo - Ridin' (Official Video)"
+      ]
+    },
+    {
+      "name": "Project Pat - Topic",
+      "titles": [
+        "Trap House",
+        "Chicken Heads",
+        "Sippin on Some Syrup",
+        "Out There",
+        "Ridin Dirty"
+      ]
+    },
+    {
+      "name": "Kendrick Lamar - Topic",
+      "titles": [
+        "HUMBLE.",
+        "Alright",
+        "Money Trees",
+        "Not Like Us",
+        "DNA."
+      ]
+    },
+    {
+      "name": "SZA VEVO",
+      "titles": [
+        "SZA - Kill Bill (Official Video)",
+        "SZA - Snooze (Official Audio)",
+        "SZA - Good Days (Official Video)",
+        "SZA - Nobody Gets Me",
+        "SZA - Broken Clocks"
+      ]
+    },
+    {
+      "name": "Genius",
+      "titles": [
+        "Kendrick Lamar Not Like Us Lyrics Breakdown",
+        "Drake Family Matters Lyrics Explained",
+        "Jay-Z 99 Problems Verse Breakdown",
+        "Eminem Rap God Fast Verse",
+        "J. Cole Fire Squad Lyrics"
+      ]
+    },
+    {
+      "name": "KEXP",
+      "titles": [
+        "Live on KEXP: Little Simz",
+        "Live on KEXP: Khruangbin",
+        "Live on KEXP: Unknown Mortal Orchestra",
+        "Live on KEXP: Mdou Moctar",
+        "Live on KEXP: Alvvays"
+      ]
+    },
+    {
+      "name": "NPR Music",
+      "titles": [
+        "Tiny Desk Concert: Juvenile",
+        "Tiny Desk Concert: Mereba",
+        "Tiny Desk Concert: Tank and the Bangas",
+        "Tiny Desk Concert: Cimafunk",
+        "Tiny Desk Concert: Lianne La Havas"
+      ]
+    },
+    {
+      "name": "NardwuarServiette",
+      "titles": [
+        "Nardwuar vs. Kendrick Lamar",
+        "Nardwuar vs. Tyler the Creator",
+        "Nardwuar vs. Snoop Dogg",
+        "Nardwuar vs. Pharrell",
+        "Nardwuar vs. Mac DeMarco"
+      ]
+    },
+    {
+      "name": "Pitchfork",
+      "titles": [
+        "Album Review: Kendrick Lamar Mr. Morale",
+        "Album Review: Beyonce Renaissance",
+        "Best New Tracks This Week",
+        "Album Review: SZA SOS",
+        "The Year in Rap"
+      ]
+    },
+    {
+      "name": "Lyrics Vault",
+      "titles": [
+        "Kendrick Lamar - HUMBLE. (Lyrics)",
+        "Drake - God's Plan (Lyrics)",
+        "SZA - Kill Bill (Lyrics)",
+        "Post Malone - Circles (Lyrics)",
+        "J. Cole - No Role Modelz (Lyrics)"
+      ]
+    },
+    {
+      "name": "Chill Lyrics",
+      "titles": [
+        "Frank Ocean - Pink + White (Lyrics)",
+        "Daniel Caesar - Best Part (Lyrics)",
+        "Brent Faiyaz - Trust (Lyrics)",
+        "Giveon - Heartbreak Anniversary (Lyrics)",
+        "Steve Lacy - Dark Red (Lyrics)"
+      ]
+    },
+    {
+      "name": "Tasty Lyrics",
+      "titles": [
+        "Lauryn Hill - Ex-Factor (Lyrics)",
+        "Erykah Badu - Tyrone (Lyrics)",
+        "D'Angelo - Untitled (Lyrics)",
+        "Jill Scott - Golden (Lyrics)",
+        "Musiq Soulchild - Just Friends (Lyrics)"
+      ]
+    },
+    {
+      "name": "Industry Analyst",
+      "titles": [
+        "How Label Advances Work",
+        "Streaming Royalty Math Explained",
+        "Tour Routing Economics",
+        "Publishing Deals Breakdown",
+        "Sync Licensing Basics"
+      ]
+    },
+    {
+      "name": "Live Sessions",
+      "titles": [
+        "Live Session: Thundercat at the Lodge",
+        "Live Session: Badbadnotgood",
+        "Live Session: Hiatus Kaiyote",
+        "Live Session: Yussef Dayes",
+        "Live Session: Domi and JD Beck"
+      ]
+    },
+    {
+      "name": "Lo-Fi Sessions",
+      "titles": [
+        "Late Night Keys Loop",
+        "Rainy Window Beats",
+        "Study Session Piano",
+        "Soft Tape Hiss Loop",
+        "Midnight Vinyl Crackle"
+      ]
+    },
+    {
+      "name": "Indie Radar",
+      "titles": [
+        "New Indie Singles This Month",
+        "Bandcamp Picks for November",
+        "DIY Venue Tour Diary",
+        "New Guitar Bands to Watch",
+        "Indie Label Spotlight"
+      ]
+    },
+    {
+      "name": "Jazz at the Club",
+      "titles": [
+        "Late Set: Blue Note Trio",
+        "Standards Night at the Club",
+        "Bebop Brunch Set",
+        "Saxophone Ballads Hour",
+        "Organ Trio Live"
+      ]
+    },
+    {
+      "name": "Beat Lab",
+      "titles": [
+        "Chopping Soul Samples in Ableton",
+        "Drum Break Programming Basics",
+        "Sidechain Compression Tips",
+        "Vinyl Sampling Workflow",
+        "Making Lo-Fi Drums"
+      ]
+    },
+    {
+      "name": "Studio Notes",
+      "titles": [
+        "Mic Placement for Vocals",
+        "Mixing Rap Vocals Guide",
+        "Tracking Guitar Tones",
+        "Compression on the Drum Bus",
+        "Home Studio Acoustic Treatment"
+      ]
+    },
+    {
+      "name": "Album Deep Dive",
+      "titles": [
+        "Track by Track: To Pimp a Butterfly",
+        "The Making of Blonde",
+        "Inside Illmatic",
+        "Anatomy of Aquemini",
+        "Revisiting The Miseducation"
+      ]
+    },
+    {
+      "name": "Mixdown Weekly",
+      "titles": [
+        "How to Master a Single",
+        "Loudness War Explained",
+        "Stem Mixing Workflow",
+        "Reference Track Tips",
+        "Mixing Low End"
+      ]
+    }
+  ],
+  "mixed": [
+    {
+      "name": "HipHopDX",
+      "titles": [
+        "Kendrick Lamar Album Review",
+        "Drake Responds to Kendrick Diss",
+        "Rap Radar Podcast Clip",
+        "J. Cole Feature Verse Breakdown",
+        "Nicki Minaj Responds to Blogger",
+        "Producer Exposes Studio Drama"
+      ]
+    },
+    {
+      "name": "Complex",
+      "titles": [
+        "Sneaker Drop of the Week",
+        "Rapper Reacts to New Album",
+        "Best New Music Roundup",
+        "Celebrity Addresses Split Rumor",
+        "Studio Gear Guide",
+        "Host Calls Out Guest"
+      ]
+    },
+    {
+      "name": "The Breakfast Club",
+      "titles": [
+        "Morning Show Highlights",
+        "Rapper Addresses Beef on Air",
+        "Interview Clip Sparks Drama",
+        "Album Release Roundup",
+        "Singer Breaks Silence on Rumor",
+        "Comedy Segment of the Day"
+      ]
+    }
+  ]
+}
