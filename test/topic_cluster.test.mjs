@@ -92,4 +92,59 @@ console.log("Running Topic Cluster Tests...\n");
   assert.notStrictEqual(s("Hide Tanning Methods"), s("Raku Firing Basics"));
   console.log("✅ title signature normalised");
 }
+
+// 6. Agglomerative averageLinkageSplit does NOT shatter lexical twins bridged by co-mining.
+{
+  const { get, state } = boot();
+  const patFamily = [
+    "project pat",
+    "project pat official video",
+    "project pat songs",
+    "project pat solo track",
+    "project pat discography",
+  ];
+  const bridge = [
+    "southern hip hop", "underground hip hop", "memphis rap 2014",
+    "buckethead performance art", "experimental rock", "guitar battle",
+  ];
+  state.topics = [...patFamily, ...bridge].map(p => topic(p));
+  state.minedVideos = {
+    m1: { t: now, topics: ["project pat official video", "southern hip hop"] },
+    m2: { t: now, topics: ["southern hip hop", "experimental rock"] },
+    m3: { t: now, topics: ["experimental rock", "buckethead performance art"] },
+    m4: { t: now, topics: ["buckethead performance art", "guitar battle"] },
+  };
+  get("buildTopicClusterIndex")();
+  const of = get("topicClusterOf");
+  const patIds = new Set(patFamily.map(of));
+  assert.strictEqual(patIds.size, 1, `all 5 project pat twins must share 1 cluster, got ${JSON.stringify(patFamily.map(p => [p, of(p)]))}`);
+  assert.notStrictEqual(of("project pat"), of("guitar battle"), "bridged unrelated topic stays separate");
+  console.log("✅ agglomerative averageLinkageSplit keeps project pat twins together without chain-merging");
+}
+
+// 7. Modifier stopwords merge gpu compute subcategories; distinctive stems link terpene subcategories.
+{
+  const { get, state } = boot();
+  state.topics = [
+    "gpu compute optimization",
+    "gpu compute market analysis",
+    "terpene profiles",
+    "cannabis terpene extraction",
+    "atmospheric liquid dnb",
+    "soil brix",
+    "raku kiln reduction",
+    "sourdough fermentation",
+  ].map(p => topic(p));
+  get("buildTopicClusterIndex")();
+  const of = get("topicClusterOf");
+  assert.strictEqual(of("gpu compute optimization"), of("gpu compute market analysis"),
+    "gpu compute variants share a cluster after modifier stopword removal");
+  const stems = get("topicDistinctiveStems");
+  const sA = plain(stems("terpene profiles"));
+  const sB = plain(stems("cannabis terpene extraction"));
+  assert.ok(sA.includes("terpene") && sB.includes("terpene"),
+    `terpene variants share distinctive stem: ${JSON.stringify(sA)} vs ${JSON.stringify(sB)}`);
+  console.log("✅ gpu compute variants merge and terpene variants share distinctive stem");
+}
+
 console.log("\nAll topic cluster tests passed.");

@@ -133,6 +133,7 @@ let state = {
     smartFeedSubscriptionIndex: 0,
     smartFeedPreloadedVideos: [], // kept as reference/compat if needed
     smartFeedPreloadLoading: false,
+    smartFeedAwaitingDiversity: false,
     smartFeedSuggestionPool: [],
     burnedQueries: [], // Rolling list of nuked topic queries the LLM should avoid re-suggesting
     rejectedFacets: {}, // Map of facet -> { facet, fromTopic, protectedAnchors, aliases, t, permanent }
@@ -151,7 +152,7 @@ let state = {
     // Fractional per-cluster deficits carried across batches (§4.2).
     mixDeficits: {},
     // Relaxation-ladder counters: how often each rule had to give way.
-    mixRelaxations: { gap6: 0, gap3: 0, adjacent: 0, fill: 0 },
+    mixRelaxations: { stem: 0, gap10: 0, gap6: 0, gap3: 0, adjacent: 0, fill: 0 },
     // ── Channel-quality layer (plan/discovery_reset_and_channel_quality.md §5) ──
     // ts of the last daily explore drip (localStorage: explore_drip_at).
     exploreDripAt: 0,
@@ -241,7 +242,7 @@ function getWeightedRandomTopics(topics, scoreFn) {
 // or a like and expire when IGNORED.
 const TOPIC_ROLES = ["core", "adjacent", "explore"];
 const QUEUE_COMPOSE = {
-    slate: 30,                                   // topics per composition (was: the whole pool)
+    slate: 60,                                   // topics per composition (covers the 50-topic reservoir)
     mix: { core: 0.60, adjacent: 0.25, explore: 0.15 },
     exploreBand: [0.05, 0.25],                   // the adaptive share stays inside this
     exploreTargetHitRate: 0.15,                  // hit-rate above target -> share drifts up
@@ -287,10 +288,12 @@ function promoteTopicRole(phrase, why) {
 function buildClusterIndex() {
     const share = {};
     const topicToCluster = new Map();
+    const leftoverNames = new Set();
     const clusters = buildLikedClusters();
     let total = 0;
     clusters.forEach((c, i) => {
         const name = c.name || `cluster ${i + 1}`;
+        if (c.isLeftover || !c.name) leftoverNames.add(name);
         const size = c.size || c.videos.length;
         share[name] = (share[name] || 0) + size;
         total += size;
@@ -302,7 +305,7 @@ function buildClusterIndex() {
         });
     });
     Object.keys(share).forEach(k => { share[k] = total ? share[k] / total : 0; });
-    return { share, topicToCluster, clusters };
+    return { share, topicToCluster, clusters, leftoverNames };
 }
 
 function clusterOfTopic(t, idx) {
@@ -333,14 +336,17 @@ function largestRemainderSlots(n, shares) {
 // after filler removal) plus same-liked-video co-mining edges, and never
 // merge two unknown phrases: an unseen phrase is its own `solo:` cluster.
 // ══════════════════════════════════════════════════════════════════════
-const TOPIC_CLUSTER_VERSION = 2;
+const TOPIC_CLUSTER_VERSION = 3;
 const TOPIC_CLUSTER_STORAGE = "topic_clusters";
 const CLUSTER_JACCARD = 0.5;         // merge threshold
 const CLUSTER_SPLIT_JACCARD = 0.65;  // guard threshold when a component is oversized
+const CLUSTER_COMINED_SIM = 0.85;    // co-mined edge < 1.0 so exact lexical twins merge first
 const CLUSTER_OVERSIZE_SHARE = 0.15; // >15% of nodes -> re-run the component at 0.65
 const CLUSTER_HARD_OVERSIZE_SHARE = 0.25; // still >25% -> mark oversized, do not split
+const CLUSTER_STEM_MAX_DF_SHARE = 0.15;   // stems above 15% DF are too broad for stem cooldown
 
 // Filler that carries no subject identity in a topic label or a video title.
+// Kept focused so minedTopicClass() head-clause coverage stays unchanged.
 const CLUSTER_STOPWORDS = new Set([
     "official", "video", "music", "audio", "full", "hd", "4k", "live", "mix",
     "album", "song", "songs", "track", "tracks", "best", "top", "new", "how",
@@ -353,12 +359,34 @@ const CLUSTER_STOPWORDS = new Set([
     "good", "great", "long", "term"
 ]);
 
-/** Porter-lite stem so "restoration" and "restoring" compare equal. */
+// Generic topic modifiers stripped ONLY during subject clustering and
+// distinctive-stem indexing so "gpu compute optimization" and
+// "gpu compute market analysis" collapse onto ["gpu", "compute"] without
+// perturbing minedTopicClass() title coverage.
+const CLUSTER_MODIFIER_STOPWORDS = new Set([
+    "analysis", "profile", "profiles", "technique", "techniques", "optimization",
+    "optimizing", "tutorial", "tutorials", "guide", "guides", "review", "reviews",
+    "overview", "basics", "principles", "classic", "visualizer", "solo",
+    "discography", "playlist", "playlists", "performance", "performances",
+    "documentary", "documentaries", "nostalgia", "comparison", "roundup",
+    "coverage", "solution", "solutions", "processing", "maintenance",
+    "pathway", "pathways", "patterns", "tips", "tricks", "explained", "intro",
+    "introduction", "fundamentals", "essentials", "deep", "dive", "market",
+    "industry", "trends", "strategy", "strategies", "system", "systems",
+    "design", "designs", "development", "technology", "content", "style",
+    "styles", "level", "research", "science", "theory", "history", "story",
+    "stories", "videos", "clips", "clip", "shorts", "short"
+]);
+
+/** Porter-lite stem so "restoration"/"restoring" and "extraction"/"extract" compare equal. */
 function stemToken(w) {
     if (w.length > 6 && w.endsWith("ation")) return w.slice(0, -5);
+    if (w.length > 6 && w.endsWith("tion")) return w.slice(0, -3);
     if (w.length > 5 && w.endsWith("ing")) return w.slice(0, -3);
+    if (w.length > 5 && w.endsWith("ies")) return w.slice(0, -3) + "y";
     if (w.length > 4 && w.endsWith("ed")) return w.slice(0, -2);
-    if (w.length > 3 && w.endsWith("s")) return w.slice(0, -1);
+    if (w.length > 4 && w.endsWith("ics")) return w.slice(0, -1);
+    if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) return w.slice(0, -1);
     return w;
 }
 
@@ -368,6 +396,15 @@ function clusterTokens(phrase) {
         .split(/[^a-z0-9]+/)
         .filter(w => w.length > 1 && !CLUSTER_STOPWORDS.has(w) && !/^\d{4}s?$/.test(w))
         .map(stemToken);
+}
+
+/** Subject-core stemmed tokens for clustering and stem cooldown (modifier filler stripped). */
+function subjectTokens(phrase) {
+    const base = normalizeTopic(phrase)
+        .split(/[^a-z0-9]+/)
+        .filter(w => w.length > 1 && !CLUSTER_STOPWORDS.has(w) && !/^\d{4}s?$/.test(w));
+    const trimmed = base.filter(w => !CLUSTER_MODIFIER_STOPWORDS.has(w));
+    return (trimmed.length ? trimmed : base).map(stemToken);
 }
 
 /**
@@ -422,15 +459,17 @@ function topicClusterNodes() {
     return out;
 }
 
-/** Jaccard over distinctive stems; 1 for same-video co-mined phrases. */
+/** Jaccard over subject stems; co-mined floors at 0.85 so lexical twins (1.0) merge first. */
 function clusterSimilarity(aTokens, bTokens, coMined) {
-    if (coMined) return 1;
-    if (!aTokens.length || !bTokens.length) return 0;
-    const a = new Set(aTokens), b = new Set(bTokens);
-    let inter = 0;
-    a.forEach(w => { if (b.has(w)) inter += 1; });
-    const union = a.size + b.size - inter;
-    return union ? inter / union : 0;
+    let j = 0;
+    if (aTokens.length && bTokens.length) {
+        const a = new Set(aTokens), b = new Set(bTokens);
+        let inter = 0;
+        a.forEach(w => { if (b.has(w)) inter += 1; });
+        const union = a.size + b.size - inter;
+        j = union ? inter / union : 0;
+    }
+    return coMined ? Math.max(j, CLUSTER_COMINED_SIM) : j;
 }
 
 /** Average pairwise similarity inside a group. */
@@ -444,27 +483,51 @@ function averageLinkage(members, simOf) {
 }
 
 /**
- * Split a component until every group passes average linkage at `threshold`.
- * Peeling the least-connected node is the complete-linkage guard: a chain of
- * pairwise-0.5 edges cannot drag two unrelated topics into one family.
+ * Agglomerative internal-average-linkage clustering inside a connected
+ * component. Repeatedly merges the pair of groups with the highest merged
+ * internal average pairwise similarity >= `threshold` (lexical twins at 1.0
+ * merge before 0.85 co-mining bridges). Replaces destructive node peeling,
+ * which abandoned peeled sibling families (e.g., all 6 Project Pat variants)
+ * as isolated singletons.
  */
 function averageLinkageSplit(members, simOf, threshold) {
-    const groups = [];
-    let rest = members.slice();
-    while (rest.length > 1) {
-        if (averageLinkage(rest, simOf) >= threshold) break;
-        let worst = 0, worstAvg = Infinity;
-        rest.forEach((m, i) => {
-            let s = 0;
-            rest.forEach((o, j) => { if (i !== j) s += simOf(m, o); });
-            const a = s / (rest.length - 1);
-            if (a < worstAvg) { worstAvg = a; worst = i; }
-        });
-        groups.push([rest[worst]]);
-        rest.splice(worst, 1);
+    const sorted = members.slice().sort();
+    const n = sorted.length;
+    if (n <= 1) return [sorted];
+    const sim = Array.from({ length: n }, () => new Float64Array(n));
+    for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+            const v = simOf(sorted[i], sorted[j]);
+            sim[i][j] = v;
+            sim[j][i] = v;
+        }
     }
-    groups.push(rest);
-    return groups;
+    const groups = sorted.map((_, idx) => ({ idxs: [idx], internalSum: 0 }));
+    while (groups.length > 1) {
+        let bestI = -1, bestJ = -1, bestAvg = -1, bestCross = 0;
+        for (let i = 0; i < groups.length; i++) {
+            const gi = groups[i];
+            for (let j = i + 1; j < groups.length; j++) {
+                const gj = groups[j];
+                let cross = 0;
+                for (let a = 0; a < gi.idxs.length; a++) {
+                    const row = sim[gi.idxs[a]];
+                    for (let b = 0; b < gj.idxs.length; b++) cross += row[gj.idxs[b]];
+                }
+                const m = gi.idxs.length + gj.idxs.length;
+                const avg = (gi.internalSum + gj.internalSum + cross) / ((m * (m - 1)) / 2);
+                if (avg > bestAvg) {
+                    bestAvg = avg; bestI = i; bestJ = j; bestCross = cross;
+                }
+            }
+        }
+        if (bestAvg < threshold) break;
+        const merged = groups[bestI];
+        merged.idxs = merged.idxs.concat(groups[bestJ].idxs);
+        merged.internalSum += groups[bestJ].internalSum + bestCross;
+        groups.splice(bestJ, 1);
+    }
+    return groups.map(g => g.idxs.map(idx => sorted[idx]));
 }
 
 /**
@@ -474,7 +537,11 @@ function averageLinkageSplit(members, simOf, threshold) {
 function buildTopicClusterIndex() {
     const nodes = topicClusterNodes();
     const keys = Array.from(nodes.keys());
-    const tokens = new Map(keys.map(k => [k, clusterTokens(k)]));
+    const tokens = new Map(keys.map(k => [k, subjectTokens(k)]));
+    const stemDf = {};
+    keys.forEach(k => {
+        new Set(tokens.get(k)).forEach(w => { stemDf[w] = (stemDf[w] || 0) + 1; });
+    });
     // Co-mining edges: every mined topic of one liked video is one subject.
     const coMined = new Map();
     Object.values(state.minedVideos || {}).forEach(m => {
@@ -582,9 +649,32 @@ function buildTopicClusterIndex() {
         if (oversized.has(g.members)) c.oversized = true;
         return c;
     });
-    const idx = { version: TOPIC_CLUSTER_VERSION, builtAt: Date.now(), signature: topicClusterSignature(), byTopic, clusters };
+    const idx = { version: TOPIC_CLUSTER_VERSION, builtAt: Date.now(), signature: topicClusterSignature(), byTopic, clusters, stemDf, nodeCount: keys.length };
     state.topicClusters = idx;
     return idx;
+}
+
+/**
+ * Distinctive subject stems for a topic phrase — filters out high-DF boilerplate
+ * tokens (> 15% of topics) while retaining rare domain anchors like "terpene",
+ * "cannabi", "gpu", "compute", "soil", "jazz", "pat" so related sub-clusters
+ * stay spaced apart even when they sit in distinct UPGMA clusters.
+ */
+function topicDistinctiveStems(phrase, fallbackDf, fallbackTotal) {
+    const k = normalizeTopic(phrase);
+    if (!k) return [];
+    const stems = Array.from(new Set(subjectTokens(k))).filter(w => w.length > 1 && !/^\d+$/.test(w));
+    if (!stems.length) return [];
+    if (!state.topicClusters || state.topicClusters.version !== TOPIC_CLUSTER_VERSION) {
+        try { ensureTopicClusterIndex(); } catch (e) { /* keep fallback */ }
+    }
+    const idx = state.topicClusters;
+    const useGlobal = !!(idx && idx.stemDf && idx.byTopic && idx.byTopic[k] && (idx.nodeCount || 0) >= 6);
+    const dfMap = useGlobal ? idx.stemDf : (fallbackDf || (idx && idx.stemDf) || {});
+    const total = useGlobal ? idx.nodeCount : (fallbackTotal || (idx && idx.nodeCount) || 0);
+    if (total < 6) return stems;
+    const maxDf = Math.max(2, Math.floor(total * CLUSTER_STEM_MAX_DF_SHARE));
+    return stems.filter(w => (dfMap[w] || 1) <= maxDf);
 }
 
 /** clusterId for a phrase; unknown topics are their own `solo:` cluster. */
@@ -619,6 +709,10 @@ function ensureTopicClusterIndex() {
         return state.topicClusters;
     }
     const idx = buildTopicClusterIndex();
+    if (stored && stored.version !== TOPIC_CLUSTER_VERSION) {
+        state.mixDeficits = {};
+        persistField("mix_deficits", state.mixDeficits);
+    }
     persistField(TOPIC_CLUSTER_STORAGE, { version: TOPIC_CLUSTER_VERSION, signature: sig, index: idx });
     return idx;
 }
@@ -652,7 +746,9 @@ function composeTopicQueue(topics, n) {
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
-    const eligible = (topics || []).filter(t => t && t.weight > 0 && !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts));
+    const eligible = (topics || []).filter(t => t && t.weight > 0 && !isBurned(t.phrase) &&
+        !isIgnoredTopic(t.phrase, likeCounts) &&
+        (t.origin === "hand" || !isTooBroadTopic(t.phrase)));
     if (!eligible.length) return [];
 
     const byRole = { core: [], adjacent: [], explore: [] };
@@ -663,16 +759,59 @@ function composeTopicQueue(topics, n) {
     share.core += QUEUE_COMPOSE.mix.explore - explore.share;   // the delta stays with core
     const quota = largestRemainderSlots(Math.min(size, eligible.length), share);
 
-    // Recency of success: a topic that earned a play/like recently samples
-    // above its raw weight; the bonus halves every two weeks.
+    // Recency of success: use lastPlayAt (never rec.t, which updates on every
+    // passive impression and used to grant a permanent +50% bonus forever).
     const lastSuccess = t => {
-        const rec = (state.topicSignals || {})[normalizeTopic(t.phrase)];
-        return Math.max(t.graduatedAt || 0, (rec && rec.t && (topicSignalTotal(normalizeTopic(t.phrase), "play") > 0) ? rec.t : 0));
+        const k = normalizeTopic(t.phrase);
+        const rec = (state.topicSignals || {})[k];
+        const playAt = (rec && typeof rec.lastPlayAt === "number" && topicSignalTotal(k, "play") > 0)
+            ? rec.lastPlayAt : 0;
+        return Math.max(t.graduatedAt || 0, playAt);
     };
+    // Recent-exposure cooldown against feedMix.shown (24 h) and the live pool
+    // so reloading the page drafts unseen topics from the catalog first.
+    const recentClustersNear = new Set();
+    const recentClustersWin = new Set();
+    const recentStemsNear = new Set();
+    const inPoolClusters = new Set();
+    if (mixerOn) {
+        const shownRows = (state.feedMix && Array.isArray(state.feedMix.shown))
+            ? state.feedMix.shown.slice(-MIX_WINDOW_SIZE) : [];
+        const nearStart = Math.max(0, shownRows.length - MIX_MIN_GAP);
+        shownRows.forEach((r, idxRow) => {
+            if (!r) return;
+            const age = now - (r.t || 0);
+            if (age < 0 || age > RECENT_SLATE_HORIZON_MS) return;
+            const rt = normalizeTopic(r.topic || "");
+            const rcl = rt ? topicClusterOf(rt) : (r.cluster || "");
+            if (rcl) {
+                recentClustersWin.add(rcl);
+                if (idxRow >= nearStart) recentClustersNear.add(rcl);
+            }
+            if (idxRow >= nearStart && rt) {
+                topicDistinctiveStems(rt).forEach(s => recentStemsNear.add(s));
+            }
+        });
+        (state.smartFeedSuggestionPool || []).forEach(v => {
+            const vt = normalizeTopic(v && (v._topic || v.discoveryTopic || ""));
+            if (vt) inPoolClusters.add(topicClusterOf(vt));
+        });
+    }
     const score = t => {
         const ls = lastSuccess(t);
         const bonus = ls ? 0.5 * Math.exp(-(now - ls) / QUEUE_COMPOSE.successHalfLifeMs) : 0;
-        return Math.max(0.1, t.weight) * (1 + bonus);
+        let s = Math.max(0.1, t.weight) * (1 + bonus);
+        if (mixerOn) {
+            const k = normalizeTopic(t.phrase);
+            const cl = topicClusterOf(k);
+            if (recentClustersNear.has(cl)) s *= 0.15;
+            else if (recentClustersWin.has(cl)) s *= 0.35;
+            if (inPoolClusters.has(cl)) s *= 0.25;
+            if (!recentClustersNear.has(cl) && topicDistinctiveStems(k).some(st => recentStemsNear.has(st))) {
+                s *= 0.5;
+            }
+        }
+        return Math.max(0.01, s);
     };
     const pick = (list, k, taken) => {
         if (k <= 0 || !list.length) return [];
@@ -729,15 +868,18 @@ function composeTopicQueue(topics, n) {
     let nClusters = 1;
     let capQ = Infinity;
     if (mixerOn) {
-    // ── Cluster caps (§4.5) ──
-    // No cluster may take more than 20% of a 30-topic queue. The cap is
-    // water-filled so it stays satisfiable when the pool holds few clusters
-    // (2 clusters x 10 topics => cap 5, calibration order preserved).
+    // ── Cluster caps (§4.5, tightened for gap-15) ──
+    // When at least `size` distinct clusters are present, allow at most 1 topic
+    // per cluster so the queue spans maximum breadth; otherwise cap at 10%
+    // (water-filled so small 2-cluster catalogs stay satisfiable and calibrated).
     const allPicked = [...picked.core, ...picked.adjacent, ...picked.explore];
     const clusterCount = {};
     allPicked.forEach(p => { const cl = clusterKeyOf(p); clusterCount[cl] = (clusterCount[cl] || 0) + 1; });
+    const eligibleClusterCount = Math.max(1, new Set(eligible.map(t => clusterKeyOf(t.phrase))).size);
     nClusters = Math.max(1, new Set(allPicked.map(p => clusterKeyOf(p))).size);
-    capQ = Math.max(Math.ceil(size * 0.2), Math.ceil(size / nClusters));
+    capQ = eligibleClusterCount >= size
+        ? 1
+        : Math.max(Math.ceil(size * 0.1), Math.ceil(size / Math.max(nClusters, eligibleClusterCount)));
     const deferred = []; // { p, role } so short-supply re-adds keep their band
     ["core", "adjacent", "explore"].forEach(role => {
         const list = picked[role];
@@ -778,16 +920,78 @@ function composeTopicQueue(topics, n) {
     const maxLen = Math.max(...lists.map(l => l.length));
     for (let i = 0; i < maxLen; i++) lists.forEach(l => { if (i < l.length) out.push(l[i]); });
 
-    // No two consecutive topics from one cluster. Skipped when the queue only
-    // spans two clusters: strict alternation would destroy the calibrated
-    // core order the like-share allocation produced.
+    // Windowed cluster + distinctive-stem spacing pass across the queue.
+    // Skipped when the queue only spans two clusters so 2-cluster calibration
+    // order stays intact.
     if (mixerOn && nClusters >= 3) {
+        const localDf = {};
+        out.forEach(p => new Set(subjectTokens(p)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; }));
+        const stemsOf = new Map(out.map(p => [p, topicDistinctiveStems(p, localDf, out.length)]));
+        const targetGap = Math.min(MIX_MIN_GAP, Math.max(1, nClusters - 1));
+        const fitsAt = (pos, phrase, gap, checkStems) => {
+            const cl = clusterKeyOf(phrase);
+            const st = checkStems ? (stemsOf.get(phrase) || []) : [];
+            const start = Math.max(0, pos - gap);
+            for (let k = start; k < pos; k++) {
+                if (clusterKeyOf(out[k]) === cl) return false;
+                if (st.length) {
+                    const prevSt = stemsOf.get(out[k]) || [];
+                    if (st.some(w => prevSt.includes(w))) return false;
+                }
+            }
+            return true;
+        };
         for (let i = 1; i < out.length; i++) {
-            if (clusterKeyOf(out[i]) !== clusterKeyOf(out[i - 1])) continue;
-            for (let j = i + 1; j < out.length; j++) {
-                if (clusterKeyOf(out[j]) !== clusterKeyOf(out[i - 1])) {
-                    const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
-                    break;
+            if (fitsAt(i, out[i], targetGap, true)) continue;
+            let swapIdx = -1;
+            const steps = [
+                [targetGap, true],
+                [targetGap, false],
+                [Math.min(6, targetGap), false],
+                [1, false]
+            ];
+            for (const [g, cs] of steps) {
+                if (g < 1) continue;
+                for (let j = i + 1; j < out.length; j++) {
+                    if (fitsAt(i, out[j], g, cs)) { swapIdx = j; break; }
+                }
+                if (swapIdx !== -1) break;
+            }
+            if (swapIdx !== -1) {
+                const tmp = out[i]; out[i] = out[swapIdx]; out[swapIdx] = tmp;
+            } else {
+                // Tail collision (no j > i available): try moving the earlier
+                // colliding item k toward index 0 so both end up >= targetGap apart.
+                const clI = clusterKeyOf(out[i]);
+                const stI = stemsOf.get(out[i]) || [];
+                const fitsWindow = (pos, phrase, gap, checkStems, ignorePos) => {
+                    const cl = clusterKeyOf(phrase);
+                    const st = checkStems ? (stemsOf.get(phrase) || []) : [];
+                    const lo = Math.max(0, pos - gap);
+                    const hi = Math.min(out.length - 1, pos + gap);
+                    for (let x = lo; x <= hi; x++) {
+                        if (x === pos || x === ignorePos) continue;
+                        if (clusterKeyOf(out[x]) === cl) return false;
+                        if (st.length) {
+                            const xSt = stemsOf.get(out[x]) || [];
+                            if (st.some(w => xSt.includes(w))) return false;
+                        }
+                    }
+                    return true;
+                };
+                for (let k = Math.max(0, i - targetGap); k < i; k++) {
+                    const sameCl = clusterKeyOf(out[k]) === clI;
+                    const sameSt = stI.length && (stemsOf.get(out[k]) || []).some(w => stI.includes(w));
+                    if (!sameCl && !sameSt) continue;
+                    let moved = false;
+                    for (let m = 0; m < Math.max(0, i - targetGap); m++) {
+                        if (fitsWindow(m, out[k], targetGap, true, k) && fitsWindow(k, out[m], targetGap, true, m)) {
+                            const tmp = out[k]; out[k] = out[m]; out[m] = tmp;
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (moved) break;
                 }
             }
         }
@@ -849,6 +1053,8 @@ function initSmartFeed() {
     state.smartFeedSubscriptionIndex = 0;
     state.smartFeedInitialized = true;
     state.smartFeedPreloadLoading = false;
+    state.smartFeedAwaitingDiversity = false;
+    _preloadStalledRounds = 0;
     
     // Get positive topics randomized by weight
     state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
@@ -889,6 +1095,9 @@ function initSmartFeed() {
 // Initialize Application
 document.addEventListener("DOMContentLoaded", () => {
     loadState();
+    // One-time cleanup of unearned/broad topics (e.g. "music video") MUST run
+    // before initSmartFeed / renderSearchSuggestions / renderFeed read state.
+    purgeUnearnedTopics();
     // Existing profiles carry a topic pool that has been growing unbounded
     // since day one; clear the silt before anything reads from it.
     pruneTopicPool();
@@ -914,10 +1123,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // Unconditionally auto-sync feeds when the page is loaded/refreshed
     syncFeeds();
-
-    // One-time cleanup of the pool the old runaway loop filled. Runs before
-    // anything reads state.topics for a request.
-    purgeUnearnedTopics();
 
     // NO launch brainstorm. Opening the dashboard is not a request for 100 new
     // topics; the pool that exists is served, and the queue refills it only
@@ -2060,14 +2265,22 @@ function loadState() {
         state.cache = { videos: {}, lastSync: 0 };
     }
     
-    // One-time flush when the ranking pipeline changes: pool entries fetched
-    // under an older strategy (e.g. the date-sorted era queries) would keep
-    // serving slop for days. Bump WG_POOL_VERSION to invalidate.
+    // One-time migration when the ranking/pool contract changes:
     // "4": flush stale 1,000-item reservoir (e.g. decayed "oklo stock" cards).
-    const WG_POOL_VERSION = "5";
-    if (getStoredItem("pool_version") !== JSON.stringify(WG_POOL_VERSION) && state.smartFeedSuggestionPool.length > 0) {
-        debug(`[Smart Feed] Pool version changed — flushing ${state.smartFeedSuggestionPool.length} pre-ranking suggestions.`);
-        state.smartFeedSuggestionPool = [];
+    // "6": non-destructively trim cached topics down to POOL_KEEP_PER_TOPIC (4)
+    //      so existing rows paint immediately while opening reservoir headroom
+    //      for ~50 distinct topics instead of ~25.
+    const WG_POOL_VERSION = "6";
+    const storedPoolVer = getStoredItem("pool_version");
+    if (storedPoolVer !== JSON.stringify(WG_POOL_VERSION) && state.smartFeedSuggestionPool.length > 0) {
+        if (storedPoolVer === JSON.stringify("5")) {
+            const beforeTrim = state.smartFeedSuggestionPool.length;
+            state.smartFeedSuggestionPool = trimPoolPerTopic(state.smartFeedSuggestionPool, POOL_KEEP_PER_TOPIC);
+            debug(`[Smart Feed] Pool version -> 6: trimmed pool per-topic (${beforeTrim} -> ${state.smartFeedSuggestionPool.length}).`);
+        } else {
+            debug(`[Smart Feed] Pool version changed — flushing ${state.smartFeedSuggestionPool.length} pre-ranking suggestions.`);
+            state.smartFeedSuggestionPool = [];
+        }
         saveSmartFeedSuggestionPool();
     }
     persistField("pool_version", WG_POOL_VERSION);
@@ -2301,7 +2514,191 @@ function saveChannels() {
 // entries never represented a choice the user made. Anything the user actually
 // earned is kept: mined-from-a-like (10/6), hand-added, tier-A brainstormed (8),
 // and every negative weight (a burn is a decision too).
-const TOPIC_PURGE_VERSION = 2;
+const TOPIC_PURGE_VERSION = 3;
+
+// ── Broad / vague topic detector (category + subcategory contract) ──
+// Bare format labels ("music video", "110 minute video", "podcast interview"),
+// single bare words ("gardening", "aquascape"), and unanchored umbrella genres
+// ("pop music", "hip hop", "comedy performance") pull YouTube slop. Topics
+// with >= 1 specific term ("terpene profiles"), a historical era/decade
+// ("70's music videos", "1988 japanese city pop"), or 2+ distinct domain
+// families paired ("ambient techno", "jazz piano playlist", "horror punk theme
+// song") stay.
+const BROAD_FORMAT_WORDS = new Set([
+    "video", "videos", "music", "audio", "song", "songs", "track", "tracks",
+    "album", "albums", "mix", "mixes", "playlist", "playlists", "beat", "beats",
+    "remix", "remixes", "official", "visualizer", "live", "full", "hd", "4k",
+    "clip", "clips", "short", "shorts", "reel", "reels", "highlight", "highlights",
+    "compilation", "compilations", "content", "media", "channel", "youtube",
+    "podcast", "podcasts", "interview", "interviews", "vlog", "vlogs",
+    "stream", "streamer", "streaming", "commentary", "reaction", "reactions",
+    "review", "reviews", "tutorial", "tutorials", "guide", "guides", "tips",
+    "tricks", "hacks", "ideas", "basics", "101", "overview", "intro", "introduction",
+    "explained", "documentary", "documentaries", "film", "films", "movie", "movies",
+    "show", "shows", "series", "television", "tv", "episode", "episodes",
+    "special", "specials", "routine", "performance", "performances", "release",
+    "roundup", "coverage", "story", "stories", "news", "update", "updates",
+    "challenge", "viral", "trending", "exclusive", "anthem", "exposed",
+    "minute", "minutes", "hour", "hours", "second", "seconds", "duration",
+    "length", "extended", "long", "form", "feature", "part", "parts", "solo",
+    "discography", "record", "records", "soundtrack", "soundtracks", "theme",
+    "cover", "session", "sessions", "recording", "recordings", "demo"
+]);
+const BROAD_ERA_MEDIA_WORDS = new Set([
+    "music", "video", "videos", "film", "films", "movie", "movies",
+    "tv", "television", "song", "songs", "album", "albums", "audio", "mix", "soundtrack"
+]);
+const BROAD_GENERIC_MODS = new Set([
+    "the", "a", "an", "of", "in", "for", "with", "and", "or", "to", "on", "at", "by", "from",
+    "best", "top", "new", "old", "good", "great", "big", "small", "high", "low",
+    "modern", "classic", "real", "true", "local", "global", "world",
+    "general", "basic", "advanced", "simple", "easy", "quick", "fast", "slow", "deep",
+    "how", "why", "what", "diy", "home", "daily", "weekly", "popular", "famous",
+    "experimental", "instrumental", "indie", "alternative", "mainstream",
+    "digital", "online", "social", "public", "free", "open", "personal", "pro",
+    "techniques", "technique", "methods", "method", "skills", "skill", "style", "styles",
+    "design", "designs", "making", "make", "build", "building", "creation", "development",
+    "engineering", "science", "theory", "history", "culture", "art", "arts", "craft",
+    "industry", "market", "business", "analysis", "research", "study", "studies",
+    "management", "systems", "system", "principles", "fundamentals", "essentials",
+    "optimization", "optimizing", "processing", "maintenance", "solutions", "solution",
+    "strategy", "strategies", "patterns", "profile", "profiles", "lifestyle", "living",
+    "aesthetic", "vibes", "mood", "focus", "relaxing", "chill", "funny", "weird", "crazy",
+    "celebrity", "star", "random", "misc", "stuff", "things", "level", "stage",
+    "experience", "truth", "impact", "ratio", "comparison", "mishap", "accident",
+    "varieties", "variety", "types", "kinds", "way", "ways", "future", "past", "early",
+    "sustainable", "eco", "friendly", "minimalist", "outdoor", "indoor", "natural", "fine"
+]);
+const BROAD_UMBRELLA_FAMILY = new Map([
+    ["pop", "pop"], ["rock", "rock"], ["rap", "hiphop"], ["hip", "hiphop"], ["hop", "hiphop"],
+    ["jazz", "jazz"], ["blues", "blues"], ["metal", "metal"], ["punk", "punk"], ["folk", "folk"],
+    ["country", "country"], ["soul", "soul"], ["funk", "funk"], ["disco", "disco"],
+    ["techno", "techno"], ["house", "house"], ["trance", "trance"], ["ambient", "ambient"],
+    ["trap", "trap"], ["electronic", "electronic"], ["edm", "electronic"], ["dance", "electronic"],
+    ["classical", "classical"], ["reggae", "reggae"], ["club", "club"],
+    ["comedy", "comedy"], ["standup", "comedy"], ["stand", "comedy"], ["up", "comedy"],
+    ["skit", "comedy"], ["humor", "comedy"], ["satire", "comedy"],
+    ["drama", "drama"], ["horror", "horror"], ["action", "action"], ["fantasy", "fantasy"],
+    ["anime", "anime"], ["animation", "animation"], ["cartoon", "animation"],
+    ["gaming", "gaming"], ["game", "gaming"], ["games", "gaming"], ["esports", "gaming"], ["hero", "gaming"],
+    ["tech", "tech"], ["technology", "tech"], ["software", "software"], ["hardware", "hardware"],
+    ["computer", "tech"], ["computers", "tech"], ["computing", "tech"],
+    ["programming", "software"], ["coding", "software"], ["code", "software"], ["developer", "software"],
+    ["ai", "ai"], ["web", "web"], ["app", "software"], ["data", "data"],
+    ["gardening", "gardening"], ["garden", "gardening"], ["plants", "plants"], ["plant", "plants"],
+    ["cooking", "cooking"], ["cook", "cooking"], ["food", "food"], ["baking", "baking"],
+    ["dining", "food"], ["snack", "food"], ["snacks", "food"], ["drink", "drink"], ["drinks", "drink"],
+    ["coffee", "coffee"], ["tea", "tea"], ["kitchen", "cooking"], ["recipe", "cooking"], ["recipes", "cooking"],
+    ["fitness", "fitness"], ["workout", "fitness"], ["health", "health"], ["wellness", "health"],
+    ["sports", "sports"], ["sport", "sports"], ["fishing", "fishing"], ["hunting", "hunting"], ["camping", "camping"],
+    ["travel", "travel"], ["fashion", "fashion"], ["beauty", "beauty"], ["makeup", "beauty"],
+    ["shopping", "shopping"], ["cars", "cars"], ["car", "cars"], ["auto", "cars"], ["automotive", "cars"],
+    ["finance", "finance"], ["investing", "finance"], ["money", "finance"], ["economy", "finance"],
+    ["stocks", "finance"], ["stock", "finance"], ["crypto", "crypto"], ["consumer", "finance"],
+    ["politics", "politics"], ["political", "politics"], ["law", "law"], ["crime", "crime"],
+    ["police", "police"], ["military", "military"], ["war", "war"],
+    ["education", "education"], ["learning", "education"], ["math", "math"], ["physics", "physics"],
+    ["chemistry", "chemistry"], ["biology", "biology"], ["nature", "nature"], ["animals", "animals"], ["space", "space"],
+    ["photography", "photography"], ["writing", "writing"], ["reading", "reading"], ["books", "books"],
+    ["painting", "painting"], ["drawing", "drawing"], ["pottery", "pottery"], ["woodworking", "woodworking"],
+    ["electronics", "electronics"], ["mechanics", "mechanics"], ["architecture", "architecture"],
+    ["aerospace", "aerospace"], ["farm", "farm"], ["equipment", "equipment"],
+    ["entertainment", "entertainment"], ["scam", "scam"], ["vinyl", "vinyl"],
+    ["grilling", "cooking"], ["bread", "bread"], ["meat", "meat"], ["spice", "spice"]
+]);
+const BROAD_EXEMPT_COMPOUNDS = [/\bhigh[-\s]performance\s+computing\b/];
+const BROAD_ERA_TOKEN_RE = /^(\d{2}s|(19|20)\d{2}s?)$/;
+const BROAD_HIST_ERA_RE = /^([2-9]0s|00s|10s|20s|(19|20)\d0s|19\d{2}|20[01]\d)$/;
+
+/**
+ * True when `phrase` is too broad/vague to serve as a high-signal YouTube query
+ * (bare format/duration, single word, or single umbrella category without a
+ * subcategory, specific term, or historical era qualifier).
+ */
+function isTooBroadTopic(phrase) {
+    const norm = normalizeTopic(phrase).replace(/(\d{2})['\u2019]s\b/g, "$1s");
+    if (!norm) return true;
+    if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
+    const rawTokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
+    if (rawTokens.length <= 1) return true;
+
+    const hasEra = rawTokens.some(t => BROAD_HIST_ERA_RE.test(t));
+    const families = new Set();
+    let specificCount = 0;
+    for (let i = 0; i < rawTokens.length; i++) {
+        const t = rawTokens[i];
+        if (/^\d+$/.test(t) || BROAD_ERA_TOKEN_RE.test(t)) continue;
+        if (BROAD_FORMAT_WORDS.has(t) || BROAD_GENERIC_MODS.has(t)) continue;
+        if (BROAD_UMBRELLA_FAMILY.has(t)) { families.add(BROAD_UMBRELLA_FAMILY.get(t)); continue; }
+        if (t.length > 1) specificCount += 1;
+    }
+    if (specificCount >= 1) return false;
+    if (hasEra && (families.size >= 1 || rawTokens.some(t => BROAD_ERA_MEDIA_WORDS.has(t)))) return false;
+    if (families.size >= 2) return false;
+    return true;
+}
+
+/**
+ * Purge overly broad non-hand topics from state.topics, likedTopics,
+ * smartFeedTopicsQueue, and smartFeedSuggestionPool. Pass `dryRun = true` to
+ * preview without mutating state.
+ */
+function purgeBroadTopics(dryRun = false) {
+    const before = (state.topics || []).length;
+    const dropped = [];
+    const handKept = new Set();
+    (state.topics || []).forEach(t => {
+        if (!t) return;
+        const p = normalizeTopic(t.phrase);
+        if (t.origin === "hand") handKept.add(p);
+    });
+    const keptTopics = (state.topics || []).filter(t => {
+        if (!t) return false;
+        if (t.weight < 0) return true;
+        if (t.origin === "hand") return true;
+        const p = normalizeTopic(t.phrase);
+        if (isTooBroadTopic(p)) { dropped.push(t.phrase); return false; }
+        return true;
+    });
+    if (dryRun) {
+        return { dryRun: true, before, after: keptTopics.length, dropped };
+    }
+    const droppedSet = new Set(dropped.map(normalizeTopic));
+    state.topics = keptTopics;
+    if (Array.isArray(state.likedTopics)) {
+        state.likedTopics = state.likedTopics.filter(p => {
+            const k = normalizeTopic(p);
+            return handKept.has(k) || (!droppedSet.has(k) && !isTooBroadTopic(k));
+        });
+    }
+    if (Array.isArray(state.smartFeedTopicsQueue)) {
+        state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(p => {
+            const k = normalizeTopic(p);
+            return handKept.has(k) || (!droppedSet.has(k) && !isTooBroadTopic(k));
+        });
+    }
+    let evictedPool = 0;
+    if (Array.isArray(state.smartFeedSuggestionPool)) {
+        const prevLen = state.smartFeedSuggestionPool.length;
+        state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => {
+            const k = normalizeTopic(v && (v._topic || v.discoveryTopic || ""));
+            return !k || handKept.has(k) || (!droppedSet.has(k) && !isTooBroadTopic(k));
+        });
+        evictedPool = prevLen - state.smartFeedSuggestionPool.length;
+        if (evictedPool > 0) saveSmartFeedSuggestionPool();
+    }
+    if (dropped.length > 0 || evictedPool > 0) {
+        saveTopics();
+        try { ensureTopicClusterIndex(); } catch (e) { /* ignore */ }
+    }
+    return { dryRun: false, before, after: keptTopics.length, dropped, evictedPool };
+}
+
+window.wgPurgeBroadTopics = function (dryRun = false) {
+    const res = purgeBroadTopics(!!dryRun);
+    console.log(`[Topics] ${dryRun ? "Dry-run would purge" : "Purged"} ${res.dropped.length} broad topic(s) (${res.before} -> ${res.after}).`, res.dropped);
+    return res;
+};
 
 function looksLikeVideoTitle(phrase) {
     // Real topics are 1-4 words by prompt contract; video titles are longer and
@@ -2323,22 +2720,32 @@ function purgeUnearnedTopics() {
 
     const before = (state.topics || []).length;
     const dropped = [];
-    state.topics = (state.topics || []).filter(t => {
-        const phrase = normalizeTopic(t.phrase);
-        if (t.weight < 0) return true;                       // burns are decisions
-        if (liked.has(phrase) || mined.has(phrase)) return true; // earned via a like
-        if (t.origin === "hand" || t.origin === "engaged") return true; // user/play earned
-        if (looksLikeVideoTitle(phrase)) { dropped.push(t.phrase); return false; }
-        if (t.weight <= 2) { dropped.push(t.phrase); return false; } // /similar spam
-        return true;                                          // tier-A/B
-    });
+    if (done < 2) {
+        state.topics = (state.topics || []).filter(t => {
+            const phrase = normalizeTopic(t.phrase);
+            if (t.weight < 0) return true;                       // burns are decisions
+            if (liked.has(phrase) || mined.has(phrase)) return true; // earned via a like
+            if (t.origin === "hand" || t.origin === "engaged") return true; // user/play earned
+            if (looksLikeVideoTitle(phrase)) { dropped.push(t.phrase); return false; }
+            if (t.weight <= 2) { dropped.push(t.phrase); return false; } // /similar spam
+            return true;                                          // tier-A/B
+        });
+    }
+    // v3: purge overly broad/vague topics (including mined ones like "music video",
+    // "110 minute video", "pop music") while sparing burns and hand-added topics.
+    const broadRes = purgeBroadTopics(false);
+    const droppedBroad = broadRes.dropped;
+    dropped.push(...droppedBroad);
 
     persistField("topic_purge_version", TOPIC_PURGE_VERSION);
     // Keep the evidence: this is destructive and the user should be able to see
     // exactly what went, rather than take "cleaned up" on faith.
-    persistField("topic_purge_log", { at: Date.now(), before, after: state.topics.length, dropped });
+    persistField("topic_purge_log", {
+        at: Date.now(), version: TOPIC_PURGE_VERSION, before, after: state.topics.length,
+        dropped, droppedBroad, evictedPool: broadRes.evictedPool || 0
+    });
     saveTopics();
-    console.log(`[Topics] Purged ${dropped.length} unearned topics (${before} -> ${state.topics.length}). ` +
+    console.log(`[Topics] Purged ${dropped.length} unearned/broad topics (${droppedBroad.length} broad; ${before} -> ${state.topics.length}). ` +
                 `Inspect with JSON.parse(localStorage.getItem("${getProfileKey("topic_purge_log")}")).`);
 }
 
@@ -2398,6 +2805,10 @@ function resetDiscoveryFeed(opts) {
     const kept = [];
     earned.forEach(k => {
         const prev = previous.get(k);
+        if ((!prev || prev.origin !== "hand") && isTooBroadTopic(k)) {
+            dropped.push(prev ? prev.phrase : k);
+            return;
+        }
         const likes = likeCounts[k] || 0;
         const rec = (state.topicSignals || {})[k];
         const playProven = rec && rec.lastPlayAt && (now - rec.lastPlayAt) <= PROVEN_PLAY_TTL_MS;
@@ -2433,18 +2844,22 @@ function resetDiscoveryFeed(opts) {
 
     state.topics = kept;
     state.topicSignals = {};
-    state.smartFeedTopicsQueue = kept.map(t => normalizeTopic(t.phrase));
     state.smartFeedUsedTopics = [];
     state.smartFeedVideos = [];
     state.smartFeedSuggestionPool = [];
     state.smartFeedInitialized = false;
+    state.smartFeedAwaitingDiversity = false;
+    _preloadStalledRounds = 0;
     state.feedMix = { shown: [] };
+    state.smartFeedTopicsQueue = kept.length
+        ? composeTopicQueue(kept, Math.max(QUEUE_COMPOSE.slate, kept.length))
+        : [];
     state.resetAt = now;
 
     persistField("reset_at", state.resetAt);
     persistField("topic_signals", state.topicSignals);
     persistField("feed_mix", state.feedMix);
-    persistField("pool_version", "5");
+    persistField("pool_version", "6");
     persistField("topic_purge_version", TOPIC_PURGE_VERSION);
     persistField("topic_purge_log", {
         at: now, before, after: kept.length, dropped, reset: true,
@@ -3159,6 +3574,37 @@ function mergeTopicSignals(local, remote) {
             if (typeof n === "number") cur.f[kind] = Math.max(cur.f[kind] || 0, n);
         });
         cur.t = Math.max(cur.t || 0, rec.t || 0);
+        // Preserve engagement decay & view attribution metadata across sync
+        // (monotonic max for timestamps; idempotent impSinceEngage keyed on
+        // the newer lastEngagedAt so repeated 1.5 s re-pushes never sum).
+        const curPlayAt = typeof cur.lastPlayAt === "number" ? cur.lastPlayAt : 0;
+        const recPlayAt = typeof rec.lastPlayAt === "number" ? rec.lastPlayAt : 0;
+        const maxPlayAt = Math.max(curPlayAt, recPlayAt);
+        if (maxPlayAt > 0) cur.lastPlayAt = maxPlayAt;
+
+        const curEngAt = typeof cur.lastEngagedAt === "number" ? cur.lastEngagedAt : 0;
+        const recEngAt = typeof rec.lastEngagedAt === "number" ? rec.lastEngagedAt : 0;
+        const curImpSince = typeof cur.impSinceEngage === "number" ? cur.impSinceEngage : 0;
+        const recImpSince = typeof rec.impSinceEngage === "number" ? rec.impSinceEngage : 0;
+        if (recEngAt > curEngAt) {
+            cur.lastEngagedAt = recEngAt;
+            cur.impSinceEngage = recImpSince;
+        } else if (curEngAt > recEngAt) {
+            cur.lastEngagedAt = curEngAt;
+            cur.impSinceEngage = curImpSince;
+        } else {
+            if (curEngAt > 0) cur.lastEngagedAt = curEngAt;
+            const maxImpSince = Math.max(curImpSince, recImpSince);
+            if (maxImpSince > 0 || "impSinceEngage" in cur || "impSinceEngage" in rec) {
+                cur.impSinceEngage = maxImpSince;
+            }
+        }
+        const curViewAt = typeof cur.viewAt === "number" ? cur.viewAt : 0;
+        const recViewAt = typeof rec.viewAt === "number" ? rec.viewAt : 0;
+        if (rec.view && recViewAt >= curViewAt) {
+            cur.view = String(rec.view);
+            if (recViewAt > 0) cur.viewAt = recViewAt;
+        }
     });
     return out;
 }
@@ -3838,6 +4284,9 @@ function setupTopicPrefListeners() {
         
         // If a positive topic was added, seed the smart feed pipeline
         if (weight > 0) {
+            if (isTooBroadTopic(targetPhrase) && typeof showToast === "function") {
+                showToast(`Added "${targetPhrase}" — tip: pair broad topics with an era or subcategory (e.g. "70's music videos") for sharper results.`, "info");
+            }
             if (!state.smartFeedTopicsQueue.includes(targetPhrase)) {
                 state.smartFeedTopicsQueue.push(targetPhrase);
             }
@@ -10106,7 +10555,7 @@ function buildLikedClusters() {
         }
     });
     if (leftovers.length >= 2 && clusters.length < 6) {
-        clusters.push({ name: undefined, videos: leftovers.slice(0, 10).map(label).filter(Boolean), size: leftovers.length, ids: leftovers.map(v => v.id) });
+        clusters.push({ name: undefined, isLeftover: true, videos: leftovers.slice(0, 10).map(label).filter(Boolean), size: leftovers.length, ids: leftovers.map(v => v.id) });
     }
     return clusters;
 }
@@ -10507,6 +10956,11 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         const raw = (typeof rt === "string") ? { topic: rt } : (rt || {});
         const phrase = normalizeTopic(raw.topic);
         if (!phrase || isBurned(phrase)) return;
+        const existingHand = state.topics.find(t => normalizeTopic(t.phrase) === phrase && t.origin === "hand");
+        if (!existingHand && isTooBroadTopic(phrase)) {
+            debug(`[Mining] Skipping overly broad mined topic "${phrase}"`);
+            return;
+        }
         // Missing tier defaults to B (lowest evidence band), never A.
         const tier = raw.tier === "A" ? "A" : "B";
         // Provenance: a side mention of a liked title enters as a low-priority
@@ -10846,6 +11300,10 @@ async function generateBrainstormTopics(append, numRequests = 1) {
                 debug(`[Smart Feed] Skipping burned query "${phrase}" from LLM results.`);
                 return;
             }
+            if (isTooBroadTopic(phrase)) {
+                debug(`[Smart Feed] Skipping overly broad topic "${phrase}" from LLM results.`);
+                return;
+            }
 
             const existing = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
             let queuePhrase = phrase;
@@ -10991,6 +11449,10 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
             // substring test, so a burn never generalised on this route.
             if (isBurned(phrase)) {
                 debug(`[Topics] Skipping burned "${phrase}" from seed expansion.`);
+                return;
+            }
+            if (isTooBroadTopic(phrase)) {
+                debug(`[Topics] Skipping overly broad "${phrase}" from seed expansion.`);
                 return;
             }
             // normalizeTopic on BOTH sides — the old comparison lowercased only
@@ -11286,6 +11748,7 @@ const SLATE_DEFAULTS = {
  */
 function composeHardSlate(cand, n, o) {
     const rng = typeof o.rng === "function" ? o.rng : Math.random;
+    const temp = (typeof o.temperature === "number" && o.temperature > 0) ? o.temperature : 0;
     const minGap = (typeof o.minGap === "number" && o.minGap > 0) ? o.minGap : MIX_MIN_GAP;
     const mixState = (o.mixState && typeof o.mixState === "object") ? o.mixState : buildMixState(Date.now());
     const window = Array.isArray(o.mixWindow) ? o.mixWindow : (mixState.window || []);
@@ -11295,30 +11758,63 @@ function composeHardSlate(cand, n, o) {
     const deficits = mixState.deficits;
     const relaxCounts = MIX_RELAX_STEPS.reduce((acc, k) => { acc[k] = 0; return acc; }, {});
 
+    // Local DF fallback across candidates + trailing window so synthetic/unindexed
+    // pools drop ubiquitous tokens (e.g. "samelabel" in 100% of topics) cleanly.
+    const localTopics = new Set();
+    cand.forEach(c => { if (c.topic) localTopics.add(c.topic); });
+    window.forEach(r => { if (r && r.topic) localTopics.add(normalizeTopic(r.topic)); });
+    const localDf = {};
+    localTopics.forEach(t => {
+        new Set(subjectTokens(t)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; });
+    });
+    const stemsFor = (t) => topicDistinctiveStems(t, localDf, localTopics.size);
+
     cand.forEach(c => {
         c.cluster = o.clusterOf(c.topic);
         c.sig = topicTitleSignature(c.v && c.v.title);
         c.id = c.v && c.v.id;
+        c.stems = stemsFor(c.topic);
     });
     const clusterList = Array.from(new Set(cand.map(c => c.cluster)));
 
-    // ── Seat targets: tempered liked-cluster share, capped at 2/12 ──
+    // ── Seat targets: tempered liked-cluster share, computed ONCE per cluster ──
+    // Excludes the synthetic unnamed leftover bucket from buildLikedClusters
+    // (which can lump 80%+ of singleton likes into one key) and never multiplies
+    // share by candidate video count in `cand`.
     const shares = {};
-    let usedLiked = false;
+    const clusterTopics = new Map();
+    cand.forEach(c => {
+        const set = clusterTopics.get(c.cluster) || (clusterTopics.set(c.cluster, new Set()), clusterTopics.get(c.cluster));
+        if (c.topic) set.add(c.topic);
+    });
+    const namedValues = [];
     try {
         const idx = buildClusterIndex();
+        const leftovers = (idx && idx.leftoverNames) ? idx.leftoverNames : new Set();
         if (idx && idx.topicToCluster && idx.topicToCluster.size) {
-            cand.forEach(c => {
-                const liked = idx.topicToCluster.get(c.topic);
-                if (liked && idx.share[liked] > 0) {
-                    shares[c.cluster] = (shares[c.cluster] || 0) + idx.share[liked];
-                    usedLiked = true;
+            clusterList.forEach(cl => {
+                let bestShare = 0;
+                (clusterTopics.get(cl) || []).forEach(tp => {
+                    const liked = idx.topicToCluster.get(tp);
+                    if (!liked || leftovers.has(liked)) return;
+                    const s = idx.share[liked] || 0;
+                    if (s > bestShare) bestShare = s;
+                });
+                if (bestShare > 0) {
+                    shares[cl] = bestShare;
+                    namedValues.push(bestShare);
                 }
             });
         }
-    } catch (e) { usedLiked = false; }
-    if (!usedLiked) clusterList.forEach(cl => { shares[cl] = 1; });
-    else clusterList.forEach(cl => { if (!(shares[cl] > 0)) shares[cl] = 0.001; });
+    } catch (e) { namedValues.length = 0; }
+    if (!namedValues.length) {
+        clusterList.forEach(cl => { shares[cl] = 1; });
+    } else {
+        const sortedVals = namedValues.slice().sort((a, b) => a - b);
+        const median = sortedVals[Math.floor(sortedVals.length / 2)];
+        const baseline = Math.max(median * 0.5, 1 / Math.max(1, clusterList.length));
+        clusterList.forEach(cl => { if (!(shares[cl] > 0)) shares[cl] = baseline; });
+    }
     const totalShare = Object.values(shares).reduce((a, b) => a + b, 0) || 1;
     const capShare = 2 / SLATE_DEFAULTS.perSlate;
     const pShare = {};
@@ -11339,35 +11835,34 @@ function composeHardSlate(cand, n, o) {
         rest.forEach(cl => { pShare[cl] += excess * (pShare[cl] / restSum); });
     }
     normalize();
+    // Fractional stride deficits: every cluster accumulates n * pShare[cl]
+    // instead of integer largestRemainderSlots, avoiding insertion-order tie
+    // starvation when clusterList.length > n.
     const seatCap = Math.max(1, Math.floor((n - 1) / minGap) + 1);
-    const seats = largestRemainderSlots(n, pShare);
-    let left = n;
-    clusterList.forEach(cl => { seats[cl] = Math.min(seats[cl] || 0, seatCap); left -= seats[cl]; });
-    let guard = 0;
-    while (left > 0 && guard++ < n * 4) {
-        let best = null, bestVal = -Infinity;
-        clusterList.forEach(cl => {
-            if ((seats[cl] || 0) >= seatCap) return;
-            const v = (pShare[cl] || 0) / ((seats[cl] || 0) + 1);
-            if (v > bestVal) { bestVal = v; best = cl; }
-        });
-        if (!best) break;
-        seats[best] = (seats[best] || 0) + 1; left -= 1;
-    }
     clusterList.forEach(cl => {
-        deficits[cl] = MIX_DEFICIT_DECAY * (deficits[cl] || 0) + (seats[cl] || 0);
+        const target = Math.min(seatCap, n * (pShare[cl] || 0));
+        deficits[cl] = MIX_DEFICIT_DECAY * (deficits[cl] || 0) + target;
     });
 
     // ── Window indexes (gap checks are against the emitted stream) ──
-    const lastCluster = new Map(), lastChannel = new Map(), lastTopic = new Map(), lastSig = new Map();
+    const initCluster = new Map(), initChannel = new Map(), initTopic = new Map(), initSig = new Map(), initStem = new Map();
+    const lastCluster = new Map(), lastChannel = new Map(), lastTopic = new Map(), lastSig = new Map(), lastStem = new Map();
     const topicSeen = new Map(), channelSeen = new Map(), fullClusterSeen = new Map();
     const windowIds = new Set();
     const priorIds = (o.shownIds && typeof o.shownIds.has === "function") ? o.shownIds : null;
+    const recentChannels = (o.recentChannels && typeof o.recentChannels === "object") ? o.recentChannels : null;
+    const CROSS_CHANNEL_CAP = 3;
     window.forEach(r => {
+        initCluster.set(r.cluster, r.pos);
+        initChannel.set(r.channel, r.pos);
+        initTopic.set(r.topic, r.pos);
+        initSig.set(r.sig, r.pos);
         lastCluster.set(r.cluster, r.pos);
         lastChannel.set(r.channel, r.pos);
         lastTopic.set(r.topic, r.pos);
         lastSig.set(r.sig, r.pos);
+        const rStems = Array.isArray(r.stems) && r.stems.length ? r.stems : stemsFor(r.topic);
+        rStems.forEach(s => { initStem.set(s, r.pos); lastStem.set(s, r.pos); });
         topicSeen.set(r.topic, (topicSeen.get(r.topic) || 0) + 1);
         channelSeen.set(r.channel, (channelSeen.get(r.channel) || 0) + 1);
         fullClusterSeen.set(r.cluster, (fullClusterSeen.get(r.cluster) || 0) + 1);
@@ -11378,11 +11873,26 @@ function composeHardSlate(cand, n, o) {
     const chosen = [];
     const used = new Set();
     const batchCount = {};
+    const batchChannelCount = {};
+    const strictOpts = { enforceStem: true, enforceChannelCap: true };
+    const noStemOpts = { enforceStem: false, enforceChannelCap: true };
+    const noExtraOpts = { enforceStem: false, enforceChannelCap: false };
 
-    const legal = (c, pos, gap, allowAdjacent) => {
+    const channelOver24h = (c) => {
+        if (!recentChannels) return false;
+        const chId = c.v && c.v.channelId;
+        if (!c.channel && !chId) return false;
+        const prev = Math.max(
+            c.channel ? (recentChannels[c.channel] || 0) : 0,
+            chId ? (recentChannels[chId] || 0) : 0
+        );
+        const batchCh = c.channel ? (batchChannelCount[c.channel] || 0) : 0;
+        return (prev + batchCh) >= CROSS_CHANNEL_CAP;
+    };
+    const legal = (c, pos, gap, allowAdjacent, opts) => {
         if (used.has(c.i)) return false;
         if (c.id && (windowIds.has(c.id) || (priorIds && priorIds.has(c.id)))) return false;
-        const prev = chosen.length ? chosen[chosen.length - 1] : null;
+        const prev = chosen.length ? chosen[chosen.length - 1] : (window.length ? window[window.length - 1] : null);
         if (!allowAdjacent && prev &&
             (prev.cluster === c.cluster || prev.channel === c.channel ||
              prev.topic === c.topic || prev.sig === c.sig)) return false;
@@ -11391,6 +11901,12 @@ function composeHardSlate(cand, n, o) {
         if (!gapOk(lastChannel, c.channel)) return false;
         if (!gapOk(lastTopic, c.topic)) return false;
         if (lastSig.has(c.sig) && pos - lastSig.get(c.sig) - 1 < MIX_SIG_GAP) return false;
+        if (opts && opts.enforceStem && c.stems && c.stems.length) {
+            for (let si = 0; si < c.stems.length; si++) {
+                if (!gapOk(lastStem, c.stems[si])) return false;
+            }
+        }
+        if (opts && opts.enforceChannelCap && channelOver24h(c)) return false;
         return true;
     };
     const itemScore = (c) => {
@@ -11404,33 +11920,70 @@ function composeHardSlate(cand, n, o) {
         return (1 - o.lambda) * c.relN + o.lambda * (-klDivergence(o.targetEra || ERA_TARGET_MIX, mixed))
             - o.repeatPenalty * repeat;
     };
-    const bestIn = (clusters, pos, gap, allowAdjacent) => {
+    const sampleGumbel = () => {
+        const u = Math.min(1 - 1e-12, Math.max(1e-12, rng()));
+        return -Math.log(-Math.log(u));
+    };
+    const bestIn = (clusters, pos, gap, allowAdjacent, opts) => {
         let best = null, bestDef = -Infinity, bestScore = -Infinity;
         clusters.forEach(cl => {
-            const def = deficits[cl] || 0;
+            const baseDef = deficits[cl] || 0;
+            // Prefer clusters never seen in the trailing 60-card window over
+            // already-shown ones that just cleared minGap; cancels out between
+            // unseen clusters so Gumbel jitter still shuffles them freely.
+            const freshBoost = !fullClusterSeen.has(cl) ? (temp > 0 ? 2.0 : 0.05) : 0;
+            const jitter = temp > 0 ? temp * 1.5 * sampleGumbel() : 0;
+            const effDef = baseDef + freshBoost + jitter;
             for (const c of cand) {
-                if (c.cluster !== cl || !legal(c, pos, gap, allowAdjacent)) continue;
+                if (c.cluster !== cl || !legal(c, pos, gap, allowAdjacent, opts)) continue;
                 const sc = itemScore(c);
-                if (def > bestDef || (def === bestDef && sc > bestScore)) {
-                    bestDef = def; bestScore = sc; best = c;
+                if (effDef > bestDef || (effDef === bestDef && sc > bestScore)) {
+                    bestDef = effDef; bestScore = sc; best = c;
                 }
             }
         });
         return best;
+    };
+    // Anti-FIFO relaxation picker: when a gap threshold admits only a single
+    // cluster (the exact mechanism behind the 7-topic FIFO conveyor belt) and
+    // temperature > 0, sample randomly among the oldest non-adjacent clusters
+    // so small pools never loop in identical order.
+    const pickRelaxed = (pos, stepGap) => {
+        const passing = [];
+        clusterList.forEach(cl => {
+            if (cand.some(c => c.cluster === cl && legal(c, pos, stepGap, false, noExtraOpts))) {
+                passing.push(cl);
+            }
+        });
+        if (!passing.length) return null;
+        if (temp > 0 && passing.length === 1) {
+            const nonAdj = clusterList.filter(cl =>
+                cand.some(c => c.cluster === cl && legal(c, pos, 1, false, noExtraOpts)));
+            if (nonAdj.length >= 4) {
+                nonAdj.sort((a, b) => (lastCluster.get(a) ?? -Infinity) - (lastCluster.get(b) ?? -Infinity));
+                const k = Math.min(3, Math.max(2, Math.floor(nonAdj.length / 2)));
+                const pickCl = nonAdj[Math.floor(rng() * k)];
+                return bestIn([pickCl], pos, 1, false, noExtraOpts);
+            }
+        }
+        return bestIn(passing, pos, stepGap, false, noExtraOpts);
     };
     const place = (c, pos) => {
         used.add(c.i);
         if (c.id) windowIds.add(c.id);
         chosen.push(c);
         batchCount[c.cluster] = (batchCount[c.cluster] || 0) + 1;
+        if (c.channel) batchChannelCount[c.channel] = (batchChannelCount[c.channel] || 0) + 1;
         deficits[c.cluster] = (deficits[c.cluster] || 0) - 1;
         eraCount[c.era] = (eraCount[c.era] || 0) + 1;
         topicSeen.set(c.topic, (topicSeen.get(c.topic) || 0) + 1);
         channelSeen.set(c.channel, (channelSeen.get(c.channel) || 0) + 1);
+        fullClusterSeen.set(c.cluster, (fullClusterSeen.get(c.cluster) || 0) + 1);
         lastCluster.set(c.cluster, pos);
         lastChannel.set(c.channel, pos);
         lastTopic.set(c.topic, pos);
         lastSig.set(c.sig, pos);
+        (c.stems || []).forEach(s => lastStem.set(s, pos));
     };
 
     // ── Explore seat: a zero-impression cluster, position jittered ──
@@ -11439,6 +11992,17 @@ function composeHardSlate(cand, n, o) {
     if (!exploreClusters.length) exploreClusters = clusterList.filter(cl => !fullClusterSeen.has(cl));
     exploreClusters = exploreClusters.slice().sort((a, b) =>
         (fullClusterSeen.get(a) || 0) - (fullClusterSeen.get(b) || 0));
+    if (temp > 0 && exploreClusters.length > 1) {
+        // Shuffle within equal-impression tiers so the explore seat doesn't
+        // deterministically walk clusterList insertion order.
+        for (let i = exploreClusters.length - 1; i > 0; i--) {
+            const seenI = fullClusterSeen.get(exploreClusters[i]) || 0;
+            let lo = i;
+            while (lo > 0 && (fullClusterSeen.get(exploreClusters[lo - 1]) || 0) === seenI) lo--;
+            const j = lo + Math.floor(rng() * (i - lo + 1));
+            const tmp = exploreClusters[i]; exploreClusters[i] = exploreClusters[j]; exploreClusters[j] = tmp;
+        }
+    }
     const exploreSlot = Math.min(n - 1, Math.floor(rng() * n));
     let exploreDone = false;
 
@@ -11450,24 +12014,35 @@ function composeHardSlate(cand, n, o) {
             let ex = null;
             for (const cl of exploreClusters) {
                 if ((batchCount[cl] || 0) >= seatCap) continue;
-                const c = bestIn([cl], pos, minGap, false);
+                const c = bestIn([cl], pos, minGap, false, strictOpts);
                 if (c) { ex = c; break; }
             }
             if (ex) { place(ex, pos); exploreDone = true; continue; }
         }
         const strictClusters = clusterList.filter(cl => (batchCount[cl] || 0) < seatCap);
-        const pick = bestIn(strictClusters, pos, minGap, false);
+        const pick = bestIn(strictClusters, pos, minGap, false, strictOpts);
         if (pick) { place(pick, pos); continue; }
-        // Relaxation ladder — only when supply is genuinely short.
+        // Relaxation ladder — relax distinctive-stem / 24h channel cap first,
+        // before ever shrinking hard cluster/topic/channel minGap.
         let step = null, relaxed = null;
         for (const s of MIX_RELAX_STEPS) {
-            if (s === "gap6") relaxed = bestIn(clusterList, pos, 6, false);
-            else if (s === "gap3") relaxed = bestIn(clusterList, pos, 3, false);
-            else if (s === "adjacent") relaxed = bestIn(clusterList, pos, 1, false) || bestIn(clusterList, pos, 1, true);
-            else {
+            if (s === "stem") {
+                relaxed = bestIn(strictClusters, pos, minGap, false, noStemOpts)
+                    || bestIn(strictClusters, pos, minGap, false, noExtraOpts);
+            } else if (s === "gap10") {
+                if (minGap <= 10) continue;
+                relaxed = pickRelaxed(pos, 10);
+            } else if (s === "gap6") {
+                relaxed = pickRelaxed(pos, 6);
+            } else if (s === "gap3") {
+                relaxed = pickRelaxed(pos, 3);
+            } else if (s === "adjacent") {
+                relaxed = bestIn(clusterList, pos, 1, false, noExtraOpts)
+                    || bestIn(clusterList, pos, 1, true, noExtraOpts);
+            } else {
                 // Try every cluster under the relaxed gap/adjacency rules
                 // first; legal() already rejects priorIds (recently shown).
-                relaxed = bestIn(clusterList, pos, 0, true);
+                relaxed = bestIn(clusterList, pos, 0, true, noExtraOpts);
                 if (!relaxed) {
                     // Genuine last resort. Prefer an unseen candidate that
                     // still clears the 50-position title-signature gap; only
@@ -11496,6 +12071,53 @@ function composeHardSlate(cand, n, o) {
         debug(`[Mix] relax ${step} reason=supply`);
         place(relaxed, pos);
     }
+
+    // ── Legal batch ordering / shuffle pass (plan §4.4) ──
+    // Only active when temperature > 0 (live feed). Rejects any swap that
+    // introduces a new adjacency, cluster/channel/topic/sig, or stem violation
+    // relative to the initial trailing window and preceding batch slots.
+    if (temp > 0 && chosen.length > 1) {
+        const countViolations = (seq) => {
+            const lc = new Map(initCluster), lch = new Map(initChannel),
+                  lt = new Map(initTopic), lsg = new Map(initSig), lst = new Map(initStem);
+            let hard = 0, stemV = 0, minClGap = Infinity;
+            const tailWin = window.length ? window[window.length - 1] : null;
+            for (let i = 0; i < seq.length; i++) {
+                const c = seq[i];
+                const pos = basePos + i;
+                const p = i > 0 ? seq[i - 1] : tailWin;
+                if (p && (p.cluster === c.cluster || p.channel === c.channel ||
+                    p.topic === c.topic || p.sig === c.sig)) hard += 100;
+                if (lc.has(c.cluster)) {
+                    const g = pos - lc.get(c.cluster) - 1;
+                    if (g < minClGap) minClGap = g;
+                    if (g < minGap) hard += 1;
+                }
+                if (lch.has(c.channel) && pos - lch.get(c.channel) - 1 < minGap) hard += 1;
+                if (lt.has(c.topic) && pos - lt.get(c.topic) - 1 < minGap) hard += 1;
+                if (lsg.has(c.sig) && pos - lsg.get(c.sig) - 1 < MIX_SIG_GAP) hard += 10;
+                (c.stems || []).forEach(s => {
+                    if (lst.has(s) && pos - lst.get(s) - 1 < minGap) stemV += 1;
+                });
+                lc.set(c.cluster, pos); lch.set(c.channel, pos);
+                lt.set(c.topic, pos); lsg.set(c.sig, pos);
+                (c.stems || []).forEach(s => lst.set(s, pos));
+            }
+            return { hard, stemV, minClGap };
+        };
+        const baseV = countViolations(chosen);
+        const minGapFloor = Math.min(baseV.minClGap, 3);
+        for (let i = chosen.length - 1; i > 0; i--) {
+            const j = Math.floor(rng() * (i + 1));
+            if (i === j) continue;
+            const tmp = chosen[i]; chosen[i] = chosen[j]; chosen[j] = tmp;
+            const nextV = countViolations(chosen);
+            if (nextV.hard > baseV.hard || nextV.stemV > baseV.stemV || nextV.minClGap < minGapFloor) {
+                chosen[j] = chosen[i]; chosen[i] = tmp;
+            }
+        }
+    }
+
     // Carry the scheduler across batches: deficits decay per batch and the
     // relaxation counters are the guardrail metric, both local-only.
     state.mixDeficits = deficits;
@@ -11730,18 +12352,20 @@ function buildRecentShownVideoIds(now) {
 // cluster/sig/pos backfilled so legacy rows join the same rule set.
 // ══════════════════════════════════════════════════════════════════════
 const MIX_WINDOW_SIZE = 60;
-const MIX_MIN_GAP = 10;          // same cluster / channel / topic label
-const MIX_SIG_GAP = 50;          // same normalized title signature
-const MIX_EXPLORE_TRAILING = 30; // "zero impressions" is measured here
-const MIX_DEFICIT_DECAY = 0.5;   // per-batch decay of the carried deficit
-const SMART_FEED_BATCH_SIZE = 6; // 6 cards = 6 distinct clusters at gap 10
+const MIX_MIN_GAP = 15;             // >= 15 intervening cards (16 consecutive distinct)
+const MIX_SIG_GAP = 50;             // same normalized title signature
+const MIX_EXPLORE_TRAILING = 30;    // "zero impressions" is measured here
+const MIX_DEFICIT_DECAY = 0.5;      // per-batch decay of the carried deficit
+const SMART_FEED_BATCH_SIZE = 6;    // 6 cards = 6 distinct clusters per row
 const LEGACY_SMART_FEED_BATCH_SIZE = 12;
+const POOL_KEEP_PER_TOPIC = 4;      // 200-video reservoir holds ~50 distinct topics
+const MIX_TARGET_READY_CLUSTERS = 20; // keep parallel preload fan-out active until >= 20 unblocked clusters
 
 /** The mixer is opt-out: only an explicit false restores the legacy feed. */
 function topicMixerOn() {
     return !(state.settings && state.settings.topicMixerEnabled === false);
 }
-const MIX_RELAX_STEPS = ["gap6", "gap3", "adjacent", "fill"];
+const MIX_RELAX_STEPS = ["stem", "gap10", "gap6", "gap3", "adjacent", "fill"];
 
 function buildMixWindow(now) {
     try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
@@ -11751,7 +12375,10 @@ function buildMixWindow(now) {
     for (let i = start; i < rows.length; i++) {
         const r = rows[i] || {};
         const topic = normalizeTopic(r.topic || "");
-        const cluster = r.cluster || topicClusterOf(topic);
+        // Always derive cluster from the CURRENT topicClusters map when topic
+        // is present: cluster IDs ("c1", "c2", ...) renumber whenever the map
+        // rebuilds or bumps version, so saved r.cluster values can drift.
+        const cluster = topic ? topicClusterOf(topic) : (r.cluster || "solo:");
         let sig = r.sig;
         if (!sig) {
             const cached = (r.id && state.cache && state.cache.videos) ? state.cache.videos[r.id] : null;
@@ -11759,6 +12386,7 @@ function buildMixWindow(now) {
         }
         out.push({
             id: r.id, topic, cluster,
+            stems: topicDistinctiveStems(topic),
             channel: r.channel || r.channelId || "",
             sig, t: r.t || 0,
             pos: typeof r.pos === "number" ? r.pos : i
@@ -11772,7 +12400,7 @@ function buildMixState(now) {
     const deficits = {};
     Object.keys(state.mixDeficits || {}).forEach(k => { deficits[k] = state.mixDeficits[k]; });
     if (!state.mixRelaxations || typeof state.mixRelaxations !== "object") {
-        state.mixRelaxations = { gap6: 0, gap3: 0, adjacent: 0, fill: 0 };
+        state.mixRelaxations = { stem: 0, gap10: 0, gap6: 0, gap3: 0, adjacent: 0, fill: 0 };
     }
     MIX_RELAX_STEPS.forEach(k => {
         if (typeof state.mixRelaxations[k] !== "number") state.mixRelaxations[k] = 0;
@@ -11787,13 +12415,77 @@ function buildMixState(now) {
     };
 }
 
+/** Keep at most `cap` highest-ranked videos per normalized topic in a pool. */
+function trimPoolPerTopic(pool, cap) {
+    const limit = Math.max(1, cap || POOL_KEEP_PER_TOPIC);
+    const byTopic = new Map();
+    (pool || []).forEach((v, idx) => {
+        if (!v) return;
+        const k = normalizeTopic(v._topic || v.discoveryTopic || "");
+        const list = byTopic.get(k) || (byTopic.set(k, []), byTopic.get(k));
+        list.push({ v, idx });
+    });
+    const keepIdxs = new Set();
+    byTopic.forEach(list => {
+        if (list.length <= limit) {
+            list.forEach(x => keepIdxs.add(x.idx));
+            return;
+        }
+        list.slice()
+            .sort((a, b) => ((typeof b.v._rankScore === "number" ? b.v._rankScore : -Infinity) -
+                             (typeof a.v._rankScore === "number" ? a.v._rankScore : -Infinity)) || (a.idx - b.idx))
+            .slice(0, limit)
+            .forEach(x => keepIdxs.add(x.idx));
+    });
+    return (pool || []).filter((_, idx) => keepIdxs.has(idx));
+}
+
 /** Distinct subject clusters in a candidate pool. */
 function distinctClusterCount(pool) {
     try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     return new Set((pool || []).map(v => topicClusterOf(v && (v._topic || v.discoveryTopic || "")))).size;
 }
 
-/** First render needs one cluster per card of a batch (gap-10 rule). */
+/** Distinct clusters in `pool` that have >= 1 unseen video clearing `minGap` against the emitted window. */
+function unblockedClusterCount(pool, now, minGap) {
+    const refNow = typeof now === "number" ? now : Date.now();
+    const gap = (typeof minGap === "number" && minGap > 0) ? minGap : MIX_MIN_GAP;
+    const win = buildMixWindow(refNow);
+    const shownIds = buildRecentShownVideoIds(refNow).ids;
+    const windowIds = new Set(win.map(r => r.id).filter(Boolean));
+    const blocked = new Set(win.slice(-gap).map(r => r.cluster));
+    const ready = new Set();
+    (pool || []).forEach(v => {
+        if (!v) return;
+        if (v.id && (windowIds.has(v.id) || shownIds.has(v.id))) return;
+        const t = normalizeTopic(v._topic || v.discoveryTopic || "");
+        const cl = topicClusterOf(t);
+        if (!blocked.has(cl)) ready.add(cl);
+    });
+    return ready.size;
+}
+
+/** True when the user's eligible topic catalog has at least one cluster not blocked or already pooled. */
+function canFetchFreshClusters(now, minGap) {
+    const refNow = typeof now === "number" ? now : Date.now();
+    const gap = (typeof minGap === "number" && minGap > 0) ? minGap : MIX_MIN_GAP;
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
+    const win = buildMixWindow(refNow);
+    const blocked = new Set(win.slice(-gap).map(r => r.cluster));
+    const pooled = new Set((state.smartFeedSuggestionPool || []).map(v =>
+        topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))));
+    const likeCounts = buildTopicLikeCounts(refNow);
+    return (state.topics || []).some(t => {
+        if (!t || t.weight <= 0) return false;
+        const k = normalizeTopic(t.phrase);
+        if (!k || isBurned(k) || isIgnoredTopic(k, likeCounts)) return false;
+        if (t.origin !== "hand" && typeof isTooBroadTopic === "function" && isTooBroadTopic(k)) return false;
+        const cl = topicClusterOf(k);
+        return !blocked.has(cl) && !pooled.has(cl);
+    });
+}
+
+/** First render needs one cluster per card of a batch. */
 function canRenderFirstBatch(pool) {
     return distinctClusterCount(pool) >= SMART_FEED_BATCH_SIZE;
 }
@@ -11846,10 +12538,26 @@ function mixClusterGini(rows) {
     return acc / (n * total);
 }
 
+/** Minimum stride distance between two rows sharing a distinctive subject stem. */
+function mixMinStemGap(rows) {
+    const last = new Map();
+    let min = Infinity;
+    rows.forEach((r, i) => {
+        const stems = Array.isArray(r.stems) ? r.stems : topicDistinctiveStems(r.topic || "");
+        stems.forEach(s => {
+            if (last.has(s)) min = Math.min(min, i - last.get(s));
+            last.set(s, i);
+        });
+    });
+    return min;
+}
+
 /** Stream-level mixer readout: runs, gaps, density, relaxation counts. */
 window.wgMixReport = function () {
-    const window = buildMixWindow(Date.now());
+    const now = Date.now();
+    const window = buildMixWindow(now);
     const last12 = window.slice(-12);
+    const last15 = window.slice(-15);
     const relax = state.mixRelaxations || {};
     const rep = {
         shown: (state.feedMix && state.feedMix.shown || []).length,
@@ -11858,8 +12566,11 @@ window.wgMixReport = function () {
         maxRunChannel: mixMaxRun(window, "channel"),
         minGapCluster: mixMinGap(window, "cluster"),
         minGapChannel: mixMinGap(window, "channel"),
+        minGapStem: mixMinStemGap(window),
         giniCluster: mixClusterGini(window),
         distinctClustersIn12: new Set(last12.map(r => r.cluster)).size,
+        distinctClustersIn15: new Set(last15.map(r => r.cluster)).size,
+        unblockedPoolClusters: unblockedClusterCount(state.smartFeedSuggestionPool || [], now),
         relaxations: MIX_RELAX_STEPS.reduce((o, k) => { o[k] = relax[k] || 0; return o; }, {})
     };
     console.table(rep);
@@ -12642,12 +13353,34 @@ async function fetchLikedChannelUploads() {
             const timestamp = Date.now();
             byTopic.forEach((group, topic) => {
                 const gated = gateAndRankDiscoveryVideos(group, topic, getTopicPolicy(topic));
+                const normTopic = normalizeTopic(topic);
+                const chKey = v => (v && (v.channelId || (v.channelName || "").toLowerCase())) || "";
+                const existingChCounts = new Map();
+                let existingCount = 0;
+                (state.smartFeedSuggestionPool || []).forEach(pv => {
+                    if (normalizeTopic(pv && (pv._topic || pv.discoveryTopic || "")) !== normTopic) return;
+                    existingCount += 1;
+                    const ck = chKey(pv);
+                    if (ck) existingChCounts.set(ck, (existingChCounts.get(ck) || 0) + 1);
+                });
+                const distinctIncomingChannels = new Set(gated.map(chKey).filter(Boolean)).size;
+                // Cap per-channel uploads (<= 2) so one channel cannot flood a
+                // topic, while preserving >= 1 slot per distinct liked channel
+                // (e.g. 5 trusted finance channels each contributing 1 upload).
+                const topicCap = Math.max(POOL_KEEP_PER_TOPIC, distinctIncomingChannels);
+                let room = Math.max(0, topicCap - existingCount);
+                const cluster = topicClusterOf(topic);
                 gated.forEach(v => {
-                    if (knownIds.has(v.id)) return;
+                    if (room <= 0 || knownIds.has(v.id)) return;
+                    const ck = chKey(v);
+                    if (ck && (existingChCounts.get(ck) || 0) >= 2) return;
                     knownIds.add(v.id);
+                    if (ck) existingChCounts.set(ck, (existingChCounts.get(ck) || 0) + 1);
                     v._topic = topic;
+                    v._cluster = cluster;
                     v.crawledAt = timestamp;
                     added.push(v);
+                    room -= 1;
                 });
             });
             if (added.length) {
@@ -13031,6 +13764,7 @@ async function groundNextQueuedTopics() {
 
 let smartFeedPreloadTimeout = null;
 let currentPreloadPromise = null;
+let _preloadStalledRounds = 0;
 
 // Fisher-Yates shuffle for unbiased randomization
 function shuffleArray(arr) {
@@ -13056,11 +13790,24 @@ async function fillSmartFeedPreloadBuffer() {
         return Promise.resolve();
     }
     
-    // Keep a compact 200-suggestion reservoir so newly mined topics and freshly
-    // fetched candidates reach the screen quickly instead of sitting behind 1000 old cards.
+    // Keep a compact 200-suggestion reservoir (~50 distinct topics at 4/topic)
+    // so newly mined topics and freshly fetched candidates reach the screen
+    // quickly with wide cluster breadth. If full with too few unblocked
+    // clusters, trim over-represented topics to reopen headroom instead of deadlocking.
     const targetPreloadCount = 200;
+    const mixerOn = topicMixerOn();
+    const unblockedBefore = mixerOn ? unblockedClusterCount(state.smartFeedSuggestionPool) : 0;
     if (state.smartFeedSuggestionPool.length >= targetPreloadCount) {
-        return Promise.resolve();
+        if (mixerOn && unblockedBefore < MIX_TARGET_READY_CLUSTERS && canFetchFreshClusters()) {
+            const trimmed = trimPoolPerTopic(state.smartFeedSuggestionPool, 2);
+            if (trimmed.length < state.smartFeedSuggestionPool.length) {
+                state.smartFeedSuggestionPool = trimmed;
+                saveSmartFeedSuggestionPool();
+            }
+        }
+        if (state.smartFeedSuggestionPool.length >= targetPreloadCount) {
+            return Promise.resolve();
+        }
     }
     
     // Clear any pending timeout to prevent duplicate schedules
@@ -13091,18 +13838,18 @@ async function fillSmartFeedPreloadBuffer() {
         state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
     }
     
-    // If pool is empty or low, fetch multiple topics in parallel for speed and topic diversity
+    // If pool is empty, low, or narrow in unblocked distinct clusters, fetch
+    // multiple topics in parallel for speed and topic breadth.
     const isPoolLow = state.smartFeedSuggestionPool.length < 24;
     const isPoolEmpty = state.smartFeedSuggestionPool.length === 0;
+    const needsBreadth = mixerOn && unblockedBefore < MIX_TARGET_READY_CLUSTERS;
     // Cold start is the latency-critical path: fan out wider so the first
     // batch renders after ONE round-trip instead of several sequential rounds.
-    // 6, one per card of a 6-card batch: the stream mixer needs six distinct
-    // clusters before it can render a gap-10 batch. The scraper semaphore
-    // still bounds how many actually run at once. Flag off: legacy fan-out 3.
-    const mixerOn = topicMixerOn();
+    // Keep fanning out at SMART_FEED_BATCH_SIZE until MIX_TARGET_READY_CLUSTERS
+    // unblocked clusters exist so Rows 2 & 3 don't stall on 1-topic ticks.
     const parallelCount = isPoolEmpty
         ? (mixerOn ? SMART_FEED_BATCH_SIZE : 3)
-        : (isPoolLow ? 2 : 1);
+        : (needsBreadth ? SMART_FEED_BATCH_SIZE : (isPoolLow ? 2 : 1));
 
     // Phase B4/B5: while the reservoir is low, opportunistically (a) top it
     // up with uploads from the top liked channels and (b) enrich subscriber/
@@ -13118,10 +13865,12 @@ async function fillSmartFeedPreloadBuffer() {
         }
     }
 
-    // Round selection (§4.5): at most 2 topics per cluster, and at least one
-    // topic from a cluster the signal ledger has never impressed when such a
-    // cluster is queued — exploration keeps being peppered in. Flag off: the
-    // legacy shift-the-queue selection, no cluster round.
+    // Round selection (§4.5, tightened for gap-15):
+    // Pass 1: <= 1 topic per cluster, preferring clusters not already pooled or
+    // blocked by the trailing MIX_MIN_GAP window, and avoiding shared
+    // distinctive stems inside the same round (zero-impression seat first).
+    // Pass 2: relax stem / in-pool / blocked checks while keeping <= 1/cluster.
+    // Pass 3: short-catalog fallback allowing up to <= 2 per cluster.
     const queue = state.smartFeedTopicsQueue.slice();
     const topicsToFetch = [];
     try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
@@ -13137,20 +13886,42 @@ async function fillSmartFeedPreloadBuffer() {
             clusterImpressions.set(cl, (clusterImpressions.get(cl) || 0) + imp);
         });
         const zeroImpression = t => !(clusterImpressions.get(topicClusterOf(t)) > 0);
+        const recentWin = buildMixWindow(Date.now()).slice(-MIX_MIN_GAP);
+        const recentBlockedClusters = new Set(recentWin.map(r => r.cluster));
+        const recentBlockedStems = new Set();
+        recentWin.forEach(r => (r.stems || []).forEach(s => recentBlockedStems.add(s)));
+        const pooledClusters = new Set((state.smartFeedSuggestionPool || []).map(v =>
+            topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))));
         const roundClusters = {};
-        const takeRoundTopic = t => {
+        const roundStems = new Set();
+        const takeRoundTopic = (t, maxPerCluster, avoidPooledAndBlocked, avoidStems) => {
             if (!t || topicsToFetch.includes(t)) return false;
             const cl = topicClusterOf(t);
-            if ((roundClusters[cl] || 0) >= 2) return false;
+            if ((roundClusters[cl] || 0) >= maxPerCluster) return false;
+            if (avoidPooledAndBlocked && (pooledClusters.has(cl) || recentBlockedClusters.has(cl))) return false;
+            const stems = topicDistinctiveStems(t);
+            if (avoidStems && stems.some(s => roundStems.has(s) || recentBlockedStems.has(s))) return false;
             roundClusters[cl] = (roundClusters[cl] || 0) + 1;
+            stems.forEach(s => roundStems.add(s));
             topicsToFetch.push(t);
             return true;
         };
-        const zeroSeat = queue.find(zeroImpression);
-        if (zeroSeat) takeRoundTopic(zeroSeat);
-        for (const t of queue) {
+        const zeroSeat = queue.find(t => zeroImpression(t) &&
+            !pooledClusters.has(topicClusterOf(t)) && !recentBlockedClusters.has(topicClusterOf(t)))
+            || queue.find(zeroImpression);
+        if (zeroSeat) takeRoundTopic(zeroSeat, 1, false, false);
+        const passes = [
+            [1, true, true],
+            [1, true, false],
+            [1, false, false],
+            [2, false, false]
+        ];
+        for (const [maxPerCl, avoidPB, avoidSt] of passes) {
             if (topicsToFetch.length >= parallelCount) break;
-            takeRoundTopic(t);
+            for (const t of queue) {
+                if (topicsToFetch.length >= parallelCount) break;
+                takeRoundTopic(t, maxPerCl, avoidPB, avoidSt);
+            }
         }
     } else {
         topicsToFetch.push(...queue.slice(0, parallelCount));
@@ -13193,6 +13964,14 @@ async function fillSmartFeedPreloadBuffer() {
             const timestamp = Date.now();
             let totalAdded = 0;
             let topicsWithVideos = 0;
+            let roundAddedUnblocked = false;
+            const blockedAtRoundStart = mixerOn
+                ? new Set(buildMixWindow(timestamp).slice(-MIX_MIN_GAP).map(r => r.cluster))
+                : new Set();
+            const pooledAtRoundStart = mixerOn
+                ? new Set((state.smartFeedSuggestionPool || []).map(v =>
+                    topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))))
+                : new Set();
             const slateCtx = { now: timestamp, targetEra: deriveEraPrior(undefined, timestamp) };
 
             // Dedupe against everything already in the pool or rendered in the feed
@@ -13212,28 +13991,40 @@ async function fillSmartFeedPreloadBuffer() {
                         v.crawledAt = timestamp;
                     });
 
-                    // Keep at most 8 per topic — and pick those 8 as a small
-                    // era-calibrated, channel-capped slate rather than the top 8
-                    // by rank, which would be whatever era relevance favours.
+                    // Keep at most POOL_KEEP_PER_TOPIC (4) per topic — selected
+                    // as a small era-calibrated, channel-capped slate so the
+                    // 200-video reservoir holds ~50 distinct topics instead of 25.
                     const fresh = videos.filter(v => !knownIds.has(v.id));
-                    const limitedVideos = composeSlate(fresh, 8, {
+                    const limitedVideos = composeSlate(fresh, POOL_KEEP_PER_TOPIC, {
                         ...slateCtx, caps: { channel: 2, topic: Infinity }, exploreSlots: 0
                     }).slate;
                     limitedVideos.forEach(v => knownIds.add(v.id));
                     state.smartFeedSuggestionPool.push(...limitedVideos);
                     totalAdded += limitedVideos.length;
-                    if (limitedVideos.length) topicsWithVideos += 1;
+                    if (limitedVideos.length) {
+                        topicsWithVideos += 1;
+                        if (mixerOn && !blockedAtRoundStart.has(cluster) && !pooledAtRoundStart.has(cluster)) {
+                            roundAddedUnblocked = true;
+                            pooledAtRoundStart.add(cluster);
+                        }
+                    }
 
                     // First render of a session waits for a full batch of
                     // distinct clusters: composing from one topic's videos is a
-                    // wall of that topic. Absorb re-checks on every landing,
-                    // and the post-Promise.all fallback below covers a topic
-                    // whose fetch failed — the feed renders, never stalls.
-                    if (limitedVideos.length && state.currentView === "smart-feed" &&
-                        state.smartFeedVideos.length === 0 && !state.smartFeedLoading &&
-                        distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&
-                        (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) {
-                        loadNextSmartFeedBatch();
+                    // wall of that topic. Absorb also wakes subsequent rows
+                    // deferred on smartFeedAwaitingDiversity once a full batch
+                    // of unblocked clusters has landed.
+                    if (limitedVideos.length && state.currentView === "smart-feed" && !state.smartFeedLoading) {
+                        if (state.smartFeedVideos.length === 0 &&
+                            distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&
+                            (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) {
+                            loadNextSmartFeedBatch();
+                        } else if (state.smartFeedVideos.length > 0 && state.smartFeedAwaitingDiversity &&
+                            unblockedClusterCount(state.smartFeedSuggestionPool) >= SMART_FEED_BATCH_SIZE) {
+                            state.smartFeedAwaitingDiversity = false;
+                            _preloadStalledRounds = 0;
+                            loadNextSmartFeedBatch();
+                        }
                     }
                 } else {
                     console.warn(`[Smart Feed Preload] No videos found for topic "${topic}".`);
@@ -13255,8 +14046,17 @@ async function fillSmartFeedPreloadBuffer() {
                 
                 debug(`[Smart Feed Preload] Successfully preloaded ${totalAdded} videos from ${topicsWithVideos} topics. Pool size: ${state.smartFeedSuggestionPool.length}`);
             }
+            if (mixerOn) {
+                const unblockedAfter = unblockedClusterCount(state.smartFeedSuggestionPool);
+                if (roundAddedUnblocked || unblockedAfter > unblockedBefore) {
+                    _preloadStalledRounds = 0;
+                } else {
+                    _preloadStalledRounds += 1;
+                }
+            }
         } catch (err) {
             console.error(`[Smart Feed Preload] Failed preloading:`, err);
+            _preloadStalledRounds += 1;
         } finally {
             state.smartFeedPreloadLoading = false;
             currentPreloadPromise = null;
@@ -13266,6 +14066,12 @@ async function fillSmartFeedPreloadBuffer() {
             // once loading is false.
             if (state.currentView === "smart-feed" && state.smartFeedVideos.length === 0 &&
                 state.smartFeedSuggestionPool.length > 0) {
+                loadNextSmartFeedBatch();
+            } else if (state.currentView === "smart-feed" && state.smartFeedVideos.length > 0 &&
+                state.smartFeedAwaitingDiversity && state.smartFeedSuggestionPool.length > 0 &&
+                (unblockedClusterCount(state.smartFeedSuggestionPool) >= SMART_FEED_BATCH_SIZE ||
+                 _preloadStalledRounds >= 2 || !canFetchFreshClusters())) {
+                state.smartFeedAwaitingDiversity = false;
                 loadNextSmartFeedBatch();
             }
 
@@ -13307,13 +14113,36 @@ async function loadNextSmartFeedBatch() {
             state.smartFeedLoading = false;
             return;
         }
-        // A calibrated batch of 6: ranked, era-balanced, cluster-capped. When
-        // supply lands with fewer clusters than cards, render one per cluster
-        // (never a repeat) and let skeletons hold the rest of the row. With
-        // the mixer disabled, restore the legacy 12-card slate.
+        // Subsequent rows: do NOT silently relax into a repeating FIFO loop on
+        // the requestAnimationFrame self-feed while the user's catalog still
+        // holds unfetched distinct clusters. Pause with a compact loader and
+        // let fillSmartFeedPreloadBuffer() wake us once a full unblocked row
+        // lands (or escape immediately if the catalog is exhausted / stalled).
         const batchSize = mixerOn ? SMART_FEED_BATCH_SIZE : LEGACY_SMART_FEED_BATCH_SIZE;
+        const unblockedClusters = mixerOn ? unblockedClusterCount(state.smartFeedSuggestionPool) : 0;
+        if (mixerOn && state.smartFeedVideos.length > 0 &&
+            unblockedClusters < batchSize && _preloadStalledRounds < 2 && canFetchFreshClusters()) {
+            state.smartFeedAwaitingDiversity = true;
+            const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;
+            if (!document.getElementById("smart-feed-scroll-loader")) {
+                const loader = document.createElement("div");
+                loader.id = "smart-feed-scroll-loader";
+                loader.className = "infinite-scroll-loader";
+                loader.innerHTML = `<div class="loader-spinner"></div><p>Discovering more diverse topics...</p>`;
+                if (suggestionsGrid.nextSibling) parentContainer.insertBefore(loader, suggestionsGrid.nextSibling);
+                else parentContainer.appendChild(loader);
+            }
+            state.smartFeedLoading = false;
+            updateStatusText("Discovering more topics...");
+            fillSmartFeedPreloadBuffer();
+            return;
+        }
+        state.smartFeedAwaitingDiversity = false;
+        const staleLoader = document.getElementById("smart-feed-scroll-loader");
+        if (staleLoader) staleLoader.remove();
+
         const renderCount = mixerOn
-            ? Math.min(batchSize, Math.max(1, distinctClusterCount(state.smartFeedSuggestionPool)))
+            ? Math.min(batchSize, Math.max(1, unblockedClusters >= batchSize ? batchSize : distinctClusterCount(state.smartFeedSuggestionPool)))
             : Math.min(batchSize, state.smartFeedSuggestionPool.length);
         const videosToRender = takeSlate(state.smartFeedSuggestionPool, renderCount);
         

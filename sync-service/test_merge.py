@@ -225,6 +225,51 @@ def test_signals_tolerate_garbage():
     assert _merge_topic_signals({}, {"x": {"c": {"cA": "nope"}}})["x"]["c"] == {}
 
 
+def test_signals_preserve_engagement_metadata_idempotently():
+    """lastPlayAt, lastEngagedAt, impSinceEngage, view/viewAt survive sync without summing."""
+    legacy = _merge_topic_signals({}, {"kiln": {"t": 100, "c": {"cA": {"imp": 2}}, "f": {}}})
+    assert set(legacy["kiln"].keys()) == {"t", "c", "f"}
+
+    b1 = {
+        "gpu": {
+            "t": 2000,
+            "c": {"cA": {"imp": 12, "open": 1}},
+            "f": {},
+            "lastPlayAt": 1000,
+            "lastEngagedAt": 1500,
+            "impSinceEngage": 9,
+            "view": "smart-feed",
+            "viewAt": 2000,
+        }
+    }
+    merged = _merge_topic_signals({}, b1)
+    for _ in range(4):
+        merged = _merge_topic_signals(merged, b1)
+    assert merged["gpu"]["lastPlayAt"] == 1000
+    assert merged["gpu"]["lastEngagedAt"] == 1500
+    assert merged["gpu"]["impSinceEngage"] == 9  # idempotent max, never summed
+    assert merged["gpu"]["view"] == "smart-feed"
+
+    # Equal lastEngagedAt takes max(impSinceEngage); newer lastEngagedAt resets it.
+    same_eng = {"gpu": {"t": 2500, "c": {"cA": {"imp": 14, "open": 1}}, "f": {}, "lastEngagedAt": 1500, "impSinceEngage": 11}}
+    merged = _merge_topic_signals(merged, same_eng)
+    assert merged["gpu"]["impSinceEngage"] == 11
+
+    fresh_play = {"gpu": {"t": 3000, "c": {"cB": {"play": 1}}, "f": {}, "lastPlayAt": 3000, "lastEngagedAt": 3000, "impSinceEngage": 0, "view": "search", "viewAt": 3000}}
+    merged = _merge_topic_signals(merged, fresh_play)
+    assert merged["gpu"]["lastPlayAt"] == 3000
+    assert merged["gpu"]["lastEngagedAt"] == 3000
+    assert merged["gpu"]["impSinceEngage"] == 0
+    assert merged["gpu"]["view"] == "search"
+
+    # Out-of-order stale push cannot regress lastPlayAt or resurrect old impSinceEngage.
+    merged = _merge_topic_signals(merged, b1)
+    assert merged["gpu"]["lastPlayAt"] == 3000
+    assert merged["gpu"]["lastEngagedAt"] == 3000
+    assert merged["gpu"]["impSinceEngage"] == 0
+    assert merged["gpu"]["view"] == "search"
+
+
 # ── resetAt: "purge topics, keep likes" epoch ───────────────────────────────
 #
 # A monotonic scalar (max, never LWW) that voids every topicSignals record

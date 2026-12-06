@@ -308,11 +308,49 @@ def _merge_topic_signals(base, incoming, reset_at=0):
         for kind, n in (rec.get("f") or {}).items():
             if isinstance(n, (int, float)):
                 merged_f[kind] = max(merged_f.get(kind, 0) or 0, n)
-        out[topic] = {
+        entry = {
             "t": max(cur.get("t", 0) or 0, rec.get("t", 0) or 0),
             "c": merged_c,
             "f": merged_f,
         }
+        # Preserve optional engagement decay & view attribution metadata so
+        # multi-browser sync does not drop impSinceEngage / lastEngagedAt /
+        # lastPlayAt (needed for isIgnoredTopic / isProvenTopic / lastSuccess).
+        max_play_at = max(_as_epoch_ms(cur.get("lastPlayAt")), _as_epoch_ms(rec.get("lastPlayAt")))
+        if max_play_at:
+            entry["lastPlayAt"] = max_play_at
+
+        cur_eng_at = _as_epoch_ms(cur.get("lastEngagedAt"))
+        rec_eng_at = _as_epoch_ms(rec.get("lastEngagedAt"))
+        cur_imp_since = _as_epoch_ms(cur.get("impSinceEngage"))
+        rec_imp_since = _as_epoch_ms(rec.get("impSinceEngage"))
+        if rec_eng_at > cur_eng_at:
+            entry["lastEngagedAt"] = rec_eng_at
+            entry["impSinceEngage"] = rec_imp_since
+        elif cur_eng_at > rec_eng_at:
+            entry["lastEngagedAt"] = cur_eng_at
+            entry["impSinceEngage"] = cur_imp_since
+        else:
+            if cur_eng_at:
+                entry["lastEngagedAt"] = cur_eng_at
+            max_imp_since = max(cur_imp_since, rec_imp_since)
+            if max_imp_since or "impSinceEngage" in cur or "impSinceEngage" in rec:
+                entry["impSinceEngage"] = max_imp_since
+
+        cur_view_at = _as_epoch_ms(cur.get("viewAt"))
+        rec_view_at = _as_epoch_ms(rec.get("viewAt"))
+        rec_view = rec.get("view")
+        cur_view = cur.get("view")
+        if isinstance(rec_view, str) and rec_view and rec_view_at >= cur_view_at:
+            entry["view"] = rec_view
+            if rec_view_at:
+                entry["viewAt"] = rec_view_at
+        elif isinstance(cur_view, str) and cur_view:
+            entry["view"] = cur_view
+            if cur_view_at:
+                entry["viewAt"] = cur_view_at
+
+        out[topic] = entry
     return out
 
 

@@ -202,4 +202,51 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ regression gate: refill replaced, composer wired, stamps present");
 }
 
+// 12. lastSuccess uses lastPlayAt (ignores passive impression rec.t) and damps recently shown clusters.
+{
+  const { get, state } = fresh();
+  const oldPlay = now - 180 * DAY;
+  state.topics = [
+    topic("stale played topic", { role: "core", weight: 8 }),
+    topic("fresh unshown alpha", { role: "core", weight: 8 }),
+    topic("fresh unshown bravo", { role: "core", weight: 8 }),
+    topic("fresh unshown charlie", { role: "core", weight: 8 }),
+    topic("fresh unshown delta", { role: "core", weight: 8 }),
+    topic("fresh unshown echo", { role: "core", weight: 8 }),
+  ];
+  state.topicSignals = {
+    "stale played topic": { t: now, c: { cA: { imp: 20, play: 1 } }, f: {}, lastPlayAt: oldPlay },
+  };
+  state.feedMix = {
+    shown: [{ id: "s1", topic: "stale played topic", cluster: get("topicClusterOf")("stale played topic"), channel: "ch", sig: "s1", t: now - 1000, pos: 0 }],
+  };
+  let firstHits = 0;
+  for (let i = 0; i < 80; i++) {
+    const q = plain(get("composeTopicQueue")(state.topics, 6));
+    if (q[0] === "stale played topic") firstHits += 1;
+  }
+  assert.ok(firstHits < 15, `recently shown topic should be damped at index 0, hit ${firstHits}/80`);
+  console.log("✅ composeTopicQueue ignores passive rec.t and damps recently shown clusters");
+}
+
+// 13. Queue cluster cap is 1 when eligibleClusterCount >= size, and spacing separates stems.
+{
+  const { get, state } = fresh();
+  const phrases = [
+    "terpene profiles", "cannabis terpene extraction",
+    ...Array.from({ length: 18 }, (_, i) => `unique craft${i} domain${i}`),
+  ];
+  state.topics = phrases.map(p => topic(p, { role: "core", weight: 8 }));
+  get("buildTopicClusterIndex")();
+  const q = plain(get("composeTopicQueue")(state.topics, 18));
+  assert.strictEqual(q.length, 18);
+  const of = get("topicClusterOf");
+  assert.strictEqual(new Set(q.map(of)).size, 18, "all 18 queued topics are distinct clusters when >=18 clusters exist");
+  const tA = q.indexOf("terpene profiles"), tB = q.indexOf("cannabis terpene extraction");
+  if (tA !== -1 && tB !== -1) {
+    assert.ok(Math.abs(tA - tB) >= 6, `terpene topics spaced apart in queue: ${tA} vs ${tB}`);
+  }
+  console.log("✅ queue enforces 1/cluster at scale and spaces distinctive stems");
+}
+
 console.log("\nAll topic queue tests passed.");

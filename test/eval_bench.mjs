@@ -232,6 +232,58 @@ const countCluster = (p, c) => p.reduce((n, v) => n + (clusterOf(v._topic) === c
   console.log(`${ok ? "✅" : "❌"} ${"provenance".padEnd(22)} peat bog survival role=${peat && peat.role} weight=${peat && peat.weight}`);
   if (!ok) mixFails.push(`provenance: peat bog survival role=${peat && peat.role} weight=${peat && peat.weight}`);
 }
+// G. Realistic unstubbed live-shape pool using real buildTopicClusterIndex + MIX_MIN_GAP=15.
+{
+  const b = boot();
+  const realTopics = [
+    "terpene profiles", "cannabis terpene extraction", "cannabis curing", "living soil cannabis",
+    "gpu compute optimization", "gpu compute market analysis",
+    "project pat", "project pat official video", "project pat songs", "project pat discography",
+    "jazz fusion", "bill evans piano jazz", "atmospheric liquid dnb", "soil brix",
+    "raku kiln reduction", "sourdough fermentation", "one man sawmill", "vintage moped rebuild",
+    "japanese joinery chisels", "cab view train rides", "analog film developing", "mycelium agar plates",
+    "mechanical watch repair", "cast iron seasoning", "alpine ski touring", "bookbinding linen stitch",
+    "balsa glider aerodynamics", "blacksmith damascus forging", "shortwave numbers stations",
+    "slipcasting porcelain vases", "permaculture keyline swales", "eurorack granular patching",
+    "kayak Greenland rolling", "beekeeping langstroth hive",
+  ];
+  b.state.topics = realTopics.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+  b.state.minedVideos = {
+    v_pat: { t: now, topics: ["project pat official video", "atmospheric liquid dnb"] },
+  };
+  b.get("buildTopicClusterIndex")();
+  const of = b.get("topicClusterOf");
+  const pool = [];
+  let rseq = 0;
+  realTopics.forEach((tp, ti) => {
+    for (let i = 0; i < 4; i++) {
+      pool.push({
+        id: `real_${rseq++}`, title: `${tp} bench episode ${i} q${ti}`,
+        channelName: `RealChan_${ti}_${i}`, channelId: `UCR_${ti}_${i}`,
+        published: now - eraAge[eraFor(rseq)] * DAY,
+        _topic: tp, _rankScore: ti < 4 ? 16 : 10,
+      });
+    }
+  });
+  b.state.feedMix = { shown: [] };
+  const rows = [];
+  for (let batch = 0; batch < 6; batch++) {
+    const sl = plain(b.get("takeSlate")(pool, 6));
+    b.get("recordFeedShown")(sl);
+    sl.forEach(v => rows.push({
+      id: v.id, topic: v._topic, cluster: of(v._topic),
+      stems: plain(b.get("topicDistinctiveStems")(v._topic)),
+      channel: v.channelName.toLowerCase(),
+    }));
+  }
+  const rep = plain(b.get("window").wgMixReport());
+  const d15 = Math.min(...Array.from({ length: rows.length - 14 }, (_, i) =>
+    new Set(rows.slice(i, i + 15).map(r => r.cluster)).size));
+  const totalRelax = sumRelax(rep.relaxations);
+  const ok = rep.maxRunCluster <= 1 && rep.minGapCluster >= 16 && rep.minGapStem >= 16 && d15 === 15 && totalRelax === 0;
+  console.log(`${ok ? "✅" : "❌"} ${"live-shape gap15".padEnd(22)} ${JSON.stringify({ n: rows.length, maxRun: rep.maxRunCluster, minGapCluster: rep.minGapCluster, minGapStem: rep.minGapStem, minDistinctIn15: d15, relax: totalRelax })}`);
+  if (!ok) mixFails.push(`live-shape gap15 failed: minGapCluster=${rep.minGapCluster} minGapStem=${rep.minGapStem} d15=${d15} relax=${totalRelax}`);
+}
 
 if (mixFails.length) {
   console.log("\nMixer floors:", JSON.stringify(MIX_FLOORS));

@@ -213,4 +213,146 @@ console.log("Running Topic Mixer Tests...\n");
   console.log("✅ last-resort fill honors the title-signature gap");
 }
 
+// 12. Default MIX_MIN_GAP is 15 (>= 16 consecutive distinct cards across 3 batches).
+{
+  const b = boot();
+  assert.strictEqual(b.get("MIX_MIN_GAP"), 15, "default MIX_MIN_GAP is 15");
+  const topics = [
+    "terpene profiles", "cannabis terpene extraction", "gpu compute optimization",
+    "gpu compute market analysis", "atmospheric liquid dnb", "soil brix",
+    "raku kiln reduction", "sourdough fermentation", "eurorack granular synth",
+    "one man sawmill", "vintage moped rebuild", "japanese joinery chisels",
+    "cab view train rides", "analog film developing", "mycelium agar plates",
+    "mechanical watch repair", "cast iron seasoning", "alpine ski touring",
+    "bookbinding linen stitch", "balsa glider aerodynamics", "blacksmith Damascus forging",
+    "shortwave numbers stations",
+  ];
+  b.state.topics = topics.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+  b.get("buildTopicClusterIndex")();
+  const pool = [];
+  topics.forEach((tp, ti) => {
+    for (let i = 0; i < 4; i++) {
+      pool.push({
+        id: `d_${ti}_${i}`, title: `${tp} deep look ${i} x${ti}`,
+        channelName: `Chan_${ti}_${i}`, channelId: `UC_${ti}_${i}`,
+        published: now - 30 * DAY, _topic: tp, _rankScore: 12 - i * 0.2,
+      });
+    }
+  });
+  b.state.feedMix = { shown: [] };
+  const emitted = [];
+  for (let batch = 0; batch < 3; batch++) {
+    const sl = plain(b.get("takeSlate")(pool, 6));
+    b.get("recordFeedShown")(sl);
+    emitted.push(...sl);
+  }
+  assert.strictEqual(emitted.length, 18);
+  assert.strictEqual(new Set(emitted.slice(0, 16).map(v => v._topic)).size, 16, "first 16 cards are all distinct topics");
+  assert.strictEqual(new Set(emitted.map(v => b.get("topicClusterOf")(v._topic))).size, 18, "all 18 cards in 3 rows are distinct clusters");
+  const terpIdx = emitted.map((v, i) => v._topic.includes("terpene") ? i : -1).filter(i => i >= 0);
+  if (terpIdx.length >= 2) {
+    assert.ok(terpIdx[1] - terpIdx[0] >= 16, `terpene variants must be >=15 apart, got indices ${terpIdx}`);
+  }
+  console.log("✅ real cluster index + gap-15: 18/18 distinct clusters and terpene stem spacing");
+}
+
+// 13. Anti-FIFO relaxation: 7-topic x 8-video pool with temperature > 0 does not lock into an exact 7-card cycle.
+{
+  const b = boot();
+  const shot7 = [
+    "raku kiln reduction", "atmospheric liquid dnb", "soil brix",
+    "sourdough fermentation", "mycelium agar plates", "bookbinding linen stitch",
+    "project pat",
+  ];
+  b.state.topics = shot7.map(p => ({ phrase: p, weight: 10, addedAt: now, role: "core" }));
+  b.get("buildTopicClusterIndex")();
+  let nonPeriodicRuns = 0;
+  for (let trial = 0; trial < 8; trial++) {
+    const pool = [];
+    shot7.forEach((tp, ti) => {
+      for (let i = 0; i < 8; i++) {
+        pool.push({
+          id: `r_${trial}_${ti}_${i}`, title: `${tp} episode ${i} run ${trial}`,
+          channelName: `Ch_${ti}_${i}`, published: now - 30 * DAY, _topic: tp, _rankScore: 10 - i * 0.1,
+        });
+      }
+    });
+    b.state.feedMix = { shown: [] };
+    const emitted = [];
+    for (let batch = 0; batch < 3; batch++) {
+      const sl = plain(b.get("takeSlate")(pool, 6));
+      b.get("recordFeedShown")(sl);
+      emitted.push(...sl.map(v => v._topic));
+    }
+    for (let i = 1; i < emitted.length; i++) {
+      assert.notStrictEqual(emitted[i], emitted[i - 1], "no adjacent repeat during 7-topic relaxation");
+    }
+    const exactCycle7 = emitted.slice(7).every((t, i) => t === emitted[i]);
+    if (!exactCycle7) nonPeriodicRuns += 1;
+  }
+  assert.ok(nonPeriodicRuns >= 6, `anti-FIFO should break exact 7-card loop in most runs, broke ${nonPeriodicRuns}/8`);
+  console.log("✅ anti-FIFO relaxation breaks exact 7-topic periodic loop without adjacency");
+}
+
+// 14. Leftover cluster 6 & candidate count do not dominate cluster shares in composeHardSlate.
+{
+  const b = boot();
+  b.state.ratingStates = {};
+  b.state.minedVideos = {};
+  b.state.likedVideos = [];
+  const addLike = (id, ch, tp) => {
+    const v = { id, title: "v " + id, channelName: ch, published: now - 10 * DAY };
+    b.state.likedVideos.push(v);
+    b.state.ratingStates[id] = { r: 5, t: now, v };
+    b.state.minedVideos[id] = { t: now, topics: [tp] };
+  };
+  // Named cluster "raku kiln" (3 likes) + 5 tiny/singleton clusters -> 12 singletons in leftover bucket!
+  for (let i = 0; i < 3; i++) addLike("rk" + i, "KilnCh", "raku kiln");
+  for (let i = 0; i < 2; i++) addLike("aa" + i, "ChA", "wood ash glaze");
+  for (let i = 0; i < 2; i++) addLike("bb" + i, "ChB", "sourdough starter");
+  for (let i = 0; i < 2; i++) addLike("cc" + i, "ChC", "balsa gliders");
+  for (let i = 0; i < 2; i++) addLike("dd" + i, "ChD", "watch escapement");
+  for (let i = 0; i < 12; i++) addLike("lo" + i, "SoloCh" + i, "leftover niche " + i);
+  const idx = b.get("buildClusterIndex")();
+  assert.ok(idx.leftoverNames.size >= 1, "synthetic leftover bucket tagged");
+  const pool = [];
+  // 1 video in named raku kiln vs 20 videos in one leftover niche + 6 other clusters
+  pool.push({ id: "rk_cand", title: "raku kiln firing demo", channelName: "RK", published: now - DAY, _topic: "raku kiln", _rankScore: 10 });
+  for (let i = 0; i < 20; i++) {
+    pool.push({ id: "lo_cand_" + i, title: "leftover unique " + i, channelName: "LC" + i, published: now - DAY, _topic: "leftover niche 0", _rankScore: 10 });
+  }
+  for (let c = 0; c < 6; c++) {
+    pool.push({ id: "ot_" + c, title: "other unique " + c, channelName: "OC" + c, published: now - DAY, _topic: "other craft " + c, _rankScore: 10 });
+  }
+  const ms = { window: [], deficits: {}, lastCluster: "", lastChannel: "", lastTopic: "", relaxations: {} };
+  b.get("composeSlate")(pool, 6, { now, targetEra: eq, hardMix: true, clusterOf: p => "solo:" + p, mixWindow: [], mixState: ms, minGap: 15 });
+  assert.ok((ms.deficits["solo:raku kiln"] ?? -99) >= (ms.deficits["solo:leftover niche 0"] ?? -99) - 1.1,
+    "named liked cluster deficit is not crushed by 20-video leftover bucket");
+  console.log("✅ leftover bucket & candidate count do not crush named cluster shares");
+}
+
+// 15. Cross-slate 24h channel cap (<=3/channel/24h) enforced inside composeHardSlate.
+{
+  const pool = [];
+  for (let i = 0; i < 8; i++) {
+    pool.push(mk("c" + i, { channelName: i === 0 ? "OverusedChan" : "FreshChan" + i, _rankScore: i === 0 ? 100 : 10 }));
+  }
+  const { slate } = plain(composeSlate(pool, 6, {
+    now, targetEra: eq, hardMix: true, clusterOf,
+    mixWindow: [], mixState: newState(), minGap: 15,
+    recentChannels: { overusedchan: 3 },
+  }));
+  assert.ok(!slate.some(v => v.channelName === "OverusedChan"), "channel at 3/24h is held back when fresh channels exist");
+  console.log("✅ 24h cross-slate channel cap enforced in composeHardSlate");
+}
+
+// 16. Fractional deficits avoid insertion-order starvation across 25 uniform clusters.
+{
+  const pool = [];
+  for (let c = 0; c < 25; c++) for (let i = 0; i < 3; i++) pool.push(mk("c" + c));
+  const { out } = stream(pool, 4, 6, { minGap: 15 });
+  assert.strictEqual(new Set(out.map(r => r.cluster)).size, 24, "4 batches of 6 cover 24 distinct clusters without starving later indices");
+  console.log("✅ fractional deficits cover 24/25 clusters across 4 batches");
+}
+
 console.log("\nAll topic mixer tests passed.");

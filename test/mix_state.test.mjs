@@ -89,4 +89,22 @@ const sum = r => typeof r === "number" ? r : Object.values(r || {}).reduce((a, b
   assert.ok(sum(ctx.mixState.relaxations) > first, "counters accumulate across batches");
   console.log("✅ relaxation counters increment");
 }
+
+// 5. buildMixWindow re-derives stale r.cluster IDs from the current cluster map.
+{
+  const { get, state } = boot();
+  state.topics = ["gpu compute optimization", "gpu compute market analysis"].map(p => ({ phrase: p, weight: 5, addedAt: now }));
+  get("buildTopicClusterIndex")();
+  state.feedMix = {
+    shown: [
+      { id: "g1", topic: "gpu compute optimization", cluster: "stale_c192", channel: "c1", t: now - 2000, pos: 0 },
+      { id: "g2", topic: "gpu compute market analysis", cluster: "stale_c123", channel: "c2", t: now - 1000, pos: 1 },
+    ],
+  };
+  const w = plain(get("buildMixWindow")(now));
+  assert.strictEqual(w[0].cluster, w[1].cluster, "stale cluster IDs re-derived against current map");
+  assert.notStrictEqual(w[0].cluster, "stale_c192");
+  console.log("✅ buildMixWindow re-derives stale r.cluster IDs on rebuild/version bump");
+}
+
 console.log("\nAll mix state tests passed.");
