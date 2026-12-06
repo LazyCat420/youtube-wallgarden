@@ -26,13 +26,15 @@ console.log("Running Topic Queue Tests...\n");
   for (let i = 0; i < 30; i++) state.topics.push(topic("core " + i, { role: "core" }));
   for (let i = 0; i < 30; i++) state.topics.push(topic("adj " + i, { role: "adjacent" }));
   for (let i = 0; i < 30; i++) state.topics.push(topic("exp " + i, { role: "explore" }));
-  const q = plain(get("composeTopicQueue")(state.topics, 20));
-  assert.strictEqual(q.length, 20);
-  const roles = count(q.map(p => ({ r: p.split(" ")[0] })), "r");
-  assert.ok(roles.core > roles.adj && roles.adj > roles.exp, JSON.stringify(roles));
-  assert.ok(roles.core >= 10, "core is at least half");
-  assert.ok(new Set(q).size === q.length, "no duplicates");
-  console.log("✅ role quotas honoured when supply exists");
+  for (let trial = 0; trial < 100; trial++) {
+    const q = plain(get("composeTopicQueue")(state.topics, 20));
+    assert.strictEqual(q.length, 20);
+    const roles = count(q.map(p => ({ r: p.split(" ")[0] })), "r");
+    assert.ok(roles.core > roles.adj && roles.adj > roles.exp, `trial ${trial}: ${JSON.stringify(roles)}`);
+    assert.ok(roles.core >= 10, "core is at least half");
+    assert.ok(new Set(q).size === q.length, "no duplicates");
+  }
+  console.log("✅ role quotas honoured across 100 trials when supply exists");
 }
 
 // 2. Degrades: no explore topics -> the slate still fills.

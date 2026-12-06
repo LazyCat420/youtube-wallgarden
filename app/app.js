@@ -891,18 +891,35 @@ function composeTopicQueue(topics, n) {
             }
         }
     });
-    // Refill the freed slots from eligible topics that stay under the cap.
+    // Refill the freed slots from eligible topics that stay under the cap,
+    // prioritizing each role's own deferred count before spilling across roles
+    // so cluster-cap deferrals never drain adjacent/explore seats into core.
     const fillUnderCap = (role, want) => {
         if (want <= 0) return;
         const list = byRole[role].filter(t => {
             const k = normalizeTopic(t.phrase);
             return !taken.has(k) && (clusterCount[clusterKeyOf(k)] || 0) < capQ;
         });
-        const more = pick(list, want, taken);
-        more.forEach(p => { clusterCount[clusterKeyOf(p)] = (clusterCount[clusterKeyOf(p)] || 0) + 1; });
-        takeAll(role, more);
+        const ranked = pick(list, list.length, taken);
+        const accepted = [];
+        for (const p of ranked) {
+            const cl = clusterKeyOf(p);
+            if ((clusterCount[cl] || 0) >= capQ) continue;
+            clusterCount[cl] = (clusterCount[cl] || 0) + 1;
+            accepted.push(p);
+            if (accepted.length >= want) break;
+        }
+        takeAll(role, accepted);
     };
+    const freedByRole = { core: 0, adjacent: 0, explore: 0 };
+    deferred.forEach(({ role }) => { freedByRole[role] = (freedByRole[role] || 0) + 1; });
     let freed = deferred.length;
+    for (const role of ["core", "adjacent", "explore"]) {
+        if (freed <= 0 || freedByRole[role] <= 0) continue;
+        const before = picked[role].length;
+        fillUnderCap(role, Math.min(freed, freedByRole[role]));
+        freed -= picked[role].length - before;
+    }
     for (const role of ["core", "adjacent", "explore"]) {
         if (freed <= 0) break;
         const before = picked[role].length;
