@@ -2606,23 +2606,34 @@ const BROAD_UMBRELLA_FAMILY = new Map([
     ["entertainment", "entertainment"], ["scam", "scam"], ["vinyl", "vinyl"],
     ["grilling", "cooking"], ["bread", "bread"], ["meat", "meat"], ["spice", "spice"]
 ]);
+const BROAD_ERA_FAMILIES = new Set([
+    "pop", "rock", "hiphop", "jazz", "blues", "metal", "punk", "folk",
+    "country", "soul", "funk", "disco", "techno", "house", "trance", "ambient",
+    "trap", "electronic", "classical", "reggae", "club", "comedy", "drama",
+    "horror", "action", "fantasy", "anime", "animation", "gaming", "fashion", "cars"
+]);
 const BROAD_EXEMPT_COMPOUNDS = [/\bhigh[-\s]performance\s+computing\b/];
 const BROAD_ERA_TOKEN_RE = /^(\d{2}s|(19|20)\d{2}s?)$/;
-const BROAD_HIST_ERA_RE = /^([2-9]0s|00s|10s|20s|(19|20)\d0s|19\d{2}|20[01]\d)$/;
+const BROAD_DECADE_RE = /^([2-9]0s|00s|10s|(19\d0|20[01]0)s)$/;
+const BROAD_HIST_YEAR_RE = /^(19\d{2}|20[01]\d)$/;
+const BROAD_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
 /**
  * True when `phrase` is too broad/vague to serve as a high-signal YouTube query
  * (bare format/duration, single word, or single umbrella category without a
- * subcategory, specific term, or historical era qualifier).
+ * subcategory, specific term, or era qualifier on an era-bearing domain).
  */
 function isTooBroadTopic(phrase) {
     const norm = normalizeTopic(phrase).replace(/(\d{2})['\u2019]s\b/g, "$1s");
     if (!norm) return true;
     if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
-    const rawTokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
+    if (BROAD_CJK_RE.test(norm) && norm.replace(/\s+/g, "").length >= 2) return false;
+    const rawTokens = norm.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
     if (rawTokens.length <= 1) return true;
 
-    const hasEra = rawTokens.some(t => BROAD_HIST_ERA_RE.test(t));
+    const hasDecade = rawTokens.some(t => BROAD_DECADE_RE.test(t));
+    const hasHistYear = rawTokens.some(t => BROAD_HIST_YEAR_RE.test(t));
+    const hasEraMedia = rawTokens.some(t => BROAD_ERA_MEDIA_WORDS.has(t));
     const families = new Set();
     let specificCount = 0;
     for (let i = 0; i < rawTokens.length; i++) {
@@ -2633,7 +2644,9 @@ function isTooBroadTopic(phrase) {
         if (t.length > 1) specificCount += 1;
     }
     if (specificCount >= 1) return false;
-    if (hasEra && (families.size >= 1 || rawTokens.some(t => BROAD_ERA_MEDIA_WORDS.has(t)))) return false;
+    const hasEraFamily = Array.from(families).some(f => BROAD_ERA_FAMILIES.has(f));
+    if (hasDecade && (hasEraMedia || hasEraFamily)) return false;
+    if (hasHistYear && hasEraMedia) return false;
     if (families.size >= 2) return false;
     return true;
 }

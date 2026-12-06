@@ -42,6 +42,10 @@ console.log("Running Broad Topic Purge Tests...\n");
     "local news story",
     "television series",
     "2026 comedy release",
+    "2024 gardening",
+    "2015 gardening",
+    "2020 pop music",
+    "2018 tech news",
     "software engineering",
     "crypto market analysis",
   ];
@@ -77,6 +81,9 @@ console.log("Running Broad Topic Purge Tests...\n");
     "raku kiln reduction",
     "high-performance computing",
     "lo-fi hip hop",
+    "café acoustic jazz",
+    "渡辺香津美 ライブ",
+    "シティポップ",
   ];
   shouldKeep.forEach(p => {
     assert.strictEqual(isBroad(p), false, `expected "${p}" to be kept`);

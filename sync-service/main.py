@@ -47,6 +47,7 @@ from brain_graph import (
     rank_brain_topics,
 )
 from feed_candidates import record_candidates
+from signal_merge import _as_epoch_ms, _merge_topic_signals
 
 MONGO_URI = os.environ.get("MONGO_URI")
 DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
@@ -241,117 +242,11 @@ def _merge_profile(base, incoming):
     return incoming if inc_t >= base_t else base
 
 
-def _as_epoch_ms(value):
-    """Coerce a stored/pushed epoch to a non-negative int; garbage reads as 0."""
-    if isinstance(value, bool):
-        return 0
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def _merge_reset_at(base, incoming):
     """Scalar max of the reset epoch. NOT last-write-wins: a browser that has
     not pulled the reset yet re-pushes its older (or absent) value, and that
     stale push must never rewind the epoch and resurrect purged signals."""
     return max(_as_epoch_ms(base), _as_epoch_ms(incoming))
-
-
-def _merge_topic_signals(base, incoming, reset_at=0):
-    """Per-CLIENT high-water merge of the topic interest counters.
-
-    Every other field here is last-write-wins, and LWW is WRONG for this one.
-    Two browsers each hold their own progress toward a threshold; whole-record
-    LWW would discard one of them on every push, so a topic could be viewed
-    five times in Chrome and five in Vivaldi and never reach a threshold of ten.
-
-    Summing is equally wrong in the other direction: the client re-pushes its
-    entire map on a 1.5s debounce, so `sum` would inflate the counts on every
-    push. Each browser writes only its own sub-counter, which is monotonic, so
-    taking the max per (topic, clientId, kind) is both lossless and idempotent.
-    The effective total is the sum ACROSS clients, computed by the reader.
-
-    `f` (fired-at high-water marks) merges by max for the same reason: a
-    threshold already spent on one browser must not be spent again on another.
-
-    `reset_at` (epoch ms, the merged `resetAt`) voids every record — stored or
-    incoming — whose `t` is older than the reset, so the purged impression
-    counters cannot be merged back in by a browser that has not pulled yet.
-    """
-    reset_at = _as_epoch_ms(reset_at)
-    out = dict(base) if isinstance(base, dict) else {}
-    if reset_at:
-        out = {
-            topic: rec
-            for topic, rec in out.items()
-            if isinstance(rec, dict) and _as_epoch_ms(rec.get("t")) >= reset_at
-        }
-    for topic, rec in (incoming or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        if reset_at and _as_epoch_ms(rec.get("t")) < reset_at:
-            continue
-        cur = out.get(topic)
-        if not isinstance(cur, dict):
-            cur = {"t": 0, "c": {}, "f": {}}
-        merged_c = dict(cur.get("c") or {})
-        for cid, per in (rec.get("c") or {}).items():
-            if not isinstance(per, dict):
-                continue
-            mine = dict(merged_c.get(cid) or {})
-            for kind, n in per.items():
-                if isinstance(n, (int, float)):
-                    mine[kind] = max(mine.get(kind, 0) or 0, n)
-            merged_c[cid] = mine
-        merged_f = dict(cur.get("f") or {})
-        for kind, n in (rec.get("f") or {}).items():
-            if isinstance(n, (int, float)):
-                merged_f[kind] = max(merged_f.get(kind, 0) or 0, n)
-        entry = {
-            "t": max(cur.get("t", 0) or 0, rec.get("t", 0) or 0),
-            "c": merged_c,
-            "f": merged_f,
-        }
-        # Preserve optional engagement decay & view attribution metadata so
-        # multi-browser sync does not drop impSinceEngage / lastEngagedAt /
-        # lastPlayAt (needed for isIgnoredTopic / isProvenTopic / lastSuccess).
-        max_play_at = max(_as_epoch_ms(cur.get("lastPlayAt")), _as_epoch_ms(rec.get("lastPlayAt")))
-        if max_play_at:
-            entry["lastPlayAt"] = max_play_at
-
-        cur_eng_at = _as_epoch_ms(cur.get("lastEngagedAt"))
-        rec_eng_at = _as_epoch_ms(rec.get("lastEngagedAt"))
-        cur_imp_since = _as_epoch_ms(cur.get("impSinceEngage"))
-        rec_imp_since = _as_epoch_ms(rec.get("impSinceEngage"))
-        if rec_eng_at > cur_eng_at:
-            entry["lastEngagedAt"] = rec_eng_at
-            entry["impSinceEngage"] = rec_imp_since
-        elif cur_eng_at > rec_eng_at:
-            entry["lastEngagedAt"] = cur_eng_at
-            entry["impSinceEngage"] = cur_imp_since
-        else:
-            if cur_eng_at:
-                entry["lastEngagedAt"] = cur_eng_at
-            max_imp_since = max(cur_imp_since, rec_imp_since)
-            if max_imp_since or "impSinceEngage" in cur or "impSinceEngage" in rec:
-                entry["impSinceEngage"] = max_imp_since
-
-        cur_view_at = _as_epoch_ms(cur.get("viewAt"))
-        rec_view_at = _as_epoch_ms(rec.get("viewAt"))
-        rec_view = rec.get("view")
-        cur_view = cur.get("view")
-        if isinstance(rec_view, str) and rec_view and rec_view_at >= cur_view_at:
-            entry["view"] = rec_view
-            if rec_view_at:
-                entry["viewAt"] = rec_view_at
-        elif isinstance(cur_view, str) and cur_view:
-            entry["view"] = cur_view
-            if cur_view_at:
-                entry["viewAt"] = cur_view_at
-
-        out[topic] = entry
-    return out
 
 
 _MERGERS = {
