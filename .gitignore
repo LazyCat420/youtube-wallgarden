@@ -33,5 +33,7 @@ raw_*.txt
 # Python
 __pycache__/
 *.pyc
+# Local environment secrets
+.env
 sync-service/.env
 .worktrees/

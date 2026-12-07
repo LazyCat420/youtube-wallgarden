@@ -14,3 +14,5 @@ services:
       - WALLGARDEN_MONGO_DB=${WALLGARDEN_MONGO_DB:-wallgarden}
       # nginx's /vault/secrets proxy (GOOGLE_API_KEY only) authenticates with this.
       - VAULT_SERVICE_TOKEN=${VAULT_SERVICE_TOKEN}
+      # nginx's /scraper/ proxy injects this as X-Scraper-Key (server-side only).
+      - SCRAPER_API_KEY=${SCRAPER_API_KEY:-}
