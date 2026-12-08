@@ -266,4 +266,15 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ composeTopicQueue skips retired topics when a live adjacent topic exists");
 }
 
+// A retired label is still a last resort: with nothing live left, it is drafted.
+{
+  const { get, state } = fresh();
+  state.topics = [
+    topic("retired thing", { role: "adjacent", bornRole: "adjacent", weight: 6, retiredAt: now, retiredBy: "broad-v4" }),
+  ];
+  const q = plain(get("composeTopicQueue")(state.topics, 1));
+  assert.deepStrictEqual(q, ["retired thing"], "retired topic reachable when no live candidate exists");
+  console.log("✅ composeTopicQueue falls back to a retired topic when nothing live is left");
+}
+
 console.log("\nAll topic queue tests passed.");

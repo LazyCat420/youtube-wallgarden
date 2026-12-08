@@ -762,8 +762,9 @@ function composeTopicQueue(topics, n) {
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
     const eligible = (topics || []).filter(t => t && t.weight > 0 && !isBurned(t.phrase) &&
-        !isIgnoredTopic(t.phrase, likeCounts) && !t.retiredAt &&
-        (t.origin === "hand" || !isTooBroadTopic(t.phrase) || isBroadTopicEarned(t.phrase, likeCounts)));
+        !isIgnoredTopic(t.phrase, likeCounts) &&
+        (t.origin === "hand" || !isTooBroadTopic(t.phrase) || t.retiredAt ||
+         isBroadTopicEarned(t.phrase, likeCounts)));
     if (!eligible.length) return [];
 
     const byRole = { core: [], adjacent: [], explore: [] };
@@ -11007,7 +11008,15 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         const phrase = normalizeTopic(raw.topic);
         if (!phrase || isBurned(phrase)) return;
         const existingHand = state.topics.find(t => normalizeTopic(t.phrase) === phrase && t.origin === "hand");
-        if (!existingHand && isTooBroadTopic(phrase)) {
+        // Earned evidence outranks the specificity verdict: a phrase played, or
+        // appearing under a second liked video, is not retired on arrival.
+        const earnedNow = topicSignalTotal(phrase, "play") > 0 || topicSignalTotal(phrase, "open") > 0 ||
+            (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2;
+        if (!existingHand && earnedNow) {
+            const prior = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
+            if (prior && prior.retiredAt) { delete prior.retiredAt; delete prior.retiredBy; }
+        }
+        if (!existingHand && !earnedNow && isTooBroadTopic(phrase)) {
             // Retired on arrival: keep the record so the like stays attributed,
             // but out of core/queue/liked seeds.
             const prior = state.topics.find(t => normalizeTopic(t.phrase) === phrase);

@@ -276,4 +276,21 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   console.log("✅ applyMinedTopics retires broad mined topics at intake instead of dropping them");
 }
 
+// 9. A retired broad label with earned evidence is un-retired at intake instead of re-retired.
+{
+  const { get, state } = boot();
+  state.ratingStates = { x1: { r: 5, t: now, v: { id: "x1", title: "Funk Compilation" } } };
+  state.topicSignals = { "funk mix": { t: now, c: { b1: { imp: 4, play: 2 } }, f: { play: 2 } } };
+  state.topics = [
+    { phrase: "funk mix", weight: 6, origin: "like-mined", role: "adjacent", bornRole: "adjacent", addedAt: now, retiredAt: now, retiredBy: "broad-v4" },
+  ];
+  assert.strictEqual(get("isTooBroadTopic")("funk mix"), true, "fixture phrase fails the gate");
+  get("applyMinedTopics")("x1", [{ topic: "funk mix", tier: "A" }]);
+  const t = state.topics.find(x => x.phrase === "funk mix");
+  assert.ok(t, "topic still present");
+  assert.ok(!t.retiredAt, "played broad topic is un-retired at intake");
+  assert.ok(!t.retiredBy, "retirement marker cleared");
+  console.log("✅ applyMinedTopics leaves an earned broad topic live");
+}
+
 console.log("\nAll broad topic purge tests passed.");
