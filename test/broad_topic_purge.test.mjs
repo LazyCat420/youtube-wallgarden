@@ -253,7 +253,7 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   console.log("✅ purgeUnearnedTopics v4 logs retiredBroad and runs once");
 }
 
-// 8. applyMinedTopics still rejects broad mined topics at intake.
+// 8. applyMinedTopics stores a broad mined topic as retired-on-arrival instead of dropping it.
 {
   const { get, state } = boot();
   state.ratingStates = { x1: { r: 5, t: now, v: { id: "x1", title: "1977 Funk Music Video Live" } } };
@@ -264,10 +264,16 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
     { topic: "110 minute video", tier: "A" },
     { topic: "70s funk live session", tier: "A" },
   ]);
-  assert.ok(!state.topics.some(t => t.phrase === "110 minute video"), "broad mined topic skipped");
-  assert.ok(state.topics.some(t => t.phrase === "70s funk live session"), "specific mined topic accepted");
+  const broad = state.topics.find(t => t.phrase === "110 minute video");
+  assert.ok(broad, "broad mined topic kept, not dropped");
+  assert.ok(broad.retiredAt, "broad mined topic retired on arrival");
+  assert.strictEqual(broad.retiredBy, "broad-v4");
+  assert.strictEqual(broad.role, "adjacent");
+  assert.strictEqual(get("topicRole")(broad, {}), "adjacent");
+  const specific = state.topics.find(t => t.phrase === "70s funk live session");
+  assert.ok(specific && !specific.retiredAt, "specific mined topic accepted live");
   assert.ok(state.minedVideos.x1, "minedVideos marker still stamped");
-  console.log("✅ applyMinedTopics blocks broad mined topics at intake");
+  console.log("✅ applyMinedTopics retires broad mined topics at intake instead of dropping them");
 }
 
 console.log("\nAll broad topic purge tests passed.");

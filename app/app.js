@@ -251,10 +251,21 @@ const QUEUE_COMPOSE = {
     fetchBudget: { core: 10, adjacent: 8, explore: 5 }   // per-form limit hint for fetchVideosForTopic
 };
 
+/** A broad phrase that earned its place: a play, or enough likes to clear the retire floor. */
+function isBroadTopicEarned(phrase, likeCounts) {
+    const k = normalizeTopic(phrase);
+    if (!k) return false;
+    if (topicSignalTotal(k, "play") > 0) return true;
+    return ((likeCounts && likeCounts[k]) || 0) >= TOPIC_RETIRE.likeFloor;
+}
+
 /** The role a topic plays. Generated topics never take core; legacy entries derive: proven or weight >= 10 -> core, else adjacent; never explore. */
 function topicRole(t, likeCounts) {
     if (!t) return "adjacent";
     if (t.retiredAt) return "adjacent";
+    // A broad phrase never takes the core band unless it earned one: a play or a
+    // like is the evidence that outranks the specificity gate.
+    if (isTooBroadTopic(t.phrase) && !isBroadTopicEarned(t.phrase, likeCounts)) return "adjacent";
     // A generated guess (brainstorm/seed expansion) is adjacent at best, even
     // when the backend planner labelled its batch "core". Only evidence (a
     // like, a hand add, or a graduated play) can put it in the core band.
@@ -751,8 +762,8 @@ function composeTopicQueue(topics, n) {
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
     const eligible = (topics || []).filter(t => t && t.weight > 0 && !isBurned(t.phrase) &&
-        !isIgnoredTopic(t.phrase, likeCounts) &&
-        (t.origin === "hand" || !isTooBroadTopic(t.phrase)));
+        !isIgnoredTopic(t.phrase, likeCounts) && !t.retiredAt &&
+        (t.origin === "hand" || !isTooBroadTopic(t.phrase) || isBroadTopicEarned(t.phrase, likeCounts)));
     if (!eligible.length) return [];
 
     const byRole = { core: [], adjacent: [], explore: [] };
@@ -820,7 +831,11 @@ function composeTopicQueue(topics, n) {
     const pick = (list, k, taken) => {
         if (k <= 0 || !list.length) return [];
         const fresh = list.filter(t => !taken.has(normalizeTopic(t.phrase)));
-        return getWeightedRandomTopics(fresh, score).slice(0, k);
+        if (!fresh.length) return [];
+        // A retired label is a last resort: it is only drafted once every live
+        // candidate in the band has already been taken.
+        const live = fresh.filter(t => !t.retiredAt);
+        return getWeightedRandomTopics(live.length ? live : fresh, score).slice(0, k);
     };
 
     const taken = new Set();
