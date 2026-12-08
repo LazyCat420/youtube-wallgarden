@@ -254,6 +254,7 @@ const QUEUE_COMPOSE = {
 /** The role a topic plays. Generated topics never take core; legacy entries derive: proven or weight >= 10 -> core, else adjacent; never explore. */
 function topicRole(t, likeCounts) {
     if (!t) return "adjacent";
+    if (t.retiredAt) return "adjacent";
     // A generated guess (brainstorm/seed expansion) is adjacent at best, even
     // when the backend planner labelled its batch "core". Only evidence (a
     // like, a hand add, or a graduated play) can put it in the core band.
@@ -279,6 +280,9 @@ function promoteTopicRole(phrase, why) {
     if (!t.bornRole) t.bornRole = before || "adjacent";
     t.role = "core";
     t.graduatedAt = Date.now();
+    // A play/like is the evidence that un-retires a broad topic.
+    delete t.retiredAt;
+    delete t.retiredBy;
     debug(`[Topics] "${key}" graduated ${before || "legacy"} -> core (${why || "engagement"})`);
     saveTopics();
     return true;
@@ -2531,7 +2535,28 @@ function saveChannels() {
 // entries never represented a choice the user made. Anything the user actually
 // earned is kept: mined-from-a-like (10/6), hand-added, tier-A brainstormed (8),
 // and every negative weight (a burn is a decision too).
-const TOPIC_PURGE_VERSION = 3;
+// v4 retires (demotes to adjacent, keeps the record) instead of deleting.
+const TOPIC_PURGE_VERSION = 4;
+const TOPIC_RETIRE = { minImpressions: 8, likeFloor: 0.25, weight: 6 };
+
+/** Impression and play totals for a topic from the signal ledger. */
+function topicSignalTotals(phrase) {
+    const rec = (state.topicSignals || {})[phrase];
+    const per = rec && rec.c ? Object.values(rec.c) : [];
+    return {
+        imp: per.reduce((s, x) => s + ((x && x.imp) || 0), 0),
+        plays: per.reduce((s, x) => s + ((x && x.play) || 0), 0)
+    };
+}
+
+/** Mark a topic retired in place: adjacent band, weight capped, record kept. */
+function markTopicRetired(t) {
+    t.retiredAt = Date.now();
+    t.retiredBy = "broad-v4";
+    t.role = "adjacent";
+    t.bornRole = "adjacent";
+    t.weight = Math.min(t.weight ?? TOPIC_RETIRE.weight, TOPIC_RETIRE.weight);
+}
 
 // ── Broad / vague topic detector (category + subcategory contract) ──
 // Bare format labels ("music video", "110 minute video", "podcast interview"),
@@ -2673,62 +2698,41 @@ function isTooBroadTopic(phrase) {
  * smartFeedTopicsQueue, and smartFeedSuggestionPool. Pass `dryRun = true` to
  * preview without mutating state.
  */
-function purgeBroadTopics(dryRun = false) {
-    const before = (state.topics || []).length;
-    const dropped = [];
-    const handKept = new Set();
-    (state.topics || []).forEach(t => {
+function retireBroadTopics({ dryRun = false } = {}) {
+    const topics = state.topics || [];
+    const before = topics.length;
+    const likeCounts = buildTopicLikeCounts();
+    const retired = [];
+    const spared = [];
+    const toRetire = [];
+    topics.forEach(t => {
         if (!t) return;
-        const p = normalizeTopic(t.phrase);
-        if (t.origin === "hand") handKept.add(p);
+        const phrase = normalizeTopic(t.phrase);
+        const { imp, plays } = topicSignalTotals(phrase);
+        const likes = likeCounts[phrase] || 0;
+        let reason;
+        if (t.retiredAt) reason = "already-retired"; // idempotent: never re-stamp
+        else if (t.weight < 0) reason = "neg-weight";
+        else if (t.origin === "hand") reason = "hand";
+        else if (plays > 0) reason = "played";
+        else if (likes >= TOPIC_RETIRE.likeFloor) reason = "liked";
+        else if (!isTooBroadTopic(phrase)) reason = "gate-pass";
+        else if (imp < TOPIC_RETIRE.minImpressions) reason = "undecided";
+        if (reason) { spared.push({ phrase: t.phrase, reason }); return; }
+        retired.push({ phrase: t.phrase, reason: "broad-retired" });
+        toRetire.push(t);
     });
-    const keptTopics = (state.topics || []).filter(t => {
-        if (!t) return false;
-        if (t.weight < 0) return true;
-        if (t.origin === "hand") return true;
-        const p = normalizeTopic(t.phrase);
-        if (isTooBroadTopic(p)) { dropped.push(t.phrase); return false; }
-        return true;
-    });
-    if (dryRun) {
-        return { dryRun: true, before, after: keptTopics.length, dropped };
-    }
-    const droppedSet = new Set(dropped.map(normalizeTopic));
-    state.topics = keptTopics;
-    if (Array.isArray(state.likedTopics)) {
-        state.likedTopics = state.likedTopics.filter(p => {
-            const k = normalizeTopic(p);
-            return handKept.has(k) || (!droppedSet.has(k) && !isTooBroadTopic(k));
-        });
-    }
-    if (Array.isArray(state.smartFeedTopicsQueue)) {
-        state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(p => {
-            const k = normalizeTopic(p);
-            return handKept.has(k) || (!droppedSet.has(k) && !isTooBroadTopic(k));
-        });
-    }
-    let evictedPool = 0;
-    if (Array.isArray(state.smartFeedSuggestionPool)) {
-        const prevLen = state.smartFeedSuggestionPool.length;
-        state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => {
-            const k = normalizeTopic(v && (v._topic || v.discoveryTopic || ""));
-            return !k || handKept.has(k) || (!droppedSet.has(k) && !isTooBroadTopic(k));
-        });
-        evictedPool = prevLen - state.smartFeedSuggestionPool.length;
-        if (evictedPool > 0) saveSmartFeedSuggestionPool();
-    }
-    if (dropped.length > 0 || evictedPool > 0) {
+    if (!dryRun && toRetire.length > 0) {
+        toRetire.forEach(markTopicRetired);
         saveTopics();
-        try { ensureTopicClusterIndex(); } catch (e) { /* ignore */ }
     }
-    return { dryRun: false, before, after: keptTopics.length, dropped, evictedPool };
+    return { dryRun: !!dryRun, before, after: topics.length, retired, spared };
 }
 
-window.wgPurgeBroadTopics = function (dryRun = false) {
-    const res = purgeBroadTopics(!!dryRun);
-    console.log(`[Topics] ${dryRun ? "Dry-run would purge" : "Purged"} ${res.dropped.length} broad topic(s) (${res.before} -> ${res.after}).`, res.dropped);
-    return res;
-};
+/** @deprecated use retireBroadTopics; kept so existing callers keep compiling. */
+function purgeBroadTopics(dryRun = false) { return retireBroadTopics({ dryRun }); }
+
+window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
 function looksLikeVideoTitle(phrase) {
     // Real topics are 1-4 words by prompt contract; video titles are longer and
@@ -2761,21 +2765,19 @@ function purgeUnearnedTopics() {
             return true;                                          // tier-A/B
         });
     }
-    // v3: purge overly broad/vague topics (including mined ones like "music video",
-    // "110 minute video", "pop music") while sparing burns and hand-added topics.
-    const broadRes = purgeBroadTopics(false);
-    const droppedBroad = broadRes.dropped;
-    dropped.push(...droppedBroad);
+    // v4: retire (demote, never delete) broad topics with no earned evidence.
+    const broadRes = retireBroadTopics({ dryRun: false });
+    const retiredBroad = broadRes.retired.map(r => r.phrase);
 
     persistField("topic_purge_version", TOPIC_PURGE_VERSION);
     // Keep the evidence: this is destructive and the user should be able to see
     // exactly what went, rather than take "cleaned up" on faith.
     persistField("topic_purge_log", {
         at: Date.now(), version: TOPIC_PURGE_VERSION, before, after: state.topics.length,
-        dropped, droppedBroad, evictedPool: broadRes.evictedPool || 0
+        dropped, retiredBroad
     });
     saveTopics();
-    console.log(`[Topics] Purged ${dropped.length} unearned/broad topics (${droppedBroad.length} broad; ${before} -> ${state.topics.length}). ` +
+    console.log(`[Topics] Purged ${dropped.length} unearned topics, retired ${retiredBroad.length} broad (${before} -> ${state.topics.length}). ` +
                 `Inspect with JSON.parse(localStorage.getItem("${getProfileKey("topic_purge_log")}")).`);
 }
 
@@ -2835,21 +2837,14 @@ function resetDiscoveryFeed(opts) {
     const kept = [];
     earned.forEach(k => {
         const prev = previous.get(k);
-        if ((!prev || prev.origin !== "hand") && isTooBroadTopic(k)) {
-            dropped.push(prev ? prev.phrase : k);
-            return;
-        }
         const likes = likeCounts[k] || 0;
         const rec = (state.topicSignals || {})[k];
         const playProven = rec && rec.lastPlayAt && (now - rec.lastPlayAt) <= PROVEN_PLAY_TTL_MS;
         // Server-retired evidence: shown >= 8 times, never played, likes decayed
         // below a quarter. Keep the topic (it was earned) but demote it to the
         // adjacent band instead of re-promoting it to core weight >= 10.
-        const imp = rec && rec.c
-            ? Object.values(rec.c).reduce((s, per) => s + ((per && per.imp) || 0), 0) : 0;
-        const plays = rec && rec.c
-            ? Object.values(rec.c).reduce((s, per) => s + ((per && per.play) || 0), 0) : 0;
-        const retired = imp >= 8 && plays === 0 && likes < 0.25;
+        const { imp, plays } = topicSignalTotals(k);
+        const retired = imp >= TOPIC_RETIRE.minImpressions && plays === 0 && likes < TOPIC_RETIRE.likeFloor;
         // Retain the stored role/weight where there is one: the reset is a
         // provenance clean-up, not a re-derivation that erases the ledger.
         let weight = (prev && typeof prev.weight === "number")
@@ -2860,7 +2855,7 @@ function resetDiscoveryFeed(opts) {
         if (playProven) weight = Math.max(weight, 8);
         if (prev && prev.origin === "hand") weight = Math.max(weight, prev.weight || 5);
         if (retired) { role = "adjacent"; bornRole = "adjacent"; weight = 6; }
-        kept.push({
+        const rec2 = {
             phrase: prev ? prev.phrase : k,
             weight,
             addedAt: (prev && prev.addedAt) || now,
@@ -2868,11 +2863,21 @@ function resetDiscoveryFeed(opts) {
                 : (prev && prev.origin === "hand") ? "hand" : "engaged",
             role,
             bornRole
-        });
+        };
+        if (prev && prev.retiredAt) {
+            rec2.retiredAt = prev.retiredAt;
+            rec2.retiredBy = prev.retiredBy;
+            rec2.role = "adjacent";
+            rec2.bornRole = "adjacent";
+        }
+        kept.push(rec2);
     });
-    kept.sort((a, b) => b.weight - a.weight);
 
     state.topics = kept;
+    // Broad topics are retired in place (signals still present), never dropped.
+    const broadRes = retireBroadTopics({ dryRun: false });
+    const retiredBroad = broadRes.retired.map(r => r.phrase);
+    kept.sort((a, b) => b.weight - a.weight);
     state.topicSignals = {};
     state.smartFeedUsedTopics = [];
     state.smartFeedVideos = [];
@@ -2892,7 +2897,7 @@ function resetDiscoveryFeed(opts) {
     persistField("pool_version", "6");
     persistField("topic_purge_version", TOPIC_PURGE_VERSION);
     persistField("topic_purge_log", {
-        at: now, before, after: kept.length, dropped, reset: true,
+        at: now, before, after: kept.length, dropped, retiredBroad, reset: true,
         kept: kept.map(t => `${t.phrase} (${t.weight}, ${t.origin})`)
     });
     saveTopics();
@@ -2900,13 +2905,13 @@ function resetDiscoveryFeed(opts) {
     invalidateScoreCache();
     schedulePushRemoteState();
 
-    debug(`[Reset] Discovery reset: ${before} -> ${kept.length} topics (${dropped.length} dropped), likes kept.`);
-    return { before, after: kept.length, dropped, kept: kept.map(t => t.phrase) };
+    debug(`[Reset] Discovery reset: ${before} -> ${kept.length} topics (${dropped.length} unearned dropped; broad: ${kept.length - retiredBroad.length} kept, ${retiredBroad.length} retired), likes kept.`);
+    return { before, after: kept.length, dropped, retiredBroad, kept: kept.map(t => t.phrase) };
 }
 
 window.wgResetDiscovery = function (opts) {
     const r = resetDiscoveryFeed(opts || { keepLikes: true });
-    console.log(`[Reset] kept ${r.after} topic(s), dropped ${r.dropped.length}. Inspect topic_purge_log.`);
+    console.log(`[Reset] kept ${r.after} topic(s) (${r.retiredBroad.length} broad retired), dropped ${r.dropped.length} unearned. Inspect topic_purge_log.`);
     return r;
 };
 
@@ -10988,7 +10993,20 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         if (!phrase || isBurned(phrase)) return;
         const existingHand = state.topics.find(t => normalizeTopic(t.phrase) === phrase && t.origin === "hand");
         if (!existingHand && isTooBroadTopic(phrase)) {
-            debug(`[Mining] Skipping overly broad mined topic "${phrase}"`);
+            // Retired on arrival: keep the record so the like stays attributed,
+            // but out of core/queue/liked seeds.
+            const prior = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
+            if (!prior) {
+                const t = { phrase, weight: TOPIC_RETIRE.weight, addedAt: Date.now(), src: _lastContextVariant, origin: "like-mined" };
+                markTopicRetired(t);
+                state.topics.push(t);
+                added++;
+            }
+            const stored = prior ? prior.phrase : phrase;
+            acceptedLabels.push(stored);
+            acceptedTiers[stored] = raw.tier === "A" ? "A" : "B";
+            acceptedClasses[stored] = "side";
+            debug(`[Mining] Retired overly broad mined topic "${phrase}" on arrival`);
             return;
         }
         // Missing tier defaults to B (lowest evidence band), never A.
