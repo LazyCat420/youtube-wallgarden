@@ -91,87 +91,183 @@ console.log("Running Broad Topic Purge Tests...\n");
   console.log("✅ isTooBroadTopic classifies broad vs paired specific topics");
 }
 
-// 2. TOPIC_PURGE_VERSION = 3 purges mined/brainstorm broad topics, evicts pool
-//    videos, clears likedTopics/queue, logs evidence, and spares hand-added + burns.
-{
-  const { get, state, store } = boot();
-  const key = get("getProfileKey");
-  store.set(key("topic_purge_version"), "2"); // simulate already-migrated v2 profile
+// Retirement fixture: imp/play live in state.topicSignals[phrase].c[client].
+const sig = (imp, play = 0) => ({ t: now, c: { cA: { imp, play } }, f: {} });
+const likeOn = (state, id, phrase) => {
+  state.ratingStates[id] = { r: 5, t: now, v: { id, title: phrase, discoveryTopic: phrase } };
+};
+function fixture() {
+  const b = boot();
+  const { state } = b;
   state.topics = [
-    { phrase: "music video", weight: 10, origin: "like-mined", role: "core", addedAt: now },
-    { phrase: "110 minute video", weight: 10, origin: "like-mined", role: "core", addedAt: now },
-    { phrase: "pop music", weight: 6, origin: "brainstorm", role: "adjacent", addedAt: now },
-    { phrase: "gardening", weight: 10, origin: "like-mined", role: "core", addedAt: now },
-    { phrase: "hip hop", weight: 8, origin: "hand", role: "core", addedAt: now }, // user hand-add spared
-    { phrase: "drama", weight: -10, addedAt: now },                              // burn spared
-    { phrase: "70's music videos", weight: 8, origin: "brainstorm", role: "adjacent", addedAt: now },
+    { phrase: "pottery making", weight: 10, origin: "like-mined", role: "core", bornRole: "core", addedAt: now },
+    { phrase: "skit comedy", weight: 10, origin: "like-mined", role: "core", addedAt: now },
+    { phrase: "music video", weight: 8, origin: "like-mined", role: "core", addedAt: now },
+    { phrase: "hip hop", weight: 8, origin: "hand", role: "core", addedAt: now },
+    { phrase: "drama", weight: -10, addedAt: now },
+    { phrase: "pop music", weight: 6, origin: "like-mined", role: "core", addedAt: now },
     { phrase: "raku kiln reduction", weight: 12, origin: "like-mined", role: "core", addedAt: now },
   ];
-  state.likedTopics = ["music video", "hip hop", "raku kiln reduction"];
-  state.smartFeedTopicsQueue = ["music video", "pop music", "hip hop", "70's music videos"];
+  state.topicSignals = {
+    "pottery making": sig(12, 0),
+    "skit comedy": sig(3, 5),
+    "music video": sig(20, 0),
+    "hip hop": sig(20, 0),
+    "drama": sig(20, 0),
+    "pop music": sig(4, 0),
+    "raku kiln reduction": sig(20, 0),
+  };
+  likeOn(state, "L1", "music video");
+  state.likedTopics = ["music video", "pottery making", "hip hop", "raku kiln reduction"];
+  state.smartFeedTopicsQueue = ["pottery making", "music video", "hip hop", "70's music videos"];
   state.smartFeedSuggestionPool = [
-    { id: "v1", _topic: "music video", title: "random mv" },
+    { id: "v1", _topic: "pottery making", title: "wheel throwing" },
     { id: "v2", _topic: "pop music", title: "random pop" },
-    { id: "v3", _topic: "hip hop", title: "user hand-added hh" },
-    { id: "v4", _topic: "70's music videos", title: "1976 disco clip" },
   ];
+  return b;
+}
+const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]));
 
-  // Dry-run does not mutate state.
-  const dry = plain(get("purgeBroadTopics")(true));
-  assert.strictEqual(dry.dropped.length, 4, "dry-run detects 4 broad topics");
-  assert.strictEqual(state.topics.length, 8, "dry-run leaves state.topics intact");
+// 2. Decision order: retire only the unengaged gate-failing topic; spare the rest with reasons.
+{
+  const { get, state } = fixture();
+  const isBroad = get("isTooBroadTopic");
+  ["pottery making", "skit comedy", "music video", "hip hop", "drama", "pop music"]
+    .forEach(p => assert.strictEqual(isBroad(p), true, `fixture "${p}" must fail the gate`));
+  assert.strictEqual(isBroad("raku kiln reduction"), false);
 
-  get("purgeUnearnedTopics")();
-  const remaining = state.topics.map(t => t.phrase);
-  assert.deepStrictEqual(remaining, ["hip hop", "drama", "70's music videos", "raku kiln reduction"]);
-  assert.deepStrictEqual(plain(state.likedTopics), ["hip hop", "raku kiln reduction"]);
-  assert.deepStrictEqual(plain(state.smartFeedTopicsQueue), ["hip hop", "70's music videos"]);
-  assert.deepStrictEqual(state.smartFeedSuggestionPool.map(v => v.id), ["v3", "v4"]);
-  const log = JSON.parse(store.get(key("topic_purge_log")));
-  assert.strictEqual(log.version, 3);
-  assert.strictEqual(log.droppedBroad.length, 4);
-  assert.strictEqual(log.evictedPool, 2);
-  console.log("✅ v3 purge removes mined/generated broad topics, evicts pool, spares hand/burns");
+  const before = state.topics.length;
+  const res = plain(get("retireBroadTopics")({}));
+  assert.strictEqual(res.dryRun, false);
+  assert.strictEqual(res.before, before);
+  assert.strictEqual(res.after, before);
+  assert.strictEqual(state.topics.length, before, "retirement never shortens state.topics");
+  assert.deepStrictEqual(res.retired, [{ phrase: "pottery making", reason: "broad-retired" }]);
+
+  const spared = byPhrase(res.spared);
+  assert.strictEqual(spared["skit comedy"], "played");
+  assert.strictEqual(spared["music video"], "liked");
+  assert.strictEqual(spared["hip hop"], "hand");
+  assert.strictEqual(spared["drama"], "neg-weight");
+  assert.strictEqual(spared["pop music"], "undecided");
+  assert.strictEqual(spared["raku kiln reduction"], "gate-pass");
+
+  const t = state.topics.find(x => x.phrase === "pottery making");
+  assert.ok(t, "retired topic still present");
+  assert.ok(typeof t.retiredAt === "number" && t.retiredAt > 0, "retiredAt set");
+  assert.strictEqual(t.retiredBy, "broad-v4");
+  assert.strictEqual(t.role, "adjacent");
+  assert.strictEqual(t.bornRole, "adjacent");
+  assert.ok(t.weight <= 6, "weight capped at 6");
+
+  for (const p of ["skit comedy", "music video", "hip hop", "drama", "pop music", "raku kiln reduction"]) {
+    const x = state.topics.find(y => y.phrase === p);
+    assert.ok(x, `${p} kept`);
+    assert.strictEqual(x.retiredAt, undefined, `${p} not marked`);
+  }
+  assert.strictEqual(state.topics.find(x => x.phrase === "raku kiln reduction").role, "core");
+  assert.strictEqual(state.topics.find(x => x.phrase === "skit comedy").role, "core");
+  console.log("✅ retireBroadTopics retires unengaged broad topics and spares played/liked/hand/burn/undecided/specific");
 }
 
-// 3. applyMinedTopics & composeTopicQueue reject non-hand broad topics.
+// 3. dryRun reports the same retirements and mutates nothing.
+{
+  const { get, state } = fixture();
+  const snap = plain(state.topics);
+  const dry = plain(get("retireBroadTopics")({ dryRun: true }));
+  assert.strictEqual(dry.dryRun, true);
+  assert.deepStrictEqual(plain(state.topics), snap, "dry run leaves state.topics untouched");
+  const real = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(dry.retired, real.retired, "dry run predicts the real retirement list");
+  // Backwards-compatible alias.
+  const { get: get2, state: state2 } = fixture();
+  const snap2 = plain(state2.topics);
+  const alias = plain(get2("window").wgPurgeBroadTopics(true));
+  assert.deepStrictEqual(alias.retired, dry.retired);
+  assert.deepStrictEqual(plain(state2.topics), snap2);
+  console.log("✅ dryRun predicts retirements without mutating; wgPurgeBroadTopics alias kept");
+}
+
+// 4. Idempotence: a second run changes nothing and retires nothing new.
+{
+  const { get, state } = fixture();
+  get("retireBroadTopics")({});
+  const snap = plain(state.topics);
+  const second = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(second.retired, [], "second run retires nothing new");
+  assert.deepStrictEqual(plain(state.topics), snap, "second run leaves state identical");
+  console.log("✅ retireBroadTopics is idempotent");
+}
+
+// 5. Liked labels, the topic queue, and the suggestion pool are never touched.
+{
+  const { get, state } = fixture();
+  const liked = JSON.stringify(state.likedTopics);
+  const queue = JSON.stringify(state.smartFeedTopicsQueue);
+  const pool = JSON.stringify(state.smartFeedSuggestionPool);
+  const res = plain(get("retireBroadTopics")({}));
+  assert.ok(res.retired.length > 0, "the run actually retired something");
+  assert.strictEqual(JSON.stringify(state.likedTopics), liked, "likedTopics byte-identical");
+  assert.strictEqual(JSON.stringify(state.smartFeedTopicsQueue), queue, "queue byte-identical");
+  assert.strictEqual(JSON.stringify(state.smartFeedSuggestionPool), pool, "suggestion pool byte-identical");
+  console.log("✅ retirement preserves likedTopics, queue, and suggestion pool");
+}
+
+// 6. topicRole honours retiredAt; promoteTopicRole un-retires.
+{
+  const { get, state } = boot();
+  const topicRole = get("topicRole");
+  assert.strictEqual(topicRole({ phrase: "hip hop", role: "core", bornRole: "core", retiredAt: 1 }, {}), "adjacent");
+  state.topics = [{
+    phrase: "pottery making", weight: 6, origin: "like-mined", role: "adjacent", bornRole: "adjacent",
+    retiredAt: now, retiredBy: "broad-v4", addedAt: now,
+  }];
+  assert.strictEqual(get("promoteTopicRole")("pottery making", "play"), true);
+  const t = state.topics[0];
+  assert.strictEqual(t.role, "core");
+  assert.ok(!("retiredAt" in t), "retiredAt cleared");
+  assert.ok(!("retiredBy" in t), "retiredBy cleared");
+  assert.strictEqual(topicRole(t, {}), "core");
+  console.log("✅ topicRole demotes retired topics; promoteTopicRole un-retires");
+}
+
+// 7. purgeUnearnedTopics v4 logs retiredBroad once; a second call is a no-op.
+{
+  const { get, state, store } = fixture();
+  const key = get("getProfileKey");
+  const n = state.topics.length;
+  get("purgeUnearnedTopics")();
+  assert.strictEqual(Number(JSON.parse(store.get(key("topic_purge_version")))), 4);
+  const log = JSON.parse(store.get(key("topic_purge_log")));
+  assert.strictEqual(log.version, 4);
+  assert.ok(Array.isArray(log.retiredBroad), "log records retiredBroad");
+  assert.ok(log.retiredBroad.map(x => (typeof x === "string" ? x : x.phrase)).includes("pottery making"));
+  assert.strictEqual(state.topics.length, n, "v4 migration keeps every topic");
+  assert.ok(state.topics.find(t => t.phrase === "pottery making").retiredAt);
+
+  const snapTopics = plain(state.topics);
+  const snapLog = store.get(key("topic_purge_log"));
+  get("purgeUnearnedTopics")();
+  assert.deepStrictEqual(plain(state.topics), snapTopics, "second purge run is a no-op");
+  assert.strictEqual(store.get(key("topic_purge_log")), snapLog, "log not rewritten");
+  console.log("✅ purgeUnearnedTopics v4 logs retiredBroad and runs once");
+}
+
+// 8. applyMinedTopics still rejects broad mined topics at intake.
 {
   const { get, state } = boot();
   state.ratingStates = { x1: { r: 5, t: now, v: { id: "x1", title: "1977 Funk Music Video Live" } } };
   state.topics = [
-    { phrase: "music video", weight: 10, origin: "legacy", role: "core", addedAt: now },
-    { phrase: "hip hop", weight: 10, origin: "hand", role: "core", addedAt: now },
     { phrase: "70's music videos", weight: 8, origin: "like-mined", role: "core", addedAt: now },
   ];
   get("applyMinedTopics")("x1", [
-    { topic: "music video", tier: "A" },
     { topic: "110 minute video", tier: "A" },
     { topic: "70s funk live session", tier: "A" },
   ]);
   assert.ok(!state.topics.some(t => t.phrase === "110 minute video"), "broad mined topic skipped");
   assert.ok(state.topics.some(t => t.phrase === "70s funk live session"), "specific mined topic accepted");
   assert.ok(state.minedVideos.x1, "minedVideos marker still stamped");
-
-  const q = plain(get("composeTopicQueue")(state.topics, 10));
-  assert.ok(!q.includes("music video"), "composeTopicQueue excludes non-hand broad topic");
-  assert.ok(q.includes("hip hop"), "composeTopicQueue keeps hand-added topic");
-  assert.ok(q.includes("70's music videos"), "composeTopicQueue keeps era-paired topic");
-  console.log("✅ applyMinedTopics and composeTopicQueue block non-hand broad topics");
-}
-
-// 4. resetDiscoveryFeed skips non-hand broad mined topics and composes queue via composeTopicQueue.
-{
-  const { get, state } = boot();
-  state.ratingStates = { r1: { r: 5, t: now, v: { id: "r1", title: "Title" } } };
-  state.minedVideos = { r1: { t: now, topics: ["music video", "raku kiln reduction"] } };
-  state.topics = [
-    { phrase: "music video", weight: 12, origin: "like-mined", role: "core", addedAt: now },
-    { phrase: "raku kiln reduction", weight: 12, origin: "like-mined", role: "core", addedAt: now },
-  ];
-  get("resetDiscoveryFeed")({ keepLikes: true });
-  assert.ok(!state.topics.some(t => t.phrase === "music video"), "reset drops broad earned topic");
-  assert.ok(state.topics.some(t => t.phrase === "raku kiln reduction"), "reset keeps specific earned topic");
-  console.log("✅ resetDiscoveryFeed drops non-hand broad topics");
+  console.log("✅ applyMinedTopics blocks broad mined topics at intake");
 }
 
 console.log("\nAll broad topic purge tests passed.");

@@ -251,4 +251,19 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ queue enforces 1/cluster at scale and spaces distinctive stems");
 }
 
+// Retired topics are never composed while a live adjacent topic is available.
+{
+  const { get, state } = fresh();
+  state.topics = [
+    topic("retired thing", { role: "core", bornRole: "core", weight: 12, retiredAt: now, retiredBy: "broad-v4" }),
+    topic("live adjacent thing", { role: "adjacent", weight: 5 }),
+  ];
+  for (let trial = 0; trial < 50; trial++) {
+    const q = plain(get("composeTopicQueue")(state.topics, 1));
+    assert.ok(!q.includes("retired thing"), "retired topic never selected over a live adjacent topic");
+    assert.ok(q.includes("live adjacent thing"), "live adjacent topic fills the slot");
+  }
+  console.log("✅ composeTopicQueue skips retired topics when a live adjacent topic exists");
+}
+
 console.log("\nAll topic queue tests passed.");
