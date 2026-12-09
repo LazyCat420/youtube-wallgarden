@@ -781,7 +781,8 @@ function composeTopicQueue(topics, n) {
         const retiredOnly = (topics || []).filter(t => t && t.retiredAt && t.weight > 0 &&
             !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts));
         return getWeightedRandomTopics(retiredOnly, () => 1)
-            .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)));
+            .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)))
+            .filter(p => !isBurned(p));
     }
 
     const byRole = { core: [], adjacent: [], explore: [] };
