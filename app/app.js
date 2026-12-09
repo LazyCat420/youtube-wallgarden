@@ -794,13 +794,14 @@ function composeTopicQueue(topics, n) {
         const out = [];
         const seen = new Set();
         const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); probeLog[k] = now; } };
-        const off = getWeightedRandomTopics(pool.filter(offCooldown), () => 1);
+        const off = probeDue ? getWeightedRandomTopics(pool.filter(offCooldown), () => 1) : [];
         for (const p of off) {
             if (out.length >= size) break;
             add(p);
         }
         if (!out.length && pool.length) {
-            // Last resort: the single label whose cooldown expired longest ago.
+            // Not due, or every label is cooling down: exactly one last resort,
+            // chosen as the label whose cooldown expired longest ago.
             const oldest = pool.slice().sort((a, b) =>
                 (probeLog[normalizeTopic(a.phrase)] || 0) - (probeLog[normalizeTopic(b.phrase)] || 0))[0];
             if (oldest) add(oldest.phrase);
@@ -3160,9 +3161,10 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
             rec.lastPlayAt = rec.t;
             // Evidence always lifts the probe cooldown, retired or merely gated.
             if (state.topicProbeLog) delete state.topicProbeLog[phrase];
-            // A play is evidence: it revokes a retirement on the same label.
+            // A play is evidence: it revokes a retirement on the same label,
+            // whether that retirement is active or already expired.
             const tr = (state.topics || []).find(x => x && x.retiredAt && normalizeTopic(x.phrase) === phrase);
-            if (tr && isTopicRetired(tr, rec.t)) {
+            if (tr) {
                 delete tr.retiredAt; delete tr.retiredUntil; delete tr.retiredBy; delete tr.retiredExpiredAt;
                 if (!tr.earnedAt) tr.earnedAt = rec.t;
                 saveTopics();
