@@ -434,6 +434,30 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   console.log("✅ a play revokes a retirement");
 }
 
+// A legacy retirement (no retiredUntil) still expires instead of lasting forever.
+{
+  const { get, state } = boot();
+  const isRet = get("isTopicRetired");
+  const legacy = gen("live jazz performance", { retiredAt: now - 40 * 86400e3, retiredBy: "broad-v4" });
+  assert.strictEqual(isRet(legacy), false, "40-day-old retirement without retiredUntil has lapsed");
+  const fresh = gen("trap music video", { retiredAt: now - 86400e3, retiredBy: "broad-v4" });
+  assert.strictEqual(isRet(fresh), true, "a 1-day-old legacy retirement still holds");
+  state.topics = [legacy];
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["live jazz performance"], "legacy label is eligible again");
+  console.log("✅ a retirement without retiredUntil expires from retiredAt");
+}
+
+// A play clears the probe cooldown even when the label was never retired.
+{
+  const { get, state } = boot();
+  state.topics = [gen("shoegaze", { role: "adjacent", weight: 6 })];
+  state.topicProbeLog = { shoegaze: now };
+  get("recordTopicSignal")("shoegaze", "play", "vid-2");
+  assert.ok(!(state.topicProbeLog || {}).shoegaze, "probe stamp cleared on play");
+  assert.ok(!state.topics[0].retiredAt, "gated label was never retired");
+  console.log("✅ a play clears a gated label's probe cooldown");
+}
+
 // An expired retirement gets a grace window before the sweep can retire it again.
 {
   const { get, state } = boot();

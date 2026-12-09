@@ -2619,7 +2619,11 @@ const TOPIC_RETIRE = { minImpressions: 8, likeFloor: 0.25, weight: 6, retireTtlM
 
 /** Retired and not yet expired: a retirement lapses after retireTtlMs. */
 function isTopicRetired(t, now) {
-    return !!(t && t.retiredAt) && (!t.retiredUntil || t.retiredUntil > (now || Date.now()));
+    if (!t || !t.retiredAt) return false;
+    // Records retired before TTLs existed carry no retiredUntil; expire them
+    // from retiredAt so a legacy retirement is not permanent.
+    const until = t.retiredUntil || (t.retiredAt + TOPIC_RETIRE.retireTtlMs);
+    return until > (now || Date.now());
 }
 
 /** Impression and play totals for a topic from the signal ledger. */
@@ -3152,12 +3156,13 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
         // PROVEN-by-play expires (see isProvenTopic); keep the play clock.
         if (kind === "play") {
             rec.lastPlayAt = rec.t;
+            // Evidence always lifts the probe cooldown, retired or merely gated.
+            if (state.topicProbeLog) delete state.topicProbeLog[phrase];
             // A play is evidence: it revokes a retirement on the same label.
             const tr = (state.topics || []).find(x => x && x.retiredAt && normalizeTopic(x.phrase) === phrase);
             if (tr && isTopicRetired(tr, rec.t)) {
                 delete tr.retiredAt; delete tr.retiredUntil; delete tr.retiredBy;
                 if (!tr.earnedAt) tr.earnedAt = rec.t;
-                if (state.topicProbeLog) delete state.topicProbeLog[phrase];
                 saveTopics();
             }
         }
