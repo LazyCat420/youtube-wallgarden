@@ -806,6 +806,7 @@ function composeTopicQueue(topics, n) {
                 (probeLog[normalizeTopic(a.phrase)] || 0) - (probeLog[normalizeTopic(b.phrase)] || 0))[0];
             if (oldest) add(oldest.phrase);
         }
+        if (out.length) saveTopicProbeLog();
         return out.slice(0, size);
     }
 
@@ -1095,7 +1096,7 @@ function composeTopicQueue(topics, n) {
             if (at !== -1) out[at] = probe;
             else if (out.length < size) out.push(probe);
             else placed = false;
-            if (placed) probeLog[normalizeTopic(probe)] = now;
+            if (placed) { probeLog[normalizeTopic(probe)] = now; saveTopicProbeLog(); }
         }
     }
     debug(`[Topics] composed queue of ${out.length}: core ${picked.core.length}, adjacent ${picked.adjacent.length}, explore ${picked.explore.length} (explore share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? ", adapted" : ""}; cluster cap ${capQ})`);
@@ -2251,6 +2252,13 @@ function loadState() {
     // Channel-quality layer: daily explore drip stamp, liked-channel supply
     // cache, subscriber/verified stats (see buildChannelQuality / B4 / B5).
     state.exploreDripAt = Number(getStoredItem("explore_drip_at") || 0) || 0;
+    // Probe cooldowns are per label and must survive a reload: a transient map
+    // would reset every cooldown on refresh and re-probe dead labels at once.
+    try {
+        state.topicProbeLog = JSON.parse(getStoredItem("topic_probe_log") || "{}");
+        if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
+    } catch (e) { state.topicProbeLog = {}; }
+    state.topicProbeSeq = Number(getStoredItem("topic_probe_seq") || 0) || 0;
     try {
         state.likedChannelSupplyAt = JSON.parse(getStoredItem("liked_channel_supply_at") || "{}");
     } catch (e) { state.likedChannelSupplyAt = null; }
@@ -3160,7 +3168,7 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
         if (kind === "play") {
             rec.lastPlayAt = rec.t;
             // Evidence always lifts the probe cooldown, retired or merely gated.
-            if (state.topicProbeLog) delete state.topicProbeLog[phrase];
+            if (state.topicProbeLog && state.topicProbeLog[phrase]) { delete state.topicProbeLog[phrase]; saveTopicProbeLog(); }
             // A play is evidence: it revokes a retirement on the same label,
             // whether that retirement is active or already expired.
             const tr = (state.topics || []).find(x => x && x.retiredAt && normalizeTopic(x.phrase) === phrase);
@@ -3302,6 +3310,10 @@ async function flushAgentQueue(force) {
 }
 
 function saveTopics()         { persistField("topics", state.topics); }
+function saveTopicProbeLog()  {
+    persistField("topic_probe_log", state.topicProbeLog || {});
+    persistField("topic_probe_seq", state.topicProbeSeq || 0);
+}
 function saveLikedTopics()    { persistField("liked_topics", state.likedTopics); }
 function saveMinedVideos()    { persistField("mined_videos", state.minedVideos); schedulePushRemoteState(); }
 function saveTasteProfile()   { persistField("taste_profile", state.tasteProfile); schedulePushRemoteState(); }
