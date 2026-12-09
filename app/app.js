@@ -775,6 +775,9 @@ function composeTopicQueue(topics, n) {
     // Probe cadence: every probeEvery-th slate drafts one retired or gated-but-
     // unearned label, so a guess the gate shut out can still earn a play.
     state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
+    // Persist the counter with every composition: a reload between probes must
+    // not forget how many slates have gone by since the last one.
+    try { persistField("topic_probe_seq", state.topicProbeSeq); } catch (e) { /* storage full */ }
     const probeDue = (state.topicProbeSeq % TOPIC_RETIRE.probeEvery) === 0;
     const eligible = (topics || []).filter(t => t && t.weight > 0 && !isTopicRetired(t, now) &&
         !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
