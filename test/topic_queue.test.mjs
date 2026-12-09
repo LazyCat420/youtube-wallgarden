@@ -343,18 +343,20 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ probe never duplicates a phrase nor exceeds the slate size");
 }
 
-// Only retired records: the queue still returns a full slate of distinct phrases.
+// Only retired records: the queue yields a full slate, then honours the cooldown.
 {
   const { get, state } = fresh();
   state.topics = ["pottery making", "hip hop", "pop music", "trap music", "music video"].map(p =>
     topic(p, { weight: 6, retiredAt: now, retiredUntil: now + DAY, retiredBy: "broad-v4" }));
   state.topicProbeSeq = 0;
-  for (let trial = 0; trial < 8; trial++) {
-    const q = plain(get("composeTopicQueue")(state.topics, 5));
-    assert.strictEqual(q.length, 5);
-    assert.strictEqual(new Set(q).size, 5);
-  }
-  console.log("✅ retired-only pool still yields a full distinct slate");
+  state.topicProbeLog = {};
+  const first = plain(get("composeTopicQueue")(state.topics, 5));
+  assert.strictEqual(first.length, 5);
+  assert.strictEqual(new Set(first).size, 5);
+  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 1, "all cooling down: one last resort");
+  for (const k of Object.keys(state.topicProbeLog)) state.topicProbeLog[k] = now - 8 * DAY;
+  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 5, "cooldown elapsed: full slate again");
+  console.log("✅ retired-only pool yields a full slate, then respects the cooldown");
 }
 
 // Per-label probe cooldown: a probed label rests; another gated label still probes.
@@ -392,9 +394,11 @@ console.log("Running Topic Queue Tests...\n");
   const a = plain(get("composeTopicQueue")(state.topics, 5));
   assert.strictEqual(a.length, 3);
   assert.strictEqual(new Set(a).size, 3);
+  assert.strictEqual(Object.keys(state.topicProbeLog).length, 3, "every drafted label is stamped");
   const b = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.ok(b.length > 0, "second consecutive composition is non-empty too");
-  console.log("✅ gated-only pool never yields an empty slate");
+  assert.strictEqual(b.length, 1, "all labels cooling down: exactly one last-resort label");
+  assert.ok(a.includes(b[0]), "the last-resort label is one already drafted");
+  console.log("✅ gated-only pool honours the cooldown and never yields an empty slate");
 }
 
 console.log("\nAll topic queue tests passed.");

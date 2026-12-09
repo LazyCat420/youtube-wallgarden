@@ -781,8 +781,10 @@ function composeTopicQueue(topics, n) {
         (t.origin === "hand" || !isTooBroadTopic(t.phrase) ||
          isBroadTopicEarned(t.phrase, likeCounts, t)));
     if (!eligible.length) {
-        // Nothing live left: retired and gated labels are the last resort. The
-        // probe cadence and per-label cooldown still apply here.
+        // Nothing live left: retired and gated labels are drafted here, and the
+        // cadence still governs. Only off-cooldown labels fill the slate; when
+        // every label is cooling down, exactly one (the least recently probed)
+        // is served so the feed never dies outright.
         if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
         const probeLog = state.topicProbeLog;
         const pool = (topics || []).filter(t => t && t.weight > 0 &&
@@ -791,17 +793,17 @@ function composeTopicQueue(topics, n) {
         const offCooldown = t => now - (probeLog[normalizeTopic(t.phrase)] || 0) >= TOPIC_RETIRE.probeCooldownMs;
         const out = [];
         const seen = new Set();
-        const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); } };
-        const off = pool.filter(offCooldown);
-        if (probeDue && off.length) {
-            const probe = getWeightedRandomTopics(off, () => 1)[0];
-            if (probe) { add(probe); probeLog[normalizeTopic(probe)] = now; }
+        const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); probeLog[k] = now; } };
+        const off = getWeightedRandomTopics(pool.filter(offCooldown), () => 1);
+        for (const p of off) {
+            if (out.length >= size) break;
+            add(p);
         }
-        for (const list of [off, pool.filter(t => !offCooldown(t))]) {
-            for (const p of getWeightedRandomTopics(list, () => 1)) {
-                if (out.length >= size) break;
-                add(p);
-            }
+        if (!out.length && pool.length) {
+            // Last resort: the single label whose cooldown expired longest ago.
+            const oldest = pool.slice().sort((a, b) =>
+                (probeLog[normalizeTopic(a.phrase)] || 0) - (probeLog[normalizeTopic(b.phrase)] || 0))[0];
+            if (oldest) add(oldest.phrase);
         }
         return out.slice(0, size);
     }
@@ -3161,7 +3163,7 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
             // A play is evidence: it revokes a retirement on the same label.
             const tr = (state.topics || []).find(x => x && x.retiredAt && normalizeTopic(x.phrase) === phrase);
             if (tr && isTopicRetired(tr, rec.t)) {
-                delete tr.retiredAt; delete tr.retiredUntil; delete tr.retiredBy;
+                delete tr.retiredAt; delete tr.retiredUntil; delete tr.retiredBy; delete tr.retiredExpiredAt;
                 if (!tr.earnedAt) tr.earnedAt = rec.t;
                 saveTopics();
             }
