@@ -293,4 +293,38 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   console.log("✅ applyMinedTopics leaves an earned broad topic live");
 }
 
+// 10. Un-retiring at intake uses the same earned predicate the queue uses:
+// open-only and second-liked-video evidence must leave the topic queue-eligible.
+{
+  const { get, state } = boot();
+  state.ratingStates = { x1: { r: 5, t: now, v: { id: "x1", title: "Funk Compilation" } } };
+  state.topicSignals = { "funk mix": { t: now, c: { b1: { imp: 3, open: 1 } } } };
+  state.topics = [
+    { phrase: "funk mix", weight: 6, origin: "like-mined", role: "adjacent", bornRole: "adjacent", addedAt: now, retiredAt: now, retiredBy: "broad-v4" },
+  ];
+  get("applyMinedTopics")("x1", [{ topic: "funk mix", tier: "A" }]);
+  const t = state.topics.find(x => x.phrase === "funk mix");
+  assert.ok(!t.retiredAt, "open-only evidence un-retires at intake");
+  assert.ok(t.earnedAt, "intake stamps earnedAt so the queue agrees");
+  assert.ok(get("composeTopicQueue")(state.topics, 1).includes("funk mix"), "un-retired topic is queue-eligible");
+  console.log("✅ open-only evidence un-retires a broad topic and the queue agrees");
+}
+
+{
+  const { get, state } = boot();
+  state.ratingStates = {
+    x0: { r: 5, t: now, v: { id: "x0", title: "Funk Compilation" } },
+    x1: { r: 5, t: now, v: { id: "x1", title: "Funk Compilation II" } },
+  };
+  state.minedVideos = { x0: { topics: ["funk mix"], title: "Funk Compilation" } };
+  state.topics = [
+    { phrase: "funk mix", weight: 6, origin: "like-mined", role: "adjacent", bornRole: "adjacent", addedAt: now, retiredAt: now, retiredBy: "broad-v4" },
+  ];
+  get("applyMinedTopics")("x1", [{ topic: "funk mix", tier: "A" }]);
+  const t = state.topics.find(x => x.phrase === "funk mix");
+  assert.ok(!t.retiredAt, "a second liked video un-retires at intake");
+  assert.ok(get("composeTopicQueue")(state.topics, 1).includes("funk mix"), "queue accepts it on the same evidence");
+  console.log("✅ second-liked-video evidence un-retires a broad topic and the queue agrees");
+}
+
 console.log("\nAll broad topic purge tests passed.");

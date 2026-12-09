@@ -255,7 +255,7 @@ const QUEUE_COMPOSE = {
 function isBroadTopicEarned(phrase, likeCounts, t) {
     const k = normalizeTopic(phrase);
     if (!k) return false;
-    if (t && t.graduatedAt) return true;
+    if (t && (t.graduatedAt || t.earnedAt)) return true;
     if (topicSignalTotal(k, "play") > 0) return true;
     return ((likeCounts && likeCounts[k]) || 0) >= TOPIC_RETIRE.likeFloor;
 }
@@ -11020,9 +11020,16 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         // appearing under a second liked video, is not retired on arrival.
         const earnedNow = topicSignalTotal(phrase, "play") > 0 || topicSignalTotal(phrase, "open") > 0 ||
             (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2;
+        let intakeEarned = false;
         if (!existingHand && earnedNow) {
             const prior = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
-            if (prior && prior.retiredAt) { delete prior.retiredAt; delete prior.retiredBy; }
+            // The queue's earned predicate is the single source of truth; record
+            // the intake evidence on the record so both paths agree.
+            if (prior) {
+                if (prior.retiredAt) { delete prior.retiredAt; delete prior.retiredBy; }
+                if (!prior.earnedAt) prior.earnedAt = Date.now();
+            }
+            intakeEarned = true;
         }
         if (!existingHand && !earnedNow && isTooBroadTopic(phrase)) {
             // Retired on arrival: keep the record so the like stays attributed,
@@ -11093,6 +11100,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
             // src = which prompt shape produced it (A/B scoring); origin = where
             // the topic came from (role/weight logic). Two different questions.
             state.topics.push({ phrase, weight, addedAt: Date.now(), src: _lastContextVariant, origin: "like-mined",
+                ...(intakeEarned && isTooBroadTopic(phrase) ? { earnedAt: Date.now() } : {}),
                 role: primary ? "core" : "adjacent", bornRole: primary ? "core" : "adjacent" });
             added++;
         } else if (existing.weight > 0) {
