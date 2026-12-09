@@ -255,12 +255,12 @@ console.log("Running Topic Queue Tests...\n");
 {
   const { get, state } = fresh();
   state.topics = [
-    topic("retired thing", { role: "core", bornRole: "core", weight: 12, retiredAt: now, retiredBy: "broad-v4" }),
+    topic("pottery making", { role: "core", bornRole: "core", weight: 12, retiredAt: now, retiredBy: "broad-v4" }),
     topic("live adjacent thing", { role: "adjacent", weight: 5 }),
   ];
   for (let trial = 0; trial < 50; trial++) {
     const q = plain(get("composeTopicQueue")(state.topics, 1));
-    assert.ok(!q.includes("retired thing"), "retired topic never selected over a live adjacent topic");
+    assert.ok(!q.includes("pottery making"), "retired topic never selected over a live adjacent topic");
     assert.ok(q.includes("live adjacent thing"), "live adjacent topic fills the slot");
   }
   console.log("✅ composeTopicQueue skips retired topics when a live adjacent topic exists");
@@ -270,10 +270,11 @@ console.log("Running Topic Queue Tests...\n");
 {
   const { get, state } = fresh();
   state.topics = [
-    topic("retired thing", { role: "adjacent", bornRole: "adjacent", weight: 6, retiredAt: now, retiredBy: "broad-v4" }),
+    topic("pottery making", { role: "adjacent", bornRole: "adjacent", weight: 6, retiredAt: now, retiredBy: "broad-v4" }),
   ];
+  assert.strictEqual(get("isTooBroadTopic")("pottery making"), true, "fixture really fails the gate");
   const q = plain(get("composeTopicQueue")(state.topics, 1));
-  assert.deepStrictEqual(q, ["retired thing"], "retired topic reachable when no live candidate exists");
+  assert.deepStrictEqual(q, ["pottery making"], "retired topic reachable when no live candidate exists");
   console.log("✅ composeTopicQueue falls back to a retired topic when nothing live is left");
 }
 

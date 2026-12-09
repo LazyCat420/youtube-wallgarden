@@ -781,8 +781,7 @@ function composeTopicQueue(topics, n) {
         const retiredOnly = (topics || []).filter(t => t && t.retiredAt && t.weight > 0 &&
             !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts));
         return getWeightedRandomTopics(retiredOnly, () => 1)
-            .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)))
-            .map(t => t.phrase);
+            .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)));
     }
 
     const byRole = { core: [], adjacent: [], explore: [] };
@@ -851,10 +850,7 @@ function composeTopicQueue(topics, n) {
         if (k <= 0 || !list.length) return [];
         const fresh = list.filter(t => !taken.has(normalizeTopic(t.phrase)));
         if (!fresh.length) return [];
-        // A retired label is a last resort: it is only drafted once every live
-        // candidate in the band has already been taken.
-        const live = fresh.filter(t => !t.retiredAt);
-        return getWeightedRandomTopics(live.length ? live : fresh, score).slice(0, k);
+        return getWeightedRandomTopics(fresh, score).slice(0, k);
     };
 
     const taken = new Set();
