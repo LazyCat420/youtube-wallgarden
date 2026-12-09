@@ -258,12 +258,20 @@ console.log("Running Topic Queue Tests...\n");
     topic("pottery making", { role: "core", bornRole: "core", weight: 12, retiredAt: now, retiredBy: "broad-v4" }),
     topic("live adjacent thing", { role: "adjacent", weight: 5 }),
   ];
-  for (let trial = 0; trial < 50; trial++) {
+  const every = get("TOPIC_RETIRE").probeEvery;
+  state.topicProbeSeq = 0;
+  for (let trial = 1; trial <= 48; trial++) {
+    state.topicProbeLog = {}; // isolate the cadence from the per-label cooldown
     const q = plain(get("composeTopicQueue")(state.topics, 1));
-    assert.ok(!q.includes("pottery making"), "retired topic never selected over a live adjacent topic");
-    assert.ok(q.includes("live adjacent thing"), "live adjacent topic fills the slot");
+    assert.strictEqual(q.length, 1);
+    if (trial % every === 0) {
+      assert.deepStrictEqual(q, ["pottery making"], "the probe slot drafts the retired label");
+    } else {
+      assert.ok(!q.includes("pottery making"), "retired topic never selected outside the probe slot");
+      assert.ok(q.includes("live adjacent thing"), "live adjacent topic fills the slot");
+    }
   }
-  console.log("✅ composeTopicQueue skips retired topics when a live adjacent topic exists");
+  console.log("✅ composeTopicQueue skips retired topics except in the probe slot");
 }
 
 // A retired label is still a last resort: with nothing live left, it is drafted.
@@ -289,6 +297,90 @@ console.log("Running Topic Queue Tests...\n");
   assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["hip hop"],
     "a play makes the same phrase a normal candidate");
   console.log("✅ unearned broad phrases stay out of the queue until earned");
+}
+
+// Probe slot: a gated-but-unearned label is drafted exactly once per probeEvery slates.
+{
+  const { get, state } = fresh();
+  const every = get("TOPIC_RETIRE").probeEvery;
+  state.topics = [
+    topic("live core thing", { role: "core", weight: 10, origin: "hand" }),
+    topic("pottery making", { role: "adjacent", bornRole: "adjacent", weight: 6, origin: "brainstorm" }),
+  ];
+  assert.strictEqual(get("broadTopicRule")("pottery making"), "no-specific-token", "fixture is gated");
+  state.topicProbeSeq = 0;
+  for (let round = 0; round < 5; round++) {
+    state.topicProbeLog = {}; // isolate the cadence from the per-label cooldown
+    let hits = 0;
+    for (let i = 0; i < every; i++) {
+      const q = plain(get("composeTopicQueue")(state.topics, 2));
+      assert.ok(q.includes("live core thing"), "the live core topic always fills the rest");
+      if (q.includes("pottery making")) hits += 1;
+      assert.ok(q.length <= 2 && new Set(q).size === q.length);
+    }
+    assert.strictEqual(hits, 1, `round ${round}: exactly one probe per ${every} slates`);
+  }
+  console.log("✅ probe slot drafts a gated unearned label once per probeEvery slates");
+}
+
+// The probe never duplicates a phrase and never exceeds n.
+{
+  const { get, state } = fresh();
+  state.topics = [];
+  for (let i = 0; i < 6; i++) state.topics.push(topic("core " + i, { role: "core" }));
+  for (let i = 0; i < 6; i++) state.topics.push(topic("adj " + i, { role: "adjacent" }));
+  for (let i = 0; i < 6; i++) state.topics.push(topic("exp " + i, { role: "explore" }));
+  state.topics.push(topic("pottery making", { weight: 6, retiredAt: now, retiredUntil: now + DAY, retiredBy: "broad-v4" }));
+  state.topics.push(topic("hip hop", { weight: 6, origin: "brainstorm", role: "adjacent" }));
+  state.topicProbeSeq = 0;
+  for (let trial = 0; trial < 40; trial++) {
+    for (const n of [1, 3, 8, 30]) {
+      const q = plain(get("composeTopicQueue")(state.topics, n));
+      assert.ok(q.length <= n, `size ${q.length} <= ${n}`);
+      assert.strictEqual(new Set(q).size, q.length, "no duplicate phrases");
+    }
+  }
+  console.log("✅ probe never duplicates a phrase nor exceeds the slate size");
+}
+
+// Only retired records: the queue still returns a full slate of distinct phrases.
+{
+  const { get, state } = fresh();
+  state.topics = ["pottery making", "hip hop", "pop music", "trap music", "music video"].map(p =>
+    topic(p, { weight: 6, retiredAt: now, retiredUntil: now + DAY, retiredBy: "broad-v4" }));
+  state.topicProbeSeq = 0;
+  for (let trial = 0; trial < 8; trial++) {
+    const q = plain(get("composeTopicQueue")(state.topics, 5));
+    assert.strictEqual(q.length, 5);
+    assert.strictEqual(new Set(q).size, 5);
+  }
+  console.log("✅ retired-only pool still yields a full distinct slate");
+}
+
+// Per-label probe cooldown: a probed label rests; another gated label still probes.
+{
+  const { get, state } = fresh();
+  const cfg = get("TOPIC_RETIRE");
+  const saved = cfg.probeEvery;
+  cfg.probeEvery = 1;
+  try {
+    state.topics = [
+      topic("live core thing", { role: "core", weight: 10, origin: "hand" }),
+      topic("pottery making", { weight: 6, origin: "brainstorm", role: "adjacent" }),
+    ];
+    state.topicProbeSeq = 0;
+    state.topicProbeLog = {};
+    const runs = [];
+    for (let i = 0; i < 4; i++) {
+      if (i === 1) state.topics.push(topic("hip hop", { weight: 6, origin: "brainstorm", role: "adjacent" }));
+      runs.push(plain(get("composeTopicQueue")(state.topics, 2)));
+    }
+    assert.ok(runs[0].includes("pottery making"), "first composition probes the gated label");
+    runs.slice(1).forEach((q, i) => assert.ok(!q.includes("pottery making"), `composition ${i + 2} respects cooldown`));
+    assert.ok(runs[1].includes("hip hop"), "cooldown is per label: a second gated label still probes");
+    assert.ok(state.topicProbeLog["pottery making"] > 0, "probe stamped");
+  } finally { cfg.probeEvery = saved; }
+  console.log("✅ probe cooldown is per label");
 }
 
 console.log("\nAll topic queue tests passed.");

@@ -342,4 +342,96 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   console.log("✅ second-liked-video evidence un-retires a broad topic and the queue agrees");
 }
 
+const ledger = (imp) => ({ t: now, c: { cA: { imp } }, f: {} });
+const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", role: "adjacent", bornRole: "adjacent", addedAt: now, ...over });
+
+// broadTopicRule names the rule; isTooBroadTopic is exactly "some rule fired".
+{
+  const { get } = boot();
+  const rule = get("broadTopicRule");
+  const isBroad = get("isTooBroadTopic");
+  assert.strictEqual(rule("shoegaze"), "single-token");
+  assert.strictEqual(rule("gardening"), "single-token");
+  assert.strictEqual(rule("pop music"), "no-specific-token");
+  ["shoegaze", "gardening", "pop music", "pottery making", "terpene profiles", "70s music videos"].forEach(p => {
+    assert.strictEqual(isBroad(p), rule(p) !== "", `verdict and rule agree on "${p}"`);
+  });
+  console.log("✅ broadTopicRule names the rule and isTooBroadTopic agrees with it");
+}
+
+// Single-token phrases are spared; a no-specific-token phrase with the same ledger retires.
+{
+  const { get, state } = boot();
+  state.topics = [gen("shoegaze"), gen("pottery making")];
+  state.topicSignals = { "shoegaze": ledger(10), "pottery making": ledger(10) };
+  const res = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(res.spared.find(x => x.phrase === "shoegaze"), { phrase: "shoegaze", reason: "single-token" });
+  assert.ok(res.retired.some(x => x.phrase === "pottery making"), "no-specific-token phrase retired");
+  assert.ok(!state.topics[0].retiredAt && state.topics[1].retiredAt);
+  console.log("✅ single-token phrases are spared, no-specific-token phrases retire");
+}
+
+// fermentation: the qualifier flips the verdict, so the label is spared.
+// The contract's reason order checks single-token first, so a one-word label
+// is reported as "single-token"; it is never retired either way.
+{
+  const { get, state } = boot();
+  assert.strictEqual(get("isTooBroadTopic")("fermentation techniques"), false, "qualifier passes the gate");
+  state.topics = [gen("fermentation")];
+  state.topicSignals = { "fermentation": ledger(10) };
+  const res = plain(get("retireBroadTopics")({}));
+  assert.strictEqual(res.retired.length, 0);
+  const sp = res.spared.find(x => x.phrase === "fermentation");
+  assert.ok(sp && ["single-token", "qualifier-flips"].includes(sp.reason), JSON.stringify(sp));
+  assert.ok(!state.topics[0].retiredAt);
+  console.log("✅ fermentation spared (qualifier flips the gate)");
+}
+
+// Budget: retiring every gate-failing label is blocked unless forced.
+{
+  const { get, state } = boot();
+  const phrases = ["pop music", "pottery making", "hip hop", "trap music", "music video", "podcast interview",
+    "comedy performance", "tech news roundup", "experimental music", "instrumental music", "television series", "streamer clips"];
+  state.topics = phrases.map(p => gen(p));
+  state.topicSignals = Object.fromEntries(phrases.map(p => [p, ledger(10)]));
+  const snap = plain(state.topics);
+  const res = plain(get("retireBroadTopics")());
+  assert.strictEqual(res.blocked, "budget");
+  assert.deepStrictEqual(res.retired, []);
+  assert.strictEqual(res.wouldRetire.length, 12);
+  assert.deepStrictEqual(plain(state.topics), snap, "blocked sweep mutates nothing");
+  const forced = plain(get("retireBroadTopics")({ force: true }));
+  assert.ok(!forced.blocked);
+  assert.strictEqual(forced.retired.length, 12);
+  assert.ok(state.topics.every(t => t.retiredAt));
+  console.log("✅ retire budget blocks a mass sweep; force overrides");
+}
+
+// Retirement lapses at retiredUntil; the record is normal-eligible again.
+{
+  const { get, state } = boot();
+  const t = gen("pottery making", { role: "core", bornRole: "core", origin: "hand" });
+  get("markTopicRetired")(t);
+  assert.ok(t.retiredUntil > Date.now());
+  const isRet = get("isTopicRetired");
+  assert.strictEqual(isRet(t), true);
+  assert.strictEqual(isRet(t, t.retiredUntil + 1), false, "expired after retiredUntil");
+  t.retiredUntil = Date.now() - 1;
+  state.topics = [t];
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["pottery making"], "eligible again");
+  console.log("✅ retirement expires at retiredUntil");
+}
+
+// A play on a retired phrase revokes the retirement.
+{
+  const { get, state } = boot();
+  get("getClientId");
+  state.topics = [gen("pottery making", { retiredAt: now, retiredUntil: now + 86400e3, retiredBy: "broad-v4" })];
+  get("recordTopicSignal")("pottery making", "play", "vid-1");
+  const t = state.topics[0];
+  assert.ok(!t.retiredAt && !t.retiredBy && !t.retiredUntil, "retirement cleared");
+  assert.ok(t.earnedAt, "earnedAt stamped");
+  console.log("✅ a play revokes a retirement");
+}
+
 console.log("\nAll broad topic purge tests passed.");

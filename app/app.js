@@ -265,7 +265,7 @@ function isBroadTopicEarned(phrase, likeCounts, t) {
 /** The role a topic plays. Generated topics never take core; legacy entries derive: proven or weight >= 10 -> core, else adjacent; never explore. */
 function topicRole(t, likeCounts) {
     if (!t) return "adjacent";
-    if (t.retiredAt) return "adjacent";
+    if (isTopicRetired(t)) return "adjacent";
     const role = baseTopicRole(t, likeCounts);
     if (role !== "core") return role;
     // A broad phrase never takes the core band unless it earned one: a play, a
@@ -303,6 +303,7 @@ function promoteTopicRole(phrase, why) {
     t.graduatedAt = Date.now();
     // A play/like is the evidence that un-retires a broad topic.
     delete t.retiredAt;
+    delete t.retiredUntil;
     delete t.retiredBy;
     debug(`[Topics] "${key}" graduated ${before || "legacy"} -> core (${why || "engagement"})`);
     saveTopics();
@@ -771,14 +772,18 @@ function composeTopicQueue(topics, n) {
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
-    const eligible = (topics || []).filter(t => t && t.weight > 0 && !t.retiredAt &&
+    // Probe cadence: every probeEvery-th slate drafts one retired or gated-but-
+    // unearned label, so a guess the gate shut out can still earn a play.
+    state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
+    const probeDue = (state.topicProbeSeq % TOPIC_RETIRE.probeEvery) === 0;
+    const eligible = (topics || []).filter(t => t && t.weight > 0 && !isTopicRetired(t, now) &&
         !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
         (t.origin === "hand" || !isTooBroadTopic(t.phrase) ||
          isBroadTopicEarned(t.phrase, likeCounts, t)));
     if (!eligible.length) {
         // Nothing live left: a retired label is the last resort, never a normal
         // candidate. This is the only path that drafts one.
-        const retiredOnly = (topics || []).filter(t => t && t.retiredAt && t.weight > 0 &&
+        const retiredOnly = (topics || []).filter(t => t && isTopicRetired(t, now) && t.weight > 0 &&
             !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts));
         return getWeightedRandomTopics(retiredOnly, () => 1)
             .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)))
@@ -1046,6 +1051,32 @@ function composeTopicQueue(topics, n) {
                     if (moved) break;
                 }
             }
+        }
+    }
+    if (probeDue && out.length) {
+        const inOut = new Set(out.map(p => normalizeTopic(p)));
+        if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
+        const probeLog = state.topicProbeLog;
+        const probes = (topics || []).filter(t => t && t.weight > 0 &&
+            now - (probeLog[normalizeTopic(t.phrase)] || 0) >= TOPIC_RETIRE.probeCooldownMs &&
+            !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
+            !inOut.has(normalizeTopic(t.phrase)) && !taken.has(normalizeTopic(t.phrase)) &&
+            (isTopicRetired(t, now) ||
+             (broadTopicRule(t.phrase) !== "" && !isBroadTopicEarned(t.phrase, likeCounts, t))));
+        const probe = probes.length ? getWeightedRandomTopics(probes, () => 1)[0] : null;
+        if (probe) {
+            const lastOf = role => {
+                const band = new Set(picked[role]);
+                for (let i = out.length - 1; i >= 0; i--) if (band.has(out[i])) return i;
+                return -1;
+            };
+            let at = lastOf("explore");
+            if (at === -1) at = lastOf("adjacent");
+            let placed = true;
+            if (at !== -1) out[at] = probe;
+            else if (out.length < size) out.push(probe);
+            else placed = false;
+            if (placed) probeLog[normalizeTopic(probe)] = now;
         }
     }
     debug(`[Topics] composed queue of ${out.length}: core ${picked.core.length}, adjacent ${picked.adjacent.length}, explore ${picked.explore.length} (explore share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? ", adapted" : ""}; cluster cap ${capQ})`);
@@ -2568,7 +2599,12 @@ function saveChannels() {
 // and every negative weight (a burn is a decision too).
 // v4 retires (demotes to adjacent, keeps the record) instead of deleting.
 const TOPIC_PURGE_VERSION = 4;
-const TOPIC_RETIRE = { minImpressions: 8, likeFloor: 0.25, weight: 6 };
+const TOPIC_RETIRE = { minImpressions: 8, likeFloor: 0.25, weight: 6, retireTtlMs: 30 * 86400e3, probeEvery: 4, maxRetireShare: 0.10, probeCooldownMs: 7 * 86400e3 };
+
+/** Retired and not yet expired: a retirement lapses after retireTtlMs. */
+function isTopicRetired(t, now) {
+    return !!(t && t.retiredAt) && (!t.retiredUntil || t.retiredUntil > (now || Date.now()));
+}
 
 /** Impression and play totals for a topic from the signal ledger. */
 function topicSignalTotals(phrase) {
@@ -2583,6 +2619,7 @@ function topicSignalTotals(phrase) {
 /** Mark a topic retired in place: adjacent band, weight capped, record kept. */
 function markTopicRetired(t) {
     t.retiredAt = Date.now();
+    t.retiredUntil = t.retiredAt + TOPIC_RETIRE.retireTtlMs;
     t.retiredBy = "broad-v4";
     t.role = "adjacent";
     t.bornRole = "adjacent";
@@ -2697,12 +2734,17 @@ const BROAD_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
  * subcategory, specific term, or era qualifier on an era-bearing domain).
  */
 function isTooBroadTopic(phrase) {
+    return broadTopicRule(phrase) !== "";
+}
+
+/** Which gate rule rejects `phrase`: "single-token", "no-specific-token", or "" (passes). */
+function broadTopicRule(phrase) {
     const norm = normalizeTopic(phrase).replace(/(\d{2})['\u2019]s\b/g, "$1s");
-    if (!norm) return true;
-    if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
-    if (BROAD_CJK_RE.test(norm) && norm.replace(/\s+/g, "").length >= 2) return false;
+    if (!norm) return "single-token";
+    if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return "";
+    if (BROAD_CJK_RE.test(norm) && norm.replace(/\s+/g, "").length >= 2) return "";
     const rawTokens = norm.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-    if (rawTokens.length <= 1) return true;
+    if (rawTokens.length <= 1) return "single-token";
 
     const hasDecade = rawTokens.some(t => BROAD_DECADE_RE.test(t));
     const hasHistYear = rawTokens.some(t => BROAD_HIST_YEAR_RE.test(t));
@@ -2716,12 +2758,12 @@ function isTooBroadTopic(phrase) {
         if (BROAD_UMBRELLA_FAMILY.has(t)) { families.add(BROAD_UMBRELLA_FAMILY.get(t)); continue; }
         if (t.length > 1) specificCount += 1;
     }
-    if (specificCount >= 1) return false;
+    if (specificCount >= 1) return "";
     const hasEraFamily = Array.from(families).some(f => BROAD_ERA_FAMILIES.has(f));
-    if (hasDecade && (hasEraMedia || hasEraFamily)) return false;
-    if (hasHistYear && hasEraMedia) return false;
-    if (families.size >= 2) return false;
-    return true;
+    if (hasDecade && (hasEraMedia || hasEraFamily)) return "";
+    if (hasHistYear && hasEraMedia) return "";
+    if (families.size >= 2) return "";
+    return "no-specific-token";
 }
 
 /**
@@ -2729,30 +2771,42 @@ function isTooBroadTopic(phrase) {
  * smartFeedTopicsQueue, and smartFeedSuggestionPool. Pass `dryRun = true` to
  * preview without mutating state.
  */
-function retireBroadTopics({ dryRun = false } = {}) {
+function retireBroadTopics({ dryRun = false, force = false } = {}) {
     const topics = state.topics || [];
     const before = topics.length;
     const likeCounts = buildTopicLikeCounts();
     const retired = [];
     const spared = [];
     const toRetire = [];
+    let gateFailing = 0;
     topics.forEach(t => {
         if (!t) return;
         const phrase = normalizeTopic(t.phrase);
         const { imp, plays } = topicSignalTotals(phrase);
         const likes = likeCounts[phrase] || 0;
         let reason;
-        if (t.retiredAt) reason = "already-retired"; // idempotent: never re-stamp
+        const rule = broadTopicRule(phrase);
+        if (rule !== "" && !isTopicRetired(t)) gateFailing += 1;
+        if (isTopicRetired(t)) reason = "already-retired"; // idempotent: never re-stamp
         else if (t.weight < 0) reason = "neg-weight";
         else if (t.origin === "hand") reason = "hand";
         else if (plays > 0) reason = "played";
         else if (likes >= TOPIC_RETIRE.likeFloor) reason = "liked";
-        else if (!isTooBroadTopic(phrase)) reason = "gate-pass";
+        else if (rule === "") reason = "gate-pass";
+        // The single-token rule misfires on real niche vocabulary; never retire on it.
+        else if (rule === "single-token") reason = "single-token";
+        // Non-monotone gate: a qualifier flips the verdict, so the label is not truly broad.
+        else if (!isTooBroadTopic(phrase + " techniques")) reason = "qualifier-flips";
         else if (imp < TOPIC_RETIRE.minImpressions) reason = "undecided";
         if (reason) { spared.push({ phrase: t.phrase, reason }); return; }
         retired.push({ phrase: t.phrase, reason: "broad-retired" });
         toRetire.push(t);
     });
+    // Budget: a sweep that would retire more than maxRetireShare of the
+    // gate-failing labels is suspect; refuse it unless forced.
+    if (!force && toRetire.length > Math.max(1, Math.ceil(TOPIC_RETIRE.maxRetireShare * gateFailing))) {
+        return { dryRun: !!dryRun, before, after: topics.length, blocked: "budget", retired: [], spared, wouldRetire: retired };
+    }
     if (!dryRun && toRetire.length > 0) {
         toRetire.forEach(markTopicRetired);
         // The fetch queue is transient work, not evidence: a retired label must
@@ -2902,8 +2956,9 @@ function resetDiscoveryFeed(opts) {
             role,
             bornRole
         };
-        if (prev && prev.retiredAt) {
+        if (prev && isTopicRetired(prev)) {
             rec2.retiredAt = prev.retiredAt;
+            if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil;
             rec2.retiredBy = prev.retiredBy;
             rec2.role = "adjacent";
             rec2.bornRole = "adjacent";
@@ -3075,7 +3130,17 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
         rec.impSinceEngage = 0;
         rec.lastEngagedAt = rec.t;
         // PROVEN-by-play expires (see isProvenTopic); keep the play clock.
-        if (kind === "play") rec.lastPlayAt = rec.t;
+        if (kind === "play") {
+            rec.lastPlayAt = rec.t;
+            // A play is evidence: it revokes a retirement on the same label.
+            const tr = (state.topics || []).find(x => x && x.retiredAt && normalizeTopic(x.phrase) === phrase);
+            if (tr && isTopicRetired(tr, rec.t)) {
+                delete tr.retiredAt; delete tr.retiredUntil; delete tr.retiredBy;
+                if (!tr.earnedAt) tr.earnedAt = rec.t;
+                if (state.topicProbeLog) delete state.topicProbeLog[phrase];
+                saveTopics();
+            }
+        }
     }
 
     const total = topicSignalTotal(phrase, kind);
@@ -11040,7 +11105,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
             // The queue's earned predicate is the single source of truth; record
             // the intake evidence on the record so both paths agree.
             if (prior) {
-                if (prior.retiredAt) { delete prior.retiredAt; delete prior.retiredBy; }
+                if (isTopicRetired(prior)) { delete prior.retiredAt; delete prior.retiredUntil; delete prior.retiredBy; }
                 if (!prior.earnedAt) prior.earnedAt = Date.now();
             }
             intakeEarned = true;
@@ -11096,6 +11161,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
                     // A near-duplicate that reaches primary evidence is earned:
                     // leaving retiredAt would keep it in the last-resort band.
                     delete existing.retiredAt;
+                    delete existing.retiredUntil;
                     delete existing.retiredBy;
                 } else if (!TOPIC_ROLES.includes(existing.role)) {
                     existing.role = "adjacent";
@@ -11509,8 +11575,9 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
             if (isGeneratedTopic(state.topics[idx])) state.topics[idx].origin = "engaged";
             // Crossing a seed threshold is engagement evidence: an earned broad
             // phrase is un-retired rather than queued while still retired.
-            if (state.topics[idx].retiredAt && isTooBroadTopic(seed)) {
+            if (isTopicRetired(state.topics[idx]) && isTooBroadTopic(seed)) {
                 delete state.topics[idx].retiredAt;
+                delete state.topics[idx].retiredUntil;
                 delete state.topics[idx].retiredBy;
                 state.topics[idx].earnedAt = state.topics[idx].earnedAt || Date.now();
             }
