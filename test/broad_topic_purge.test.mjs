@@ -443,7 +443,8 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   const fresh = gen("trap music video", { retiredAt: now - 86400e3, retiredBy: "broad-v4" });
   assert.strictEqual(isRet(fresh), true, "a 1-day-old legacy retirement still holds");
   state.topics = [legacy];
-  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["live jazz performance"], "legacy label is eligible again");
+  state.topicProbeSeq = 3;                       // the next slate is a due one
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["live jazz performance"], "legacy label is drafted again");
   console.log("✅ a retirement without retiredUntil expires from retiredAt");
 }
 

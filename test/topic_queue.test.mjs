@@ -281,8 +281,9 @@ console.log("Running Topic Queue Tests...\n");
     topic("pottery making", { role: "adjacent", bornRole: "adjacent", weight: 6, retiredAt: now, retiredBy: "broad-v4" }),
   ];
   assert.strictEqual(get("isTooBroadTopic")("pottery making"), true, "fixture really fails the gate");
+  state.topicProbeSeq = 3;                       // next call is a due slate
   const q = plain(get("composeTopicQueue")(state.topics, 1));
-  assert.deepStrictEqual(q, ["pottery making"], "retired topic reachable when no live candidate exists");
+  assert.deepStrictEqual(q, ["pottery making"], "a due slate drafts the retired topic when nothing live exists");
   console.log("✅ composeTopicQueue falls back to a retired topic when nothing live is left");
 }
 
@@ -291,8 +292,9 @@ console.log("Running Topic Queue Tests...\n");
 {
   const { get, state } = fresh();
   state.topics = [topic("hip hop", { role: "adjacent", bornRole: "adjacent", weight: 6 })];
+  state.topicProbeSeq = 3;                       // due slate
   assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["hip hop"],
-    "with nothing live, a gated label is the last resort");
+    "a due slate probes the gated label when nothing live exists");
   state.topicSignals = { "hip hop": { t: now, c: { a: { imp: 3, play: 1 } }, f: { play: 1 } } };
   assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["hip hop"],
     "a play makes the same phrase a normal candidate");
@@ -343,7 +345,7 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ probe never duplicates a phrase nor exceeds the slate size");
 }
 
-// Only retired records: a not-due slate is one last resort, a due slate is full.
+// Only retired records: a not-due slate is empty, a due slate is full.
 {
   const { get, state } = fresh();
   const phrases = ["pottery making", "hip hop", "pop music", "trap music", "music video"];
@@ -351,16 +353,17 @@ console.log("Running Topic Queue Tests...\n");
     topic(p, { weight: 6, retiredAt: now, retiredUntil: now + DAY, retiredBy: "broad-v4" }));
   state.topicProbeSeq = 0;
   state.topicProbeLog = {};
-  const notDue = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.strictEqual(notDue.length, 1, "cadence: a not-due slate is a single last resort");
+  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 0, "not due: nothing is drafted");
   state.topicProbeSeq = 3;                       // next call is due
   const due = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.ok(due.length >= 4, `a due slate fills from off-cooldown labels (got ${due.length})`);
-  assert.strictEqual(new Set(due).size, due.length, "no duplicates");
-  for (const k of Object.keys(state.topicProbeLog)) state.topicProbeLog[k] = now - 8 * DAY;
+  assert.strictEqual(due.length, 5, "a due slate fills from the pool");
+  assert.strictEqual(new Set(due).size, 5, "no duplicates");
   state.topicProbeSeq = 7;
+  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 1, "due but all cooling: one last resort");
+  for (const k of Object.keys(state.topicProbeLog)) state.topicProbeLog[k] = now - 8 * DAY;
+  state.topicProbeSeq = 11;
   assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 5, "cooldown elapsed: full slate");
-  console.log("✅ retired-only pool follows the cadence and the cooldown");
+  console.log("✅ retired-only pool follows the cadence, the cooldown, and the last resort");
 }
 
 // Per-label probe cooldown: a probed label rests; another gated label still probes.
@@ -395,16 +398,15 @@ console.log("Running Topic Queue Tests...\n");
   state.topics = ["pottery making", "hip hop", "pop music"].map(p => topic(p, { weight: 6, origin: "brainstorm", role: "adjacent" }));
   state.topicProbeSeq = 0;
   state.topicProbeLog = {};
-  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 1, "not due: one last resort");
+  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 0, "not due: nothing is drafted");
   state.topicProbeSeq = 3;
   const a = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.strictEqual(a.length, 2, "due slate fills with the two still off cooldown");
-  assert.strictEqual(new Set(a).size, 2);
+  assert.strictEqual(a.length, 3, "a due slate fills from the gated pool");
+  assert.strictEqual(new Set(a).size, 3);
   assert.strictEqual(Object.keys(state.topicProbeLog).length, 3, "every drafted label is stamped");
   const b = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.strictEqual(b.length, 1, "all labels cooling down: exactly one last-resort label");
-  assert.ok([...a, "pottery making", "hip hop", "pop music"].includes(b[0]), "the last resort is a pool label");
-  console.log("✅ gated-only pool follows the cadence and never yields an empty slate");
+  assert.strictEqual(b.length, 0, "not due: nothing is drafted while the labels cool down");
+  console.log("✅ gated-only pool follows the cadence");
 }
 
 console.log("\nAll topic queue tests passed.");

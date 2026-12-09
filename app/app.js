@@ -805,9 +805,9 @@ function composeTopicQueue(topics, n) {
             if (out.length >= size) break;
             add(p);
         }
-        if (!out.length && pool.length) {
-            // Not due, or every label is cooling down: exactly one last resort,
-            // chosen as the label whose cooldown expired longest ago.
+        // A due slate must not come back empty: when every label is still cooling
+        // down, serve exactly one — the label whose cooldown expired longest ago.
+        if (probeDue && !out.length && pool.length) {
             const oldest = pool.slice().sort((a, b) =>
                 (probeLog[normalizeTopic(a.phrase)] || 0) - (probeLog[normalizeTopic(b.phrase)] || 0))[0];
             if (oldest) add(oldest.phrase);
