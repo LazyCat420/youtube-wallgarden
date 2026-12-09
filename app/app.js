@@ -809,14 +809,12 @@ function composeTopicQueue(topics, n) {
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
-    // Probe cadence: every probeEvery-th composed slate drafts one retired or
+    // Probe cadence: every probeEvery-th composition drafts one retired or
     // gated-but-unearned label, so a guess the gate shut out can still earn a
-    // play. The counter counts COMPOSED slates, not calls: a no-live pool that
-    // returns nothing must not burn a slot of the cadence.
-    // The counter counts composition ATTEMPTS, not live slates. A feed with
-    // nothing live composes no slates at all, so a slate-only counter would
-    // never reach a due point and the pool could never be probed again. The
-    // per-label cooldown (7 d) is the real rate limit, so retries cannot
+    // play. The counter counts composition ATTEMPTS, not live slates: a feed
+    // with nothing live composes no slates at all, so a slate-only counter
+    // would never reach a due point and the pool could never be probed again.
+    // The per-label cooldown (7 d) is the real rate limit, so retries cannot
     // multiply probes on a healthy feed — they only advance a dead one.
     state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
     // Persist with every attempt: a reload between probes must not forget how
