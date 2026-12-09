@@ -781,13 +781,29 @@ function composeTopicQueue(topics, n) {
         (t.origin === "hand" || !isTooBroadTopic(t.phrase) ||
          isBroadTopicEarned(t.phrase, likeCounts, t)));
     if (!eligible.length) {
-        // Nothing live left: a retired label is the last resort, never a normal
-        // candidate. This is the only path that drafts one.
-        const retiredOnly = (topics || []).filter(t => t && isTopicRetired(t, now) && t.weight > 0 &&
-            !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts));
-        return getWeightedRandomTopics(retiredOnly, () => 1)
-            .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)))
-            .filter(p => !isBurned(p));
+        // Nothing live left: retired and gated labels are the last resort. The
+        // probe cadence and per-label cooldown still apply here.
+        if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
+        const probeLog = state.topicProbeLog;
+        const pool = (topics || []).filter(t => t && t.weight > 0 &&
+            !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
+            (isTopicRetired(t, now) || broadTopicRule(t.phrase) !== ""));
+        const offCooldown = t => now - (probeLog[normalizeTopic(t.phrase)] || 0) >= TOPIC_RETIRE.probeCooldownMs;
+        const out = [];
+        const seen = new Set();
+        const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); } };
+        const off = pool.filter(offCooldown);
+        if (probeDue && off.length) {
+            const probe = getWeightedRandomTopics(off, () => 1)[0];
+            if (probe) { add(probe); probeLog[normalizeTopic(probe)] = now; }
+        }
+        for (const list of [off, pool.filter(t => !offCooldown(t))]) {
+            for (const p of getWeightedRandomTopics(list, () => 1)) {
+                if (out.length >= size) break;
+                add(p);
+            }
+        }
+        return out.slice(0, size);
     }
 
     const byRole = { core: [], adjacent: [], explore: [] };
@@ -2620,6 +2636,7 @@ function topicSignalTotals(phrase) {
 function markTopicRetired(t) {
     t.retiredAt = Date.now();
     t.retiredUntil = t.retiredAt + TOPIC_RETIRE.retireTtlMs;
+    delete t.retiredExpiredAt;
     t.retiredBy = "broad-v4";
     t.role = "adjacent";
     t.bornRole = "adjacent";
@@ -2787,7 +2804,10 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
         let reason;
         const rule = broadTopicRule(phrase);
         if (rule !== "" && !isTopicRetired(t)) gateFailing += 1;
-        if (isTopicRetired(t)) reason = "already-retired"; // idempotent: never re-stamp
+        // An expired retirement gets a grace window before it can be retired again.
+        if (t.retiredAt && !isTopicRetired(t) && !t.retiredExpiredAt) t.retiredExpiredAt = Date.now();
+        if (t.retiredExpiredAt && Date.now() - t.retiredExpiredAt < TOPIC_RETIRE.retireTtlMs) reason = "grace";
+        else if (isTopicRetired(t)) reason = "already-retired"; // idempotent: never re-stamp
         else if (t.weight < 0) reason = "neg-weight";
         else if (t.origin === "hand") reason = "hand";
         else if (plays > 0) reason = "played";

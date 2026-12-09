@@ -434,4 +434,26 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   console.log("✅ a play revokes a retirement");
 }
 
+// An expired retirement gets a grace window before the sweep can retire it again.
+{
+  const { get, state } = boot();
+  state.topics = [gen("pottery making")];
+  state.topicSignals = { "pottery making": ledger(8) };
+  plain(get("retireBroadTopics")({}));
+  const t = state.topics[0];
+  assert.ok(t.retiredAt);
+  t.retiredUntil = Date.now() - 1;
+  const r1 = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(r1.spared.find(x => x.phrase === "pottery making"), { phrase: "pottery making", reason: "grace" });
+  assert.ok(t.retiredExpiredAt, "grace stamped");
+  const r2 = plain(get("retireBroadTopics")({}));
+  assert.strictEqual(r2.spared.find(x => x.phrase === "pottery making").reason, "grace");
+  assert.strictEqual(r2.retired.length, 0);
+  t.retiredExpiredAt = Date.now() - 31 * 86400e3;
+  const r3 = plain(get("retireBroadTopics")({}));
+  assert.ok(r3.retired.some(x => x.phrase === "pottery making"), "retired again after the grace window");
+  assert.ok(t.retiredUntil > Date.now() && !t.retiredExpiredAt);
+  console.log("✅ expired retirement gets a grace window, then can retire again");
+}
+
 console.log("\nAll broad topic purge tests passed.");

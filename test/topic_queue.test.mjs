@@ -291,8 +291,8 @@ console.log("Running Topic Queue Tests...\n");
 {
   const { get, state } = fresh();
   state.topics = [topic("hip hop", { role: "adjacent", bornRole: "adjacent", weight: 6 })];
-  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), [],
-    "unearned broad phrase is never fetched");
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["hip hop"],
+    "with nothing live, a gated label is the last resort");
   state.topicSignals = { "hip hop": { t: now, c: { a: { imp: 3, play: 1 } }, f: { play: 1 } } };
   assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["hip hop"],
     "a play makes the same phrase a normal candidate");
@@ -381,6 +381,20 @@ console.log("Running Topic Queue Tests...\n");
     assert.ok(state.topicProbeLog["pottery making"] > 0, "probe stamped");
   } finally { cfg.probeEvery = saved; }
   console.log("✅ probe cooldown is per label");
+}
+
+// No eligible topics: a gated-only pool still yields a non-empty, distinct slate.
+{
+  const { get, state } = fresh();
+  state.topics = ["pottery making", "hip hop", "pop music"].map(p => topic(p, { weight: 6, origin: "brainstorm", role: "adjacent" }));
+  state.topicProbeSeq = 0;
+  state.topicProbeLog = {};
+  const a = plain(get("composeTopicQueue")(state.topics, 5));
+  assert.strictEqual(a.length, 3);
+  assert.strictEqual(new Set(a).size, 3);
+  const b = plain(get("composeTopicQueue")(state.topics, 5));
+  assert.ok(b.length > 0, "second consecutive composition is non-empty too");
+  console.log("✅ gated-only pool never yields an empty slate");
 }
 
 console.log("\nAll topic queue tests passed.");
