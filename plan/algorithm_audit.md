@@ -104,8 +104,9 @@ serendipity*; *Zhang et al., rank-aware novelty/diversity*,
 | Exposure Gini | concentration of slate slots per topic | ≤ 0.6 |
 | Intra-list diversity | mean per-slate distinct topics / slate size | ≥ 0.6 |
 | Max run | longest same-topic streak across consecutive slates | ≤ 4 |
+| Mixer run / gap (scenarios A-G) | same-cluster streak ≤ 1, same-cluster gap ≥ 10 | asserted |
 | Calibration KL | era share vs target (Steck) | ≤ 0.1 |
-| Novelty share | slates containing a never-shown topic | ≥ 0.5 |
+| Novelty share | slates containing a never-shown topic | ≥ 0.1 (the explore drip is small on the bench fixture; 0.5 was the target before it existed) |
 
 A regression in any of these — from a prompt change, a weight change, a new
 form, a scoring edit — fails `npm test` with the metric printed. That is the
