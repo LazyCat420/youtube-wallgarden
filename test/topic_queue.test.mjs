@@ -409,4 +409,43 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ gated-only pool follows the cadence");
 }
 
+// A retired label is "ignored" by construction (impressions, no plays), and the
+// probe exists to test exactly those. The ignored heuristic must not starve them.
+{
+  const { get, state } = fresh();
+  state.topics = [
+    topic("pottery making", { role: "adjacent", bornRole: "adjacent", weight: 6, retiredAt: now, retiredBy: "broad-v4" }),
+  ];
+  state.topicSignals = { "pottery making": sig({ imp: 12 }) };
+  assert.strictEqual(get("isIgnoredTopic")("pottery making"), true, "fixture is ignored by the ledger");
+  assert.strictEqual(get("isTopicRetired")(state.topics[0]), true, "fixture is retired");
+  state.topicProbeSeq = 3;                       // due slate
+  const q = plain(get("composeTopicQueue")(state.topics, 1));
+  assert.deepStrictEqual(q, ["pottery making"], "a due slate probes a retired label the ledger calls ignored");
+  console.log("✅ a retired label is probed even though the ledger marks it ignored");
+}
+
+// The probe cadence counts composition attempts. A feed with nothing live
+// composes no slates at all, so a slate-only counter could never reach a due
+// point; the per-label cooldown is the real rate limit on probes.
+{
+  const { get, state } = fresh();
+  state.topics = [
+    topic("pottery making", { role: "adjacent", bornRole: "adjacent", weight: 6, retiredAt: now, retiredBy: "broad-v4" }),
+  ];
+  state.topicProbeSeq = 0;
+  // Not due, and the only label is cooling down: the attempt composes nothing.
+  state.topicProbeLog = { "pottery making": now };
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), [], "not due");
+  assert.strictEqual(state.topicProbeSeq, 1, "the empty attempt advances the counter");
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), [], "still not due");
+  assert.strictEqual(state.topicProbeSeq, 2);
+  // The fourth attempt is due: a cooling label still gets one last resort.
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), [], "third attempt is not due");
+  const q = plain(get("composeTopicQueue")(state.topics, 1));
+  assert.deepStrictEqual(q, ["pottery making"], "a due attempt serves one last resort");
+  assert.strictEqual(state.topicProbeSeq, 4, "the due attempt advances the counter");
+  console.log("✅ the probe cadence counts attempts and always revives a dead pool");
+}
+
 console.log("\nAll topic queue tests passed.");

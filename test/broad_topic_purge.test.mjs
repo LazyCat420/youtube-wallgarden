@@ -481,4 +481,64 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   console.log("✅ expired retirement gets a grace window, then can retire again");
 }
 
+// A budget-blocked sweep is inert: no grace stamp is written, so the window is
+// not spent by a sweep that retired nothing.
+{
+  const { get, state } = boot();
+  const labels = Array.from({ length: 12 }, (_, i) => gen(`music video ${i}`));
+  labels[0].retiredAt = Date.now() - 40 * 86400e3;
+  labels[0].retiredUntil = Date.now() - 10 * 86400e3;
+  state.topics = labels;
+  state.topicSignals = Object.fromEntries(labels.map(t => [t.phrase, ledger(10)]));
+  const before = JSON.stringify(state.topics);
+  const res = plain(get("retireBroadTopics")({}));
+  assert.strictEqual(res.blocked, "budget", "the sweep is over budget");
+  assert.deepStrictEqual(res.retired, [], "nothing retired");
+  assert.strictEqual(JSON.stringify(state.topics), before, "a blocked sweep mutates nothing");
+  console.log("✅ a budget-blocked sweep leaves the grace window untouched");
+}
+
+// dryRun is an exact forecast: it reports the same labels the real sweep
+// spares and retires, including the grace decision.
+{
+  const { get, state } = boot();
+  const expired = gen("pottery making");
+  expired.retiredAt = Date.now() - 40 * 86400e3;
+  expired.retiredUntil = Date.now() - 10 * 86400e3;
+  state.topics = [expired, gen("hip hop")];
+  state.topicSignals = { "pottery making": ledger(10), "hip hop": ledger(10) };
+  const dry = plain(get("retireBroadTopics")({ dryRun: true }));
+  const real = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(dry.spared.map(x => x.reason).sort(), real.spared.map(x => x.reason).sort(),
+    "dryRun forecasts the same spared reasons");
+  const dryRetired = (dry.wouldRetire || dry.retired || []).map(x => x.phrase);
+  assert.deepStrictEqual(dryRetired, real.retired.map(x => x.phrase),
+    "dryRun forecasts the same retired labels");
+  console.log("✅ dryRun forecasts the real sweep exactly");
+}
+
+// Persisted probe logs are user data: invalid shapes and non-numeric stamps
+// must read as "never probed", never poison the cooldown arithmetic.
+{
+  const { get } = boot();
+  assert.deepStrictEqual(plain(get("sanitizeTopicProbeLog")([])), {}, "an array is not a log");
+  assert.deepStrictEqual(plain(get("sanitizeTopicProbeLog")("nope")), {}, "a string is not a log");
+  assert.deepStrictEqual(
+    plain(get("sanitizeTopicProbeLog")({ a: "2026-12-01T00:00:00Z", b: null, c: 12 })),
+    { c: 12 },
+    "only positive finite stamps survive");
+  console.log("✅ a corrupt probe log sanitizes to an empty log");
+}
+
+// Promotion clears every trace of a retirement, including the grace stamp.
+{
+  const { get, state } = boot();
+  state.topics = [gen("pottery making", { retiredExpiredAt: Date.now() - 86400e3 })];
+  get("promoteTopicRole")("pottery making", "test");
+  const t = state.topics[0];
+  assert.ok(!t.retiredAt && !t.retiredUntil && !t.retiredBy && !t.retiredExpiredAt,
+    "promotion leaves no retirement bookkeeping behind");
+  console.log("✅ promotion clears the grace marker");
+}
+
 console.log("\nAll broad topic purge tests passed.");

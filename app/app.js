@@ -287,6 +287,45 @@ function baseTopicRole(t, likeCounts) {
     return "adjacent";
 }
 
+/** Drop every trace of a retirement, including the grace stamp. */
+function clearTopicRetirement(t) {
+    if (!t) return;
+    delete t.retiredAt;
+    delete t.retiredUntil;
+    delete t.retiredBy;
+    delete t.retiredExpiredAt;
+}
+
+/**
+ * A label may be probed again when its cooldown lapsed. The log is user data,
+ * so a corrupt or hand-edited value must read as "never probed", never as NaN.
+ */
+function topicProbeStamp(key) {
+    const log = state.topicProbeLog;
+    if (!log || typeof log !== "object" || Array.isArray(log)) return 0;
+    const at = Number(log[key]);
+    return Number.isFinite(at) && at > 0 ? at : 0;
+}
+
+/** Record one probe; the log must stay a plain object for JSON round-trips. */
+function markTopicProbed(key, now) {
+    if (!state.topicProbeLog || typeof state.topicProbeLog !== "object" || Array.isArray(state.topicProbeLog)) {
+        state.topicProbeLog = {};
+    }
+    state.topicProbeLog[key] = now;
+}
+
+/** Keep only positive finite stamps from persisted JSON of unknown shape. */
+function sanitizeTopicProbeLog(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    Object.keys(raw).forEach(k => {
+        const at = Number(raw[k]);
+        if (Number.isFinite(at) && at > 0) out[k] = at;
+    });
+    return out;
+}
+
 /** A play or a like on an explore/adjacent topic makes it core; bornRole never changes. */
 function promoteTopicRole(phrase, why) {
     const key = normalizeTopic(phrase);
@@ -302,9 +341,7 @@ function promoteTopicRole(phrase, why) {
     t.role = "core";
     t.graduatedAt = Date.now();
     // A play/like is the evidence that un-retires a broad topic.
-    delete t.retiredAt;
-    delete t.retiredUntil;
-    delete t.retiredBy;
+    clearTopicRetirement(t);
     debug(`[Topics] "${key}" graduated ${before || "legacy"} -> core (${why || "engagement"})`);
     saveTopics();
     return true;
@@ -772,13 +809,20 @@ function composeTopicQueue(topics, n) {
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
-    // Probe cadence: every probeEvery-th slate drafts one retired or gated-but-
-    // unearned label, so a guess the gate shut out can still earn a play.
+    // Probe cadence: every probeEvery-th composed slate drafts one retired or
+    // gated-but-unearned label, so a guess the gate shut out can still earn a
+    // play. The counter counts COMPOSED slates, not calls: a no-live pool that
+    // returns nothing must not burn a slot of the cadence.
+    // The counter counts composition ATTEMPTS, not live slates. A feed with
+    // nothing live composes no slates at all, so a slate-only counter would
+    // never reach a due point and the pool could never be probed again. The
+    // per-label cooldown (7 d) is the real rate limit, so retries cannot
+    // multiply probes on a healthy feed — they only advance a dead one.
     state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
-    // Persist the counter with every composition: a reload between probes must
-    // not forget how many slates have gone by since the last one. If storage is
-    // unavailable the in-memory sequence still governs this session; a reload
-    // then resumes from the last good value, so the cadence slips, never breaks.
+    // Persist with every attempt: a reload between probes must not forget how
+    // many have gone by since the last one. If storage is unavailable the
+    // in-memory sequence still governs this session; a reload then resumes from
+    // the last good value, so the cadence slips, never breaks.
     try { persistField("topic_probe_seq", state.topicProbeSeq); }
     catch (e) { debug(`[Topics] probe counter not persisted: ${e && e.message}`); }
     const probeDue = (state.topicProbeSeq % TOPIC_RETIRE.probeEvery) === 0;
@@ -791,25 +835,26 @@ function composeTopicQueue(topics, n) {
         // cadence still governs. Only off-cooldown labels fill the slate; when
         // every label is cooling down, exactly one (the least recently probed)
         // is served so the feed never dies outright.
-        if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
-        const probeLog = state.topicProbeLog;
         const pool = (topics || []).filter(t => t && t.weight > 0 &&
-            !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
+            !isBurned(t.phrase) &&
             (isTopicRetired(t, now) || broadTopicRule(t.phrase) !== ""));
-        const offCooldown = t => now - (probeLog[normalizeTopic(t.phrase)] || 0) >= TOPIC_RETIRE.probeCooldownMs;
+        // Deliberately no isIgnoredTopic filter: a retired label is ignored by
+        // construction, and probing exactly those is the point. Burns still count.
+        const offCooldown = t => now - topicProbeStamp(normalizeTopic(t.phrase)) >= TOPIC_RETIRE.probeCooldownMs;
+        const due = probeDue;
         const out = [];
         const seen = new Set();
-        const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); probeLog[k] = now; } };
-        const off = probeDue ? getWeightedRandomTopics(pool.filter(offCooldown), () => 1) : [];
+        const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); markTopicProbed(k, now); } };
+        const off = due ? getWeightedRandomTopics(pool.filter(offCooldown), () => 1) : [];
         for (const p of off) {
             if (out.length >= size) break;
             add(p);
         }
         // A due slate must not come back empty: when every label is still cooling
         // down, serve exactly one — the label whose cooldown expired longest ago.
-        if (probeDue && !out.length && pool.length) {
+        if (due && !out.length && pool.length) {
             const oldest = pool.slice().sort((a, b) =>
-                (probeLog[normalizeTopic(a.phrase)] || 0) - (probeLog[normalizeTopic(b.phrase)] || 0))[0];
+                topicProbeStamp(normalizeTopic(a.phrase)) - topicProbeStamp(normalizeTopic(b.phrase)))[0];
             if (oldest) add(oldest.phrase);
         }
         if (out.length) saveTopicProbeLog();
@@ -1081,11 +1126,11 @@ function composeTopicQueue(topics, n) {
     }
     if (probeDue && out.length) {
         const inOut = new Set(out.map(p => normalizeTopic(p)));
-        if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
-        const probeLog = state.topicProbeLog;
+        // No isIgnoredTopic filter here on purpose: a retired label is ignored
+        // by construction, and probing exactly those is the point. Burns still count.
         const probes = (topics || []).filter(t => t && t.weight > 0 &&
-            now - (probeLog[normalizeTopic(t.phrase)] || 0) >= TOPIC_RETIRE.probeCooldownMs &&
-            !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
+            now - topicProbeStamp(normalizeTopic(t.phrase)) >= TOPIC_RETIRE.probeCooldownMs &&
+            !isBurned(t.phrase) &&
             !inOut.has(normalizeTopic(t.phrase)) && !taken.has(normalizeTopic(t.phrase)) &&
             (isTopicRetired(t, now) ||
              (broadTopicRule(t.phrase) !== "" && !isBroadTopicEarned(t.phrase, likeCounts, t))));
@@ -1102,7 +1147,7 @@ function composeTopicQueue(topics, n) {
             if (at !== -1) out[at] = probe;
             else if (out.length < size) out.push(probe);
             else placed = false;
-            if (placed) { probeLog[normalizeTopic(probe)] = now; saveTopicProbeLog(); }
+            if (placed) { markTopicProbed(normalizeTopic(probe), now); saveTopicProbeLog(); }
         }
     }
     debug(`[Topics] composed queue of ${out.length}: core ${picked.core.length}, adjacent ${picked.adjacent.length}, explore ${picked.explore.length} (explore share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? ", adapted" : ""}; cluster cap ${capQ})`);
@@ -2260,11 +2305,12 @@ function loadState() {
     state.exploreDripAt = Number(getStoredItem("explore_drip_at") || 0) || 0;
     // Probe cooldowns are per label and must survive a reload: a transient map
     // would reset every cooldown on refresh and re-probe dead labels at once.
+    // Values are user data: anything that is not a positive finite stamp reads
+    // as "never probed" instead of poisoning the cooldown arithmetic.
     try {
-        state.topicProbeLog = JSON.parse(getStoredItem("topic_probe_log") || "{}");
-        if (!state.topicProbeLog || typeof state.topicProbeLog !== "object") state.topicProbeLog = {};
+        state.topicProbeLog = sanitizeTopicProbeLog(JSON.parse(getStoredItem("topic_probe_log") || "{}"));
     } catch (e) { state.topicProbeLog = {}; }
-    state.topicProbeSeq = Number(getStoredItem("topic_probe_seq") || 0) || 0;
+    state.topicProbeSeq = Math.max(0, Number(getStoredItem("topic_probe_seq") || 0) || 0);
     try {
         state.likedChannelSupplyAt = JSON.parse(getStoredItem("liked_channel_supply_at") || "{}");
     } catch (e) { state.likedChannelSupplyAt = null; }
@@ -2816,6 +2862,8 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
     const retired = [];
     const spared = [];
     const toRetire = [];
+    const graceToStamp = [];
+    const now = Date.now();
     let gateFailing = 0;
     topics.forEach(t => {
         if (!t) return;
@@ -2824,11 +2872,21 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
         const likes = likeCounts[phrase] || 0;
         let reason;
         const rule = broadTopicRule(phrase);
-        if (rule !== "" && !isTopicRetired(t)) gateFailing += 1;
-        // An expired retirement gets a grace window before it can be retired again.
-        if (!dryRun && t.retiredAt && !isTopicRetired(t) && !t.retiredExpiredAt) t.retiredExpiredAt = Date.now();
-        if (t.retiredExpiredAt && Date.now() - t.retiredExpiredAt < TOPIC_RETIRE.retireTtlMs) reason = "grace";
-        else if (isTopicRetired(t)) reason = "already-retired"; // idempotent: never re-stamp
+        if (rule !== "" && !isTopicRetired(t, now)) gateFailing += 1;
+        // An expired retirement gets a grace window before it can be retired
+        // again. The decision is pure: the stamp is written only after the
+        // budget gate passes, so a blocked or dry sweep changes nothing.
+        const expiredRetirement = !!(t.retiredAt && !isTopicRetired(t, now));
+        const graceStampedAt = Number(t.retiredExpiredAt);
+        const graceStamped = Number.isFinite(graceStampedAt) && graceStampedAt > 0;
+        // A stamp inside its window spares the label; a stamp older than the
+        // window means the grace was spent, so the label may retire again.
+        const graceLive = graceStamped && (now - graceStampedAt) < TOPIC_RETIRE.retireTtlMs;
+        if (expiredRetirement && (graceLive || !graceStamped)) {
+            reason = "grace";
+            if (!graceStamped) graceToStamp.push(t);
+        }
+        else if (isTopicRetired(t, now)) reason = "already-retired"; // idempotent: never re-stamp
         else if (t.weight < 0) reason = "neg-weight";
         else if (t.origin === "hand") reason = "hand";
         else if (plays > 0) reason = "played";
@@ -2848,7 +2906,10 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
     if (!force && toRetire.length > Math.max(1, Math.ceil(TOPIC_RETIRE.maxRetireShare * gateFailing))) {
         return { dryRun: !!dryRun, before, after: topics.length, blocked: "budget", retired: [], spared, wouldRetire: retired };
     }
-    if (!dryRun && toRetire.length > 0) {
+    if (!dryRun && (toRetire.length > 0 || graceToStamp.length > 0)) {
+        // The sweep is actually going to run: only now spend each expired
+        // label's one grace window, so a dry run or a blocked sweep is inert.
+        graceToStamp.forEach(t => { t.retiredExpiredAt = now; });
         toRetire.forEach(markTopicRetired);
         // The fetch queue is transient work, not evidence: a retired label must
         // not keep a slot there or it gets fetched anyway. Liked topics and pool
@@ -3001,6 +3062,7 @@ function resetDiscoveryFeed(opts) {
             rec2.retiredAt = prev.retiredAt;
             if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil;
             rec2.retiredBy = prev.retiredBy;
+            if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt;
             rec2.role = "adjacent";
             rec2.bornRole = "adjacent";
         }
@@ -3179,7 +3241,7 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
             // whether that retirement is active or already expired.
             const tr = (state.topics || []).find(x => x && x.retiredAt && normalizeTopic(x.phrase) === phrase);
             if (tr) {
-                delete tr.retiredAt; delete tr.retiredUntil; delete tr.retiredBy; delete tr.retiredExpiredAt;
+                clearTopicRetirement(tr);
                 if (!tr.earnedAt) tr.earnedAt = rec.t;
                 saveTopics();
             }
@@ -11156,7 +11218,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
             // The queue's earned predicate is the single source of truth; record
             // the intake evidence on the record so both paths agree.
             if (prior) {
-                if (isTopicRetired(prior)) { delete prior.retiredAt; delete prior.retiredUntil; delete prior.retiredBy; }
+                if (isTopicRetired(prior)) clearTopicRetirement(prior);
                 if (!prior.earnedAt) prior.earnedAt = Date.now();
             }
             intakeEarned = true;
@@ -11211,9 +11273,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
                     existing.graduatedAt = Date.now();
                     // A near-duplicate that reaches primary evidence is earned:
                     // leaving retiredAt would keep it in the last-resort band.
-                    delete existing.retiredAt;
-                    delete existing.retiredUntil;
-                    delete existing.retiredBy;
+                    clearTopicRetirement(existing);
                 } else if (!TOPIC_ROLES.includes(existing.role)) {
                     existing.role = "adjacent";
                     existing.bornRole = "adjacent";
@@ -11627,9 +11687,7 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
             // Crossing a seed threshold is engagement evidence: an earned broad
             // phrase is un-retired rather than queued while still retired.
             if (isTopicRetired(state.topics[idx]) && isTooBroadTopic(seed)) {
-                delete state.topics[idx].retiredAt;
-                delete state.topics[idx].retiredUntil;
-                delete state.topics[idx].retiredBy;
+                clearTopicRetirement(state.topics[idx]);
                 state.topics[idx].earnedAt = state.topics[idx].earnedAt || Date.now();
             }
         }
