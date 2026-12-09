@@ -345,7 +345,7 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ probe never duplicates a phrase nor exceeds the slate size");
 }
 
-// Only retired records: a not-due slate is empty, a due slate is full.
+// Only retired records: a not-due slate is empty, a due slate drafts one probe.
 {
   const { get, state } = fresh();
   const phrases = ["pottery making", "hip hop", "pop music", "trap music", "music video"];
@@ -356,13 +356,12 @@ console.log("Running Topic Queue Tests...\n");
   assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 0, "not due: nothing is drafted");
   state.topicProbeSeq = 3;                       // next call is due
   const due = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.strictEqual(due.length, 5, "a due slate fills from the pool");
-  assert.strictEqual(new Set(due).size, 5, "no duplicates");
+  assert.strictEqual(due.length, 1, "a due slate drafts exactly one probe");
   state.topicProbeSeq = 7;
   assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 1, "due but all cooling: one last resort");
   for (const k of Object.keys(state.topicProbeLog)) state.topicProbeLog[k] = now - 8 * DAY;
   state.topicProbeSeq = 11;
-  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 5, "cooldown elapsed: full slate");
+  assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 1, "cooldown elapsed: one probe");
   console.log("✅ retired-only pool follows the cadence, the cooldown, and the last resort");
 }
 
@@ -401,9 +400,8 @@ console.log("Running Topic Queue Tests...\n");
   assert.strictEqual(plain(get("composeTopicQueue")(state.topics, 5)).length, 0, "not due: nothing is drafted");
   state.topicProbeSeq = 3;
   const a = plain(get("composeTopicQueue")(state.topics, 5));
-  assert.strictEqual(a.length, 3, "a due slate fills from the gated pool");
-  assert.strictEqual(new Set(a).size, 3);
-  assert.strictEqual(Object.keys(state.topicProbeLog).length, 3, "every drafted label is stamped");
+  assert.strictEqual(a.length, 1, "a due slate drafts exactly one gated probe");
+  assert.strictEqual(Object.keys(state.topicProbeLog).length, 1, "the drafted label is stamped");
   const b = plain(get("composeTopicQueue")(state.topics, 5));
   assert.strictEqual(b.length, 0, "not due: nothing is drafted while the labels cool down");
   console.log("✅ gated-only pool follows the cadence");

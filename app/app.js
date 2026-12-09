@@ -843,7 +843,9 @@ function composeTopicQueue(topics, n) {
         const out = [];
         const seen = new Set();
         const add = p => { const k = normalizeTopic(p); if (!seen.has(k) && !isBurned(p)) { seen.add(k); out.push(p); markTopicProbed(k, now); } };
-        const off = due ? getWeightedRandomTopics(pool.filter(offCooldown), () => 1) : [];
+        // One probe per due composition, like the live path: a dead feed must
+        // not dump the whole retired pool into a single slate.
+        const off = due ? getWeightedRandomTopics(pool.filter(offCooldown), () => 1).slice(0, 1) : [];
         for (const p of off) {
             if (out.length >= size) break;
             add(p);
