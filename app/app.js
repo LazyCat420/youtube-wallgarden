@@ -3317,8 +3317,12 @@ async function flushAgentQueue(force) {
 
 function saveTopics()         { persistField("topics", state.topics); }
 function saveTopicProbeLog()  {
-    persistField("topic_probe_log", state.topicProbeLog || {});
-    persistField("topic_probe_seq", state.topicProbeSeq || 0);
+    // Never let a storage failure abort queue composition or signal recording:
+    // the in-memory log keeps the cadence for this session.
+    try {
+        persistField("topic_probe_log", state.topicProbeLog || {});
+        persistField("topic_probe_seq", state.topicProbeSeq || 0);
+    } catch (e) { debug(`[Topics] probe log not persisted: ${e && e.message}`); }
 }
 function saveLikedTopics()    { persistField("liked_topics", state.likedTopics); }
 function saveMinedVideos()    { persistField("mined_videos", state.minedVideos); schedulePushRemoteState(); }
