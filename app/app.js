@@ -771,8 +771,8 @@ function composeTopicQueue(topics, n) {
     const size = Math.max(1, n || QUEUE_COMPOSE.slate);
     const likeCounts = buildTopicLikeCounts();
     const now = Date.now();
-    const eligible = (topics || []).filter(t => t && t.weight > 0 && !isBurned(t.phrase) &&
-        !isIgnoredTopic(t.phrase, likeCounts) &&
+    const eligible = (topics || []).filter(t => t && t.weight > 0 && !t.retiredAt &&
+        !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
         (t.origin === "hand" || !isTooBroadTopic(t.phrase) ||
          isBroadTopicEarned(t.phrase, likeCounts, t)));
     if (!eligible.length) {
