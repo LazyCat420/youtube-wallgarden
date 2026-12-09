@@ -2805,7 +2805,7 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
         const rule = broadTopicRule(phrase);
         if (rule !== "" && !isTopicRetired(t)) gateFailing += 1;
         // An expired retirement gets a grace window before it can be retired again.
-        if (t.retiredAt && !isTopicRetired(t) && !t.retiredExpiredAt) t.retiredExpiredAt = Date.now();
+        if (!dryRun && t.retiredAt && !isTopicRetired(t) && !t.retiredExpiredAt) t.retiredExpiredAt = Date.now();
         if (t.retiredExpiredAt && Date.now() - t.retiredExpiredAt < TOPIC_RETIRE.retireTtlMs) reason = "grace";
         else if (isTopicRetired(t)) reason = "already-retired"; // idempotent: never re-stamp
         else if (t.weight < 0) reason = "neg-weight";
