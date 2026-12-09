@@ -251,10 +251,11 @@ const QUEUE_COMPOSE = {
     fetchBudget: { core: 10, adjacent: 8, explore: 5 }   // per-form limit hint for fetchVideosForTopic
 };
 
-/** A broad phrase that earned its place: a play, or enough likes to clear the retire floor. */
-function isBroadTopicEarned(phrase, likeCounts) {
+/** A broad phrase that earned its place: a play, enough likes, or a graduation on engagement. */
+function isBroadTopicEarned(phrase, likeCounts, t) {
     const k = normalizeTopic(phrase);
     if (!k) return false;
+    if (t && t.graduatedAt) return true;
     if (topicSignalTotal(k, "play") > 0) return true;
     return ((likeCounts && likeCounts[k]) || 0) >= TOPIC_RETIRE.likeFloor;
 }
@@ -263,9 +264,16 @@ function isBroadTopicEarned(phrase, likeCounts) {
 function topicRole(t, likeCounts) {
     if (!t) return "adjacent";
     if (t.retiredAt) return "adjacent";
-    // A broad phrase never takes the core band unless it earned one: a play or a
-    // like is the evidence that outranks the specificity gate.
-    if (isTooBroadTopic(t.phrase) && !isBroadTopicEarned(t.phrase, likeCounts)) return "adjacent";
+    const role = baseTopicRole(t, likeCounts);
+    if (role !== "core") return role;
+    // A broad phrase never takes the core band unless it earned one: a play, a
+    // like, or a graduation is the evidence that outranks the specificity gate.
+    // The guess bands are untouched — being adjacent is not a quality claim.
+    if (isTooBroadTopic(t.phrase) && !isBroadTopicEarned(t.phrase, likeCounts, t)) return "adjacent";
+    return role;
+}
+
+function baseTopicRole(t, likeCounts) {
     // A generated guess (brainstorm/seed expansion) is adjacent at best, even
     // when the backend planner labelled its batch "core". Only evidence (a
     // like, a hand add, or a graduated play) can put it in the core band.

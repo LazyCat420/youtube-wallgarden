@@ -86,8 +86,8 @@ console.log("Running Discovery Reset Tests...\n");
     "a brainstorm topic cannot be core even when the backend labelled it core");
   assert.strictEqual(role({ phrase: "seed kid", weight: 6, origin: "seed", role: "core" }, {}), "adjacent");
   assert.strictEqual(role({ phrase: "seed kid", weight: 6, origin: "seed", role: "explore" }, {}), "explore");
-  assert.strictEqual(role({ phrase: "liked", weight: 10, origin: "like-mined", role: "core" }, {}), "core");
-  assert.strictEqual(role({ phrase: "legacy", weight: 10 }, {}), "core", "legacy weight>=10 still derives core");
+  assert.strictEqual(role({ phrase: "dub techno", weight: 10, origin: "like-mined", role: "core" }, {}), "core");
+  assert.strictEqual(role({ phrase: "bass clarinet", weight: 10 }, {}), "core", "legacy weight>=10 still derives core");
   console.log("✅ generated topics are capped at adjacent; like-earned stay core");
 }
 
