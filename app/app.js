@@ -256,6 +256,8 @@ function isBroadTopicEarned(phrase, likeCounts, t) {
     const k = normalizeTopic(phrase);
     if (!k) return false;
     if (t && (t.graduatedAt || t.earnedAt)) return true;
+    // A hand-added topic is the user's decision; the gate never demotes it.
+    if (t && t.origin === "hand") return true;
     if (topicSignalTotal(k, "play") > 0) return true;
     return ((likeCounts && likeCounts[k]) || 0) >= TOPIC_RETIRE.likeFloor;
 }
@@ -2748,6 +2750,13 @@ function retireBroadTopics({ dryRun = false } = {}) {
     });
     if (!dryRun && toRetire.length > 0) {
         toRetire.forEach(markTopicRetired);
+        // The fetch queue is transient work, not evidence: a retired label must
+        // not keep a slot there or it gets fetched anyway. Liked topics and pool
+        // videos stay untouched — they are earned evidence.
+        if (Array.isArray(state.smartFeedTopicsQueue)) {
+            const retiredKeys = new Set(toRetire.map(t => normalizeTopic(t.phrase)));
+            state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(p => !retiredKeys.has(normalizeTopic(p)));
+        }
         saveTopics();
     }
     return { dryRun: !!dryRun, before, after: topics.length, retired, spared };
@@ -11079,6 +11088,10 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
                     existing.role = "core";
                     existing.bornRole = "core";
                     existing.graduatedAt = Date.now();
+                    // A near-duplicate that reaches primary evidence is earned:
+                    // leaving retiredAt would keep it in the last-resort band.
+                    delete existing.retiredAt;
+                    delete existing.retiredBy;
                 } else if (!TOPIC_ROLES.includes(existing.role)) {
                     existing.role = "adjacent";
                     existing.bornRole = "adjacent";
@@ -11489,6 +11502,13 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
         else {
             state.topics[idx].weight = Math.max(state.topics[idx].weight, 5);
             if (isGeneratedTopic(state.topics[idx])) state.topics[idx].origin = "engaged";
+            // Crossing a seed threshold is engagement evidence: an earned broad
+            // phrase is un-retired rather than queued while still retired.
+            if (state.topics[idx].retiredAt && isTooBroadTopic(seed)) {
+                delete state.topics[idx].retiredAt;
+                delete state.topics[idx].retiredBy;
+                state.topics[idx].earnedAt = state.topics[idx].earnedAt || Date.now();
+            }
         }
         if (!state.smartFeedTopicsQueue.includes(seed)) state.smartFeedTopicsQueue.push(seed);
     });

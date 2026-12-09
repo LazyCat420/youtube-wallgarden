@@ -199,18 +199,33 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   console.log("✅ retireBroadTopics is idempotent");
 }
 
-// 5. Liked labels, the topic queue, and the suggestion pool are never touched.
+// 5. Liked labels and the suggestion pool are never touched; the fetch queue
+// only loses the phrases that were just retired (it is transient work).
 {
   const { get, state } = fixture();
   const liked = JSON.stringify(state.likedTopics);
-  const queue = JSON.stringify(state.smartFeedTopicsQueue);
   const pool = JSON.stringify(state.smartFeedSuggestionPool);
   const res = plain(get("retireBroadTopics")({}));
   assert.ok(res.retired.length > 0, "the run actually retired something");
   assert.strictEqual(JSON.stringify(state.likedTopics), liked, "likedTopics byte-identical");
-  assert.strictEqual(JSON.stringify(state.smartFeedTopicsQueue), queue, "queue byte-identical");
   assert.strictEqual(JSON.stringify(state.smartFeedSuggestionPool), pool, "suggestion pool byte-identical");
-  console.log("✅ retirement preserves likedTopics, queue, and suggestion pool");
+  const retiredKeys = new Set(res.retired.map(r => get("normalizeTopic")(r.phrase)));
+  state.smartFeedTopicsQueue.forEach(p => {
+    assert.ok(!retiredKeys.has(get("normalizeTopic")(p)), `retired phrase "${p}" left the queue`);
+  });
+  console.log("✅ retirement preserves likedTopics and the suggestion pool, and unqueues retired phrases");
+}
+
+// 5b. A hand-added topic is the user's decision: the gate never demotes it.
+{
+  const { get, state } = boot();
+  const t = { phrase: "hip hop", weight: 8, origin: "hand", role: "core", bornRole: "core", addedAt: now };
+  state.topics = [t];
+  assert.strictEqual(get("topicRole")(t, {}), "core", "hand-added broad topic stays core");
+  const res = plain(get("retireBroadTopics")({}));
+  assert.ok(res.spared.some(s => s.reason === "hand"), "hand is spared by name");
+  assert.ok(!t.retiredAt, "hand topic never retired");
+  console.log("✅ hand-added broad topics stay core and are never retired");
 }
 
 // 6. topicRole honours retiredAt; promoteTopicRole un-retires.
