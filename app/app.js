@@ -776,8 +776,11 @@ function composeTopicQueue(topics, n) {
     // unearned label, so a guess the gate shut out can still earn a play.
     state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
     // Persist the counter with every composition: a reload between probes must
-    // not forget how many slates have gone by since the last one.
-    try { persistField("topic_probe_seq", state.topicProbeSeq); } catch (e) { /* storage full */ }
+    // not forget how many slates have gone by since the last one. If storage is
+    // unavailable the in-memory sequence still governs this session; a reload
+    // then resumes from the last good value, so the cadence slips, never breaks.
+    try { persistField("topic_probe_seq", state.topicProbeSeq); }
+    catch (e) { debug(`[Topics] probe counter not persisted: ${e && e.message}`); }
     const probeDue = (state.topicProbeSeq % TOPIC_RETIRE.probeEvery) === 0;
     const eligible = (topics || []).filter(t => t && t.weight > 0 && !isTopicRetired(t, now) &&
         !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
