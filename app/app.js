@@ -773,9 +773,17 @@ function composeTopicQueue(topics, n) {
     const now = Date.now();
     const eligible = (topics || []).filter(t => t && t.weight > 0 && !isBurned(t.phrase) &&
         !isIgnoredTopic(t.phrase, likeCounts) &&
-        (t.origin === "hand" || !isTooBroadTopic(t.phrase) || t.retiredAt ||
-         isBroadTopicEarned(t.phrase, likeCounts)));
-    if (!eligible.length) return [];
+        (t.origin === "hand" || !isTooBroadTopic(t.phrase) ||
+         isBroadTopicEarned(t.phrase, likeCounts, t)));
+    if (!eligible.length) {
+        // Nothing live left: a retired label is the last resort, never a normal
+        // candidate. This is the only path that drafts one.
+        const retiredOnly = (topics || []).filter(t => t && t.retiredAt && t.weight > 0 &&
+            !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts));
+        return getWeightedRandomTopics(retiredOnly, () => 1)
+            .slice(0, Math.max(1, Math.min(n || QUEUE_COMPOSE.slate, retiredOnly.length)))
+            .map(t => t.phrase);
+    }
 
     const byRole = { core: [], adjacent: [], explore: [] };
     eligible.forEach(t => byRole[topicRole(t, likeCounts)].push(t));

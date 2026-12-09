@@ -277,4 +277,17 @@ console.log("Running Topic Queue Tests...\n");
   console.log("✅ composeTopicQueue falls back to a retired topic when nothing live is left");
 }
 
+// An undecided broad phrase is not a candidate: broad means unearned, and only
+// a retired label is ever the last resort.
+{
+  const { get, state } = fresh();
+  state.topics = [topic("hip hop", { role: "adjacent", bornRole: "adjacent", weight: 6 })];
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), [],
+    "unearned broad phrase is never fetched");
+  state.topicSignals = { "hip hop": { t: now, c: { a: { imp: 3, play: 1 } }, f: { play: 1 } } };
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["hip hop"],
+    "a play makes the same phrase a normal candidate");
+  console.log("✅ unearned broad phrases stay out of the queue until earned");
+}
+
 console.log("\nAll topic queue tests passed.");
