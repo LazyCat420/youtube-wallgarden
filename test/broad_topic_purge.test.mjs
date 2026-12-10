@@ -41,13 +41,18 @@ console.log("Running Broad Topic Purge Tests...\n");
     "tech industry news",
     "local news story",
     "television series",
-    "2026 comedy release",
     "2024 gardening",
     "2015 gardening",
-    "2020 pop music",
     "2018 tech news",
     "software engineering",
     "crypto market analysis",
+    // Vague fillers and resolution/format tokens are not subjects.
+    "fun stuff",
+    "top ten",
+    "8k video",
+    "some random thing",
+    "1080p 60fps gaming",
+    "120hz video",
   ];
   shouldPurge.forEach(p => {
     assert.strictEqual(isBroad(p), true, `expected "${p}" to be flagged too broad`);
@@ -84,6 +89,17 @@ console.log("Running Broad Topic Purge Tests...\n");
     "café acoustic jazz",
     "渡辺香津美 ライブ",
     "シティポップ",
+    // The 2020s and 2030s are eras like any other decade, and a year anchors
+    // an era-family the same way its decade does.
+    "2020s music",
+    "2020 music",
+    "2030s music",
+    "2020 pop music",
+    "2026 comedy release",
+    "1980s ambient",
+    "1985 ambient",
+    "70s mixes",
+    "90s soundtracks",
   ];
   shouldKeep.forEach(p => {
     assert.strictEqual(isBroad(p), false, `expected "${p}" to be kept`);
@@ -371,40 +387,79 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   console.log("✅ single-token phrases are spared, no-specific-token phrases retire");
 }
 
-// fermentation: the qualifier flips the verdict, so the label is spared.
-// The contract's reason order checks single-token first, so a one-word label
-// is reported as "single-token"; it is never retired either way.
+// fermentation: a one-word label is spared as "single-token"; it is never retired.
 {
   const { get, state } = boot();
-  assert.strictEqual(get("isTooBroadTopic")("fermentation techniques"), false, "qualifier passes the gate");
   state.topics = [gen("fermentation")];
   state.topicSignals = { "fermentation": ledger(10) };
   const res = plain(get("retireBroadTopics")({}));
   assert.strictEqual(res.retired.length, 0);
-  const sp = res.spared.find(x => x.phrase === "fermentation");
-  assert.ok(sp && ["single-token", "qualifier-flips"].includes(sp.reason), JSON.stringify(sp));
+  assert.deepStrictEqual(res.spared.find(x => x.phrase === "fermentation"), { phrase: "fermentation", reason: "single-token" });
   assert.ok(!state.topics[0].retiredAt);
-  console.log("✅ fermentation spared (qualifier flips the gate)");
+  console.log("✅ fermentation spared as single-token");
 }
 
-// Budget: retiring every gate-failing label is blocked unless forced.
+// Single-token niche vocabulary is one verdict everywhere: queue-eligible in
+// the adjacent band, never retired by the sweep, never retired at intake.
 {
   const { get, state } = boot();
-  const phrases = ["pop music", "pottery making", "hip hop", "trap music", "music video", "podcast interview",
-    "comedy performance", "tech news roundup", "experimental music", "instrumental music", "television series", "streamer clips"];
-  state.topics = phrases.map(p => gen(p));
-  state.topicSignals = Object.fromEntries(phrases.map(p => [p, ledger(10)]));
-  const snap = plain(state.topics);
-  const res = plain(get("retireBroadTopics")());
-  assert.strictEqual(res.blocked, "budget");
-  assert.deepStrictEqual(res.retired, []);
-  assert.strictEqual(res.wouldRetire.length, 12);
-  assert.deepStrictEqual(plain(state.topics), snap, "blocked sweep mutates nothing");
+  state.topics = [gen("aquascaping", { origin: "like-mined" })];
+  state.topicSignals = { "aquascaping": ledger(7) };
+  assert.strictEqual(get("broadTopicRule")("aquascaping"), "single-token");
+  assert.strictEqual(get("topicRole")(state.topics[0], {}), "adjacent", "unearned single-token stays adjacent");
+  state.topicProbeSeq = 0;
+  assert.deepStrictEqual(plain(get("composeTopicQueue")(state.topics, 1)), ["aquascaping"],
+    "a single-token label is drafted by the normal queue, not only as a probe");
+  state.topicSignals = { "aquascaping": ledger(10) };   // shown enough to retire, never played
+  const res = plain(get("retireBroadTopics")({ force: true }));
+  assert.deepStrictEqual(res.retired, [], "the sweep never retires it, even forced");
+  assert.ok(!state.topics[0].retiredAt);
+
+  const b2 = boot();
+  b2.state.ratingStates = { x9: { r: 5, t: now, v: { id: "x9", title: "Nature Aquarium Build" } } };
+  b2.get("applyMinedTopics")("x9", [{ topic: "aquascaping", tier: "A" }]);
+  const t = b2.state.topics.find(x => x.phrase === "aquascaping");
+  assert.ok(t && !t.retiredAt, "intake does not retire a single-token label on arrival");
+  console.log("✅ single-token labels stay queue-eligible and are never retired");
+}
+
+// Budget: an over-budget sweep retires the most-shown share and defers the
+// rest instead of refusing; the one-time purge still stamps its version, and
+// the next sweep retires the next share. `force` lifts the cap.
+{
+  const { get, state, store } = boot();
+  const key = get("getProfileKey");
+  // 20 gate-failing labels: 12 unearned (shown 10..21 times, never played),
+  // 8 earned by a play, a graduation or an earnedAt stamp.
+  const unearned = Array.from({ length: 12 }, (_, i) => `music video ${i}`);
+  const earned = Array.from({ length: 8 }, (_, i) => `music video ${12 + i}`);
+  state.topics = [
+    ...unearned.map(p => gen(p)),
+    ...earned.map((p, i) => gen(p, i % 3 === 1 ? { graduatedAt: now } : i % 3 === 2 ? { earnedAt: now } : {})),
+  ];
+  state.topicSignals = Object.fromEntries([
+    ...unearned.map((p, i) => [p, ledger(10 + i)]),
+    ...earned.map((p, i) => [p, i % 3 === 0 ? sig(10, 1) : ledger(10)]),
+  ]);
+  state.topics.forEach(t => assert.strictEqual(get("broadTopicRule")(t.phrase), "no-specific-token"));
+
+  get("purgeUnearnedTopics")();
+  const retiredNow = () => state.topics.filter(t => t.retiredAt).map(t => t.phrase).sort();
+  assert.deepStrictEqual(retiredNow(), ["music video 10", "music video 11"],
+    "ceil(0.10 * 20) = 2 labels retire, the most-shown first");
+  earned.forEach(p => assert.ok(!state.topics.find(t => t.phrase === p).retiredAt, `${p} is earned and spared`));
+  assert.strictEqual(Number(JSON.parse(store.get(key("topic_purge_version")))), 4, "the purge version is stamped");
+  const log = JSON.parse(store.get(key("topic_purge_log")));
+  assert.strictEqual(log.deferred, 10, "the log records the deferred labels");
+
+  const second = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(second.retired.map(r => r.phrase), ["music video 9", "music video 8"],
+    "the next sweep retires the next share");
+  assert.strictEqual(second.deferred.length, 8);
   const forced = plain(get("retireBroadTopics")({ force: true }));
-  assert.ok(!forced.blocked);
-  assert.strictEqual(forced.retired.length, 12);
-  assert.ok(state.topics.every(t => t.retiredAt));
-  console.log("✅ retire budget blocks a mass sweep; force overrides");
+  assert.strictEqual(forced.retired.length, 8, "force lifts the cap");
+  assert.strictEqual(retiredNow().length, 12);
+  console.log("✅ an over-budget sweep retires a ranked share, defers the rest, and stamps the purge");
 }
 
 // Retirement lapses at retiredUntil; the record is normal-eligible again.
@@ -481,8 +536,8 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   console.log("✅ expired retirement gets a grace window, then can retire again");
 }
 
-// A budget-blocked sweep is inert: no grace stamp is written, so the window is
-// not spent by a sweep that retired nothing.
+// An over-budget dry run is inert (no grace stamp, no retirement) and
+// forecasts exactly the share the real sweep then retires.
 {
   const { get, state } = boot();
   const labels = Array.from({ length: 12 }, (_, i) => gen(`music video ${i}`));
@@ -491,11 +546,15 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   state.topics = labels;
   state.topicSignals = Object.fromEntries(labels.map(t => [t.phrase, ledger(10)]));
   const before = JSON.stringify(state.topics);
-  const res = plain(get("retireBroadTopics")({}));
-  assert.strictEqual(res.blocked, "budget", "the sweep is over budget");
-  assert.deepStrictEqual(res.retired, [], "nothing retired");
-  assert.strictEqual(JSON.stringify(state.topics), before, "a blocked sweep mutates nothing");
-  console.log("✅ a budget-blocked sweep leaves the grace window untouched");
+  const dry = plain(get("retireBroadTopics")({ dryRun: true }));
+  assert.strictEqual(JSON.stringify(state.topics), before, "a dry run mutates nothing");
+  assert.strictEqual(dry.retired.length, 2, "ceil(0.10 * 12) = 2 would retire");
+  assert.strictEqual(dry.deferred.length, 9, "the other unearned labels are deferred");
+  assert.strictEqual(dry.wouldRetire.length, 11);
+  const real = plain(get("retireBroadTopics")({}));
+  assert.deepStrictEqual(real.retired, dry.retired, "the real sweep retires the forecast share");
+  assert.ok(labels[0].retiredExpiredAt, "the real sweep spends the expired label's grace window");
+  console.log("✅ an over-budget dry run is inert and forecasts the retired share");
 }
 
 // dryRun is an exact forecast: it reports the same labels the real sweep
@@ -539,6 +598,62 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   assert.ok(!t.retiredAt && !t.retiredUntil && !t.retiredBy && !t.retiredExpiredAt,
     "promotion leaves no retirement bookkeeping behind");
   console.log("✅ promotion clears the grace marker");
+}
+
+// A retired label stays in the pool: no stale decay, no eviction, no cap cull.
+// The same stale record without a retirement is evicted (the guard is what keeps it).
+{
+  const { get, state } = boot();
+  const old = now - 60 * 86400e3;
+  state.topics = [
+    gen("pottery making", { weight: 0.5, addedAt: old, retiredAt: now, retiredUntil: now + 86400e3, retiredBy: "broad-v4" }),
+    gen("pop music", { weight: 0.5, addedAt: old }),
+    gen("hip hop", { weight: 4, addedAt: old, retiredAt: now, retiredUntil: now + 86400e3, retiredBy: "broad-v4" }),
+  ];
+  get("pruneTopicPool")();
+  const left = state.topics.map(t => t.phrase);
+  assert.ok(left.includes("pottery making"), "a retired label at the floor is never evicted");
+  assert.ok(!left.includes("pop music"), "the unretired control is evicted");
+  assert.strictEqual(state.topics.find(t => t.phrase === "hip hop").weight, 4, "a retired label does not decay");
+
+  // Hard cap: 400 heavier contenders cannot push a light retired label out.
+  const max = get("TOPIC_POOL_MAX");
+  state.topics = Array.from({ length: max + 5 }, (_, i) => gen(`kiln glaze batch ${i}`, { weight: 6 }));
+  state.topics.push(gen("pottery making", { weight: 1, retiredAt: now, retiredUntil: now + 86400e3, retiredBy: "broad-v4" }));
+  get("pruneTopicPool")();
+  assert.strictEqual(state.topics.length, max, "the cap still holds");
+  assert.ok(state.topics.some(t => t.phrase === "pottery making"), "the retired label survives the cap");
+  console.log("✅ retired labels are never decayed, evicted or cap-culled");
+}
+
+// Retirement caps the weight at 6 and remembers the old one; un-retiring
+// restores it and drops the bookkeeping.
+{
+  const { get, state } = boot();
+  const t = gen("pottery making", { weight: 12, origin: "like-mined" });
+  state.topics = [t];
+  get("markTopicRetired")(t);
+  assert.ok(t.weight <= 6, "retired weight is capped");
+  assert.strictEqual(t.weightBeforeRetire, 12);
+  get("clearTopicRetirement")(t);
+  assert.strictEqual(t.weight, 12, "un-retiring restores the pre-retirement weight");
+  assert.ok(!("weightBeforeRetire" in t), "the saved weight is dropped after restore");
+  const burned = gen("hip hop", { weight: -10, weightBeforeRetire: 8, retiredAt: now });
+  get("clearTopicRetirement")(burned);
+  assert.strictEqual(burned.weight, -10, "a burn is never restored to a positive weight");
+  console.log("✅ clearTopicRetirement restores weightBeforeRetire");
+}
+
+// The sweep and the queue share one earned definition: an earnedAt or
+// graduatedAt stamp spares a shown-but-unplayed broad label.
+{
+  const { get, state } = boot();
+  state.topics = [gen("pop music", { earnedAt: now }), gen("hip hop", { graduatedAt: now })];
+  state.topicSignals = { "pop music": ledger(10), "hip hop": ledger(10) };
+  const res = plain(get("retireBroadTopics")({ force: true }));
+  assert.deepStrictEqual(res.retired, []);
+  assert.deepStrictEqual(res.spared.map(s => s.reason), ["earned", "earned"]);
+  console.log("✅ earnedAt / graduatedAt spare a broad label in the sweep");
 }
 
 console.log("\nAll broad topic purge tests passed.");

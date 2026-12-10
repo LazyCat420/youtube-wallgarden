@@ -53,17 +53,19 @@ console.log("Running Topic Queue Tests...\n");
 // 3. Never burned, never IGNORED, never weight <= 0.
 {
   const { get, state } = fresh();
+  // Fixture phrases carry a specific token so the broad-topic gate is not what
+  // keeps them out ("one" is a generic modifier).
   state.topics = [
-    topic("good one", { role: "core" }),
-    topic("burned one", { role: "core" }),
-    topic("ignored one", { role: "core" }),
-    topic("dead one", { role: "core", weight: 0 }),
-    topic("negative one", { role: "core", weight: -10 }),
+    topic("good kiln", { role: "core" }),
+    topic("burned kiln", { role: "core" }),
+    topic("ignored kiln", { role: "core" }),
+    topic("dead kiln", { role: "core", weight: 0 }),
+    topic("negative kiln", { role: "core", weight: -10 }),
   ];
-  state.burnedQueries = [{ q: "burned one", t: now, strikes: 1 }];
-  state.topicSignals = { "ignored one": sig({ imp: 12 }) };
+  state.burnedQueries = [{ q: "burned kiln", t: now, strikes: 1 }];
+  state.topicSignals = { "ignored kiln": sig({ imp: 12 }) };
   const q = plain(get("composeTopicQueue")(state.topics, 30));
-  assert.deepStrictEqual(q, ["good one"]);
+  assert.deepStrictEqual(q, ["good kiln"]);
   console.log("✅ burned / ignored / non-positive topics are never queued");
 }
 
@@ -444,6 +446,80 @@ console.log("Running Topic Queue Tests...\n");
   assert.deepStrictEqual(q, ["pottery making"], "a due attempt serves one last resort");
   assert.strictEqual(state.topicProbeSeq, 4, "the due attempt advances the counter");
   console.log("✅ the probe cadence counts attempts and always revives a dead pool");
+}
+
+// Live feed with a REAL retired label: retirement requires 8+ impressions and
+// no play, which is exactly the ignored ledger. The probe must still reach it,
+// lead the slate on due ticks, and survive the like-mine queue filter.
+{
+  const { get, state } = fresh();
+  const every = get("TOPIC_RETIRE").probeEvery;
+  state.topics = [];
+  for (let i = 0; i < 6; i++) state.topics.push(topic(`kiln core ${i}`, { role: "core", weight: 8, origin: "like-mined" }));
+  for (let i = 0; i < 6; i++) state.topics.push(topic(`glaze adjacent ${i}`, { role: "adjacent", weight: 5, origin: "brainstorm" }));
+  state.topics.push(topic("pottery making", { role: "adjacent", bornRole: "adjacent", weight: 6, origin: "brainstorm",
+    retiredAt: now, retiredUntil: now + DAY, retiredBy: "broad-v4" }));
+  state.topicSignals = { "pottery making": sig({ imp: 12 }) };
+  assert.strictEqual(get("isIgnoredTopic")("pottery making"), true, "fixture is ignored, as every retired label is");
+  state.topicProbeSeq = 0;
+  let drafted = 0;
+  let dueSlate = null;
+  for (let tick = 1; tick <= 8; tick++) {
+    state.topicProbeLog = {}; // isolate the cadence from the per-label cooldown
+    const q = plain(get("composeTopicQueue")(state.topics, 8));
+    assert.strictEqual(q.length, 8, `tick ${tick}: the slate stays full`);
+    assert.strictEqual(new Set(q).size, q.length, "no duplicates");
+    if (tick % every === 0) {
+      assert.strictEqual(q[0], "pottery making", `tick ${tick}: the probe leads the due slate`);
+      dueSlate = q;
+    } else {
+      assert.ok(!q.includes("pottery making"), `tick ${tick}: not due, not drafted`);
+    }
+    if (q.includes("pottery making")) drafted += 1;
+  }
+  assert.strictEqual(drafted, 2, "drafted on exactly the 2 due ticks of 8");
+
+  // A fresh like runs the like-mine filter, which drops pending brainstorm
+  // guesses. The drafted probe is one, and must still be there to be fetched.
+  state.smartFeedTopicsQueue = dueSlate.slice();
+  assert.ok(dueSlate.some(p => p.startsWith("glaze adjacent")), "fixture slate holds other brainstorm guesses");
+  state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "Raku Firing Night" } } };
+  get("applyMinedTopics")("lk1", [{ topic: "raku firing", tier: "A" }]);
+  assert.ok(state.smartFeedTopicsQueue.includes("pottery making"), "the probe survives the like-mine filter");
+  assert.ok(!state.smartFeedTopicsQueue.some(p => p.startsWith("glaze adjacent")), "the filter still dropped the other guesses");
+  console.log("✅ a retired (ignored) label is probed on due ticks, leads the slate, and survives the like-mine filter");
+}
+
+// Dead feed: the fill loop recomposes every 1.5 s on an empty queue. Rapid
+// compositions must honour the per-label cooldown — each label once — and the
+// all-cooling last resort fires at most once per day.
+{
+  const { get, state, store } = fresh();
+  const retired = p => topic(p, { role: "adjacent", bornRole: "adjacent", weight: 6, origin: "brainstorm",
+    retiredAt: now, retiredUntil: now + DAY, retiredBy: "broad-v4" });
+  state.topics = [retired("pottery making"), retired("hip hop")];
+  state.topicSignals = { "pottery making": sig({ imp: 12 }), "hip hop": sig({ imp: 12 }) };
+  state.topicProbeSeq = 0;
+  state.topicProbeLog = {};
+  state.topicProbeLastResortAt = 0;
+  const served = [];
+  for (let i = 0; i < 40; i++) served.push(...plain(get("composeTopicQueue")(state.topics, 5)));
+  assert.strictEqual(served.length, 2, `40 rapid compositions served ${served.length} probes`);
+  assert.deepStrictEqual(served.slice().sort(), ["hip hop", "pottery making"], "each label once");
+
+  // Every label was just probed: one last resort, then nothing for a day.
+  state.topicProbeLog = { "pottery making": now, "hip hop": now };
+  state.topicProbeLastResortAt = 0;
+  const lastResort = [];
+  for (let i = 0; i < 40; i++) lastResort.push(...plain(get("composeTopicQueue")(state.topics, 5)));
+  assert.strictEqual(lastResort.length, 1, `all cooling: ${lastResort.length} last-resort probes in 40 compositions`);
+  const key = get("getProfileKey")("topic_probe_last_resort_at");
+  assert.strictEqual(JSON.parse(store.get(key)), state.topicProbeLastResortAt, "the last-resort stamp is persisted");
+  state.topicProbeLastResortAt = Date.now() - 25 * 3600e3;   // a day later
+  const later = [];
+  for (let i = 0; i < 4; i++) later.push(...plain(get("composeTopicQueue")(state.topics, 5)));
+  assert.strictEqual(later.length, 1, "a day later the last resort may serve once more");
+  console.log("✅ a dead feed probes each label once per cooldown and the last resort once per day");
 }
 
 console.log("\nAll topic queue tests passed.");

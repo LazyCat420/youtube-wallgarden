@@ -153,4 +153,39 @@ console.log("Running Discovery Reset Tests...\n");
   console.log("✅ like-earned topics get at least half the core slots");
 }
 
+// 8. Reset keeps earned evidence on broad labels and starts a fresh probe cadence.
+{
+  const { get, state, store } = boot();
+  state.topics = [
+    // Graduated on engagement, no like: the stamp is the evidence.
+    { phrase: "pop music", weight: 8, addedAt: now, origin: "engaged", role: "core", bornRole: "explore", graduatedAt: now - DAY },
+    // Played recently, no like: the play ledger is wiped by the reset.
+    { phrase: "hip hop", weight: 8, addedAt: now, origin: "brainstorm", role: "adjacent" },
+  ];
+  state.topicSignals = { "hip hop": { t: now, c: { cA: { imp: 3, play: 1 } }, f: {}, lastPlayAt: now } };
+  ["pop music", "hip hop"].forEach(p => assert.strictEqual(get("broadTopicRule")(p), "no-specific-token", `${p} is gated`));
+  state.topicProbeSeq = 7;
+  state.topicProbeLog = { "pop music": now, "stale label": now - DAY };
+  state.topicProbeLastResortAt = now;
+
+  get("resetDiscoveryFeed")({ keepLikes: true });
+  const pop = state.topics.find(t => t.phrase === "pop music");
+  const hip = state.topics.find(t => t.phrase === "hip hop");
+  assert.ok(pop && hip, "both earned labels are kept");
+  const likeCounts = get("buildTopicLikeCounts")();
+  assert.strictEqual(get("topicRole")(pop, likeCounts), "core", "a graduated broad label stays core after reset");
+  const q = plain(get("composeTopicQueue")(state.topics, 10));
+  assert.ok(q.includes("pop music"), "the graduated broad label stays queue-eligible");
+  assert.ok(q.includes("hip hop"), "the played broad label stays queue-eligible after its ledger is wiped");
+
+  const key = get("getProfileKey");
+  assert.deepStrictEqual(plain(state.topicProbeLog), {}, "stale probe cooldowns are cleared");
+  assert.strictEqual(state.topicProbeLastResortAt, 0, "the last-resort stamp is cleared");
+  assert.ok(state.topicProbeSeq < 7, `the probe counter restarts (now ${state.topicProbeSeq})`);
+  assert.deepStrictEqual(JSON.parse(store.get(key("topic_probe_log"))), {}, "cleared log is persisted");
+  assert.strictEqual(JSON.parse(store.get(key("topic_probe_last_resort_at"))), 0, "cleared last resort is persisted");
+  assert.ok(JSON.parse(store.get(key("topic_probe_seq"))) < 7, "restarted counter is persisted");
+  console.log("✅ reset keeps graduated/played evidence on broad labels and clears the probe cadence");
+}
+
 console.log("\nAll Discovery Reset tests passed.");
