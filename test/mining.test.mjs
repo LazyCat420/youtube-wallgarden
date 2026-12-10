@@ -183,9 +183,39 @@ console.log("✅ grounding REAL: +2 evidence bonus");
   const cleared = get("clearFailedLikeExtractionsOnce")();
   assert.strictEqual(cleared, 1, "one-time migration clears extractionFailed");
   assert.strictEqual(collectUnminedLikes().some(x => x.id === "vid1"), true, "cleared like is eligible again");
-  get("applyMinedTopics")("vid1", [{ topic: "freshly mined topic", tier: "A", weight: 8 }]);
-  assert.strictEqual(S.smartFeedTopicsQueue[0], "freshly mined topic", "mined topic placed at index 0 of queue");
+  // A label grounded in vid1's title ("I Built a Sawmill From an Old Bandsaw").
+  get("applyMinedTopics")("vid1", [{ topic: "bandsaw sawmill", tier: "A", weight: 8 }]);
+  assert.strictEqual(S.smartFeedTopicsQueue[0], "bandsaw sawmill", "mined topic placed at index 0 of queue");
   console.log("✅ newly mined topics unshift to front of queue; clearFailedLikeExtractionsOnce recovers poisoned likes");
+}
+
+// ── 7. only grounded (primary) mined labels are fetched as queries ─
+{
+  reset(fresh());
+  S.smartFeedTopicsQueue = ["older queued 1"];
+  // vid1 title: "I Built a Sawmill From an Old Bandsaw".
+  get("applyMinedTopics")("vid1", [
+    { topic: "bandsaw sawmill", tier: "A", weight: 8 },
+    { topic: "beekeeping basics", tier: "A", weight: 8 },
+  ]);
+  assert.strictEqual(S.smartFeedTopicsQueue[0], "bandsaw sawmill", "primary label queued at the front");
+  assert.ok(!S.smartFeedTopicsQueue.includes("beekeeping basics"), "side label is not queued");
+  const side = S.topics.find(t => t.phrase === "beekeeping basics");
+  assert.ok(side, "side label still stored in the topic pool for promotion");
+  assert.strictEqual(side.role, "adjacent");
+  assert.strictEqual(side.weight, 6, "side weight unchanged");
+  assert.strictEqual(S.minedVideos.vid1.classes["beekeeping basics"], "side", "side class recorded in minedVideos");
+  assert.ok(S.minedVideos.vid1.topics.includes("beekeeping basics"), "side label kept on the mined record");
+
+  // No title anywhere: the label cannot be grounded, so it is side, not a 0/0 primary.
+  const cls = get("minedTopicClass");
+  assert.strictEqual(cls("raku firing", ""), "side", "empty title -> side");
+  assert.strictEqual(cls("the", "Raku Firing"), "side", "label with no tokens -> side");
+  S.smartFeedTopicsQueue = [];
+  get("applyMinedTopics")("untitled", [{ topic: "raku firing", tier: "A", weight: 8 }]);
+  assert.ok(!S.smartFeedTopicsQueue.includes("raku firing"), "empty-title label is not queued");
+  assert.strictEqual(S.topics.find(t => t.phrase === "raku firing").role, "adjacent", "empty-title label enters as side");
+  console.log("✅ primary mined labels queued; side and empty-title labels stored, not queued");
 }
 
 console.log("\nAll mining tests passed.");

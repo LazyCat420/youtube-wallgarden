@@ -103,4 +103,45 @@ const setupLike = (b, id, title) => {
   assert.ok(raku.weight >= 10);
   console.log("✅ reset demotes retired topic to adjacent 6");
 }
+
+// 6. Liked-channel uploads: the channel's mined topic labels only the uploads
+// whose title carries it; the rest keep provenance ("From <channel>"), no topic.
+{
+  const upload = (id, title) => ({ video_id: id, title, channel: "Grudge Channel", channel_id: "UCgrudge",
+    view_count: 500, duration_secs: 600, published_at: "2025-06-01" });
+  const b = boot({ fetch: async (url) => (url === "/scraper/collect"
+    ? { ok: true, json: async () => ({ items: [
+      upload("on1", "Restoring a Rusty Stanley Hand Plane"),
+      upload("off1", "Our Family Trip Across Iceland"),
+    ] }) }
+    : { ok: true, json: async () => ({}) }) });
+  b.state.ratingStates = {
+    lv1: { r: 5, t: now, v: { channelName: "Grudge Channel", channelId: "UCgrudge", title: "liked one" } },
+    lv2: { r: 5, t: now, v: { channelName: "Grudge Channel", channelId: "UCgrudge", title: "liked two" } },
+  };
+  b.state.minedVideos = {
+    lv1: { t: now, topics: ["woodworking hand tools"] },
+    lv2: { t: now, topics: ["woodworking hand tools"] },
+  };
+  await b.get("fetchLikedChannelUploads")();
+  const on = b.state.smartFeedSuggestionPool.find(v => v.id === "on1");
+  const off = b.state.smartFeedSuggestionPool.find(v => v.id === "off1");
+  assert.ok(on && off, "both uploads pooled");
+  assert.strictEqual(on.discoveryTopic, "woodworking hand tools", "title carries the mined topic -> labelled");
+  assert.strictEqual(off.discoveryTopic, "", "title without the mined topic -> no topic label");
+  assert.strictEqual(off._source, "liked-channel");
+  assert.strictEqual(off._sourceChannel, "Grudge Channel");
+
+  const badge = b.get("videoCardBadgeHtml");
+  const offHtml = badge(off, "");
+  assert.ok(offHtml.includes("From Grudge Channel"), "unlabelled upload names its source channel");
+  assert.ok(!offHtml.includes("Woodworking"), "no channel-level topic chip on an unrelated upload");
+  assert.ok(badge(on, "").includes("Woodworking Hand Tools"), "grounded upload keeps the topic chip");
+  assert.ok(badge({ ...plain(off), _sourceChannel: "<b>x</b>" }, "").includes("&lt;b&gt;"), "channel name escaped");
+  // Every other branch is unchanged.
+  assert.ok(badge({ isDiscover: true, discoveryTopic: "" }, "").includes("Search"), "unlabelled search row -> Search badge");
+  assert.strictEqual(badge({}, "Pottery"), '<div class="category-badge">Pottery</div>', "non-discover row -> category badge");
+  assert.strictEqual(badge({}, ""), "", "nothing to show -> empty");
+  console.log("✅ liked-channel uploads: grounded label only; otherwise From <channel>, no topic chip");
+}
 console.log("\nAll provenance tests passed.");

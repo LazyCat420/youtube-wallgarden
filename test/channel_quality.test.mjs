@@ -189,7 +189,7 @@ console.log("Running Channel Quality Tests...\n");
 // 8. B4 fifth form: liked-channel uploads enter the pool pipeline.
 {
   const calls = [];
-  const item = { video_id: "up1", title: "fresh joinery upload", channel: "Grudge Channel", channel_id: "UCgrudge",
+  const item = { video_id: "up1", title: "fresh hand tool joinery upload", channel: "Grudge Channel", channel_id: "UCgrudge",
     view_count: 500, duration_secs: 300, published_at: "2025-06-01", channel_follower_count: 250000, channel_is_verified: true };
   const { get, state, store } = boot({ fetch: async (url, opts) => {
     calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });

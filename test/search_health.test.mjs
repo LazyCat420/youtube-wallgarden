@@ -13,7 +13,7 @@ const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
 }
 
 // 2. The HTML fallback's sp token must be single-encoded.
-assert.ok(!src.includes("sp=CAI%253D") || src.includes('replace("sp=CAI%253D", "sp=CAI%3D")'), "double-encoded sp token unfixed");
+assert.ok(!src.includes("CAI%253D") && src.includes("sp=CAI%3D"), "sp token must be encoded exactly once (CAI%3D), never CAI%253D");
 
 // 3. Per-video drops in the search render path must be counted, not silent.
 {

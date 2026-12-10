@@ -95,8 +95,8 @@ console.log("Running Discovery Reset Tests...\n");
 {
   const { get, state } = boot();
   state.smartFeedTopicsQueue = [];
-  get("applyMinedTopics")("vidA", [{ topic: "raku firing", tier: "A", weight: 8 }]);
-  get("applyMinedTopics")("vidB", [{ topic: "ash glaze", tier: "B", weight: 4 }]);
+  get("applyMinedTopics")("vidA", [{ topic: "raku firing", tier: "A", weight: 8 }], { title: "Raku Firing" });
+  get("applyMinedTopics")("vidB", [{ topic: "ash glaze", tier: "B", weight: 4 }], { title: "Ash Glaze" });
   const a = state.topics.find(t => t.phrase === "raku firing");
   const b = state.topics.find(t => t.phrase === "ash glaze");
   assert.strictEqual(a.origin, "like-mined");
@@ -107,7 +107,7 @@ console.log("Running Discovery Reset Tests...\n");
 
   // Remote replay path: applyMinedTopics with the stored tier must not fall to B/4.
   state.topics = [];
-  get("applyMinedTopics")("vidC", [{ topic: "kiln building", tier: "A", weight: 8 }], { quiet: true });
+  get("applyMinedTopics")("vidC", [{ topic: "kiln building", tier: "A", weight: 8, class: "primary" }], { quiet: true });
   assert.strictEqual(state.topics.find(t => t.phrase === "kiln building").weight, 10);
   console.log("✅ mined weights sit above the brainstorm cap and tiers survive sync");
 }
@@ -120,7 +120,7 @@ console.log("Running Discovery Reset Tests...\n");
     { phrase: "raku firing", weight: 6, addedAt: now, origin: "brainstorm" },
   ];
   state.smartFeedTopicsQueue = ["old guess", "raku firing"];
-  get("applyMinedTopics")("vidA", [{ topic: "raku firing", tier: "A", weight: 8 }]);
+  get("applyMinedTopics")("vidA", [{ topic: "raku firing", tier: "A", weight: 8 }], { title: "Raku Firing" });
   assert.strictEqual(state.smartFeedTopicsQueue[0], "raku firing", "mined topic is fronted");
   assert.ok(!state.smartFeedTopicsQueue.includes("old guess"), "pending brainstorm guess is dropped");
   console.log("✅ a like invalidates the pending guess tail");

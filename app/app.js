@@ -531,22 +531,23 @@ function topicTitleSignature(title) {
  * title, or a side mention? Primary when the phrase covers >= half of the
  * title's head clause (the part before the first delimiter — the subject
  * line); a phrase named only further down the title is a side idea.
- * Empty title => primary (legacy records carry no title).
+ * Primary also needs >= 1 shared token: a phrase or title with no tokens
+ * proves nothing about the video, so it is side (never a 0/0 primary).
  */
 function minedTopicClass(phrase, title) {
     const topic = clusterTokens(phrase);
-    if (!topic.length) return "primary";
+    if (!topic.length) return "side";
     const raw = String(title || "");
-    if (!raw.trim()) return "primary";
+    if (!raw.trim()) return "side";
     // Split only on delimiters that are actual separators, not intra-word
     // hyphens ("Lo-Fi" must not become head "Lo").
     const head = raw.split(/\s[-–—|:•·]\s|[-–—|:•·]\s|\s[-–—|:•·]|[|:•·]/)[0];
     let headTokens = clusterTokens(head);
     if (headTokens.length < 2) headTokens = clusterTokens(raw);
-    if (!headTokens.length) return "primary";
+    if (!headTokens.length) return "side";
     const set = new Set(headTokens);
     const covered = new Set(topic.filter(t => set.has(t))).size;
-    return covered / headTokens.length >= 0.5 ? "primary" : "side";
+    return covered >= 1 && covered / headTokens.length >= 0.5 ? "primary" : "side";
 }
 
 /** Every phrase the cluster map must know about. */
@@ -6688,6 +6689,22 @@ async function fetchChannelFeedOnDemand(channelId, channelName) {
     }
 }
 
+/**
+ * Thumbnail badge. A liked-channel upload whose title does not carry the
+ * channel's mined topic has no topic label, so it names its source channel
+ * instead of claiming a topic the video is not about.
+ */
+function videoCardBadgeHtml(video, categoryText) {
+    if (video.isDiscover && video.discoveryTopic) {
+        return `<div class="category-badge" style="background:var(--accent);color:var(--accent-contrast)">${icon("sparkles", 11)} ${capitalizePhrase(video.discoveryTopic)}</div>`;
+    }
+    if (video._source === "liked-channel" && video._sourceChannel) {
+        return `<div class="category-badge">${icon("tv", 11)} From ${escapeHTML(video._sourceChannel)}</div>`;
+    }
+    if (video.isDiscover) return `<div class="search-badge">${icon("search", 11)} Search</div>`;
+    return categoryText ? `<div class="category-badge">${categoryText}</div>` : "";
+}
+
 // Render Helper Function (declared globally for reuse)
 function createVideoCard(video) {
     const card = document.createElement("div");
@@ -6733,7 +6750,7 @@ function createVideoCard(video) {
                     <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                 </button>
             </div>
-            ${video.isDiscover && video.discoveryTopic ? `<div class="category-badge" style="background:var(--accent);color:var(--accent-contrast)">${icon("sparkles", 11)} ${capitalizePhrase(video.discoveryTopic)}</div>` : (video.isDiscover ? `<div class="search-badge">${icon("search", 11)} Search</div>` : (categoryText ? `<div class="category-badge">${categoryText}</div>` : ""))}
+            ${videoCardBadgeHtml(video, categoryText)}
         </div>
         <div class="card-details">
             <div class="video-title-row">
@@ -9159,7 +9176,8 @@ function updateStatusText(text) {
 async function fetchTopicSearchDiscovery(topicPhrase, offset) {
     const cacheKey = topicPhrase.toLowerCase();
     offset = offset || 0;
-    const url = `/youtube/results?search_query=${encodeURIComponent(topicPhrase)}&sp=CAI%253D`;
+    // sp=CAI%3D: upload-date sort, encoded exactly once.
+    const url = `/youtube/results?search_query=${encodeURIComponent(topicPhrase)}&sp=CAI%3D`;
     if (DEBUG) debug(`[Search Debug] fetchTopicSearchDiscovery initiated for: "${topicPhrase}" (cacheKey: "${cacheKey}", offset: ${offset})`);
     if (topicSearchLoading[cacheKey]) {
         if (DEBUG) debug(`[Search Debug] fetchTopicSearchDiscovery already loading for "${cacheKey}". Aborting duplicate call.`);
@@ -9403,9 +9421,7 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
             if (DEBUG) debug(`[Search Debug] Executing HTML scraper fallback for: "${topicPhrase}"...`);
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 12000);
-            // sp=CAI%3D (upload-date sort) — was double-encoded as %253D, an
-            // invalid token YouTube would silently ignore or misread.
-            const resp = await fetch(url.replace("sp=CAI%253D", "sp=CAI%3D"), { signal: controller.signal });
+            const resp = await fetch(url, { signal: controller.signal });
             clearTimeout(timeoutId);
             if (!resp.ok) throw new Error("Search request failed.");
             const htmlText = await resp.text();
@@ -11417,17 +11433,21 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
             existing.origin = "like-mined";
             if (primary && !promotedDup) promoteTopicRole(storedPhrase, "like mined");
         }
-        // Place newly mined topics at the FRONT of smartFeedTopicsQueue so
-        // fresh likes shape the very next preload pass instead of waiting behind
-        // 30+ older queued topics.
-        const existingQueueIdx = state.smartFeedTopicsQueue.indexOf(storedPhrase);
-        if (existingQueueIdx > 0) {
-            state.smartFeedTopicsQueue.splice(existingQueueIdx, 1);
-            state.smartFeedTopicsQueue.unshift(storedPhrase);
-        } else if (existingQueueIdx === -1) {
-            const usedIdx = state.smartFeedUsedTopics.indexOf(storedPhrase);
-            if (usedIdx !== -1) state.smartFeedUsedTopics.splice(usedIdx, 1);
-            state.smartFeedTopicsQueue.unshift(storedPhrase);
+        // Place newly mined PRIMARY topics at the FRONT of smartFeedTopicsQueue
+        // so fresh likes shape the very next preload pass instead of waiting
+        // behind 30+ older queued topics. A side label is not grounded in the
+        // liked video, so it is stored (pool + minedVideos) for promotion but
+        // never fetched as a query from here.
+        if (primary) {
+            const existingQueueIdx = state.smartFeedTopicsQueue.indexOf(storedPhrase);
+            if (existingQueueIdx > 0) {
+                state.smartFeedTopicsQueue.splice(existingQueueIdx, 1);
+                state.smartFeedTopicsQueue.unshift(storedPhrase);
+            } else if (existingQueueIdx === -1) {
+                const usedIdx = state.smartFeedUsedTopics.indexOf(storedPhrase);
+                if (usedIdx !== -1) state.smartFeedUsedTopics.splice(usedIdx, 1);
+                state.smartFeedTopicsQueue.unshift(storedPhrase);
+            }
         }
 
         // Sink 2: likedTopics — revives graph-based discovery. A-tier primary
@@ -13340,8 +13360,11 @@ async function fetchVideosForTopic(topic) {
  * gates, legacy scoring, blocked/watched/disliked filters, late
  * classification, rank + sort. Pure over `videos` (mutates the candidates'
  * score fields, touches no state) so a fifth form cannot drift from it.
+ * `opts.likedChannelSupply` marks the liked-channel form: its rows are a
+ * channel's uploads, not answers to the topic query, so the search-result
+ * relevance gate does not apply to them.
  */
-function gateAndRankDiscoveryVideos(videos, topic, policy) {
+function gateAndRankDiscoveryVideos(videos, topic, policy, opts) {
     // Option B instrumentation: liked-channel supply rows that belong to a
     // finance-trusted channel are retagged so the ledger separates the arm.
     // No gate reads _form; the map is built once, not per candidate.
@@ -13366,6 +13389,25 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
     const gossipMusicTopic = isMusicDiscoveryTopic(topic);
     const gossipMusicArtists = new Set((getMusicSeeds().artists || []).map(compactArtistName).filter(Boolean));
     const gossipVerdicts = new Map();
+    // Search-result relevance: a search row whose title shares no subject
+    // token with the query that fetched it is not about the topic it would be
+    // labelled with. Skipped for liked-channel supply, music topics (titles
+    // name artists/tracks, not the genre), topics under 2 subject tokens and
+    // titles under 2 tokens (too little text to judge).
+    let topicSubject = subjectTokens(topic || "");
+    if (!topicSubject.length) topicSubject = clusterTokens(topic || "");
+    const topicSubjectSet = new Set(topicSubject);
+    const relevanceGate = !(opts && opts.likedChannelSupply) && !gossipMusicTopic && topicSubjectSet.size >= 2;
+    let topicMismatchDropped = 0;
+    const isTopicMismatch = (v, likedExempt) => {
+        if (!relevanceGate || likedExempt) return false;
+        // A semantic verdict outranks the token test. NOVELTY/OFF_TOPIC rows
+        // are rejected below under their own reason, so any verdict skips it.
+        if (v._classification) return false;
+        const titleTokens = clusterTokens(v.title || "");
+        if (titleTokens.length < 2) return false;
+        return !titleTokens.some(t => topicSubjectSet.has(t));
+    };
     // Ledger rows for every candidate this pipeline evaluates. Built here, not
     // in recordFeedShown: the rejected half of the supply is the whole point
     // (the pump gate's yield), and it never reaches the shown ledger.
@@ -13491,11 +13533,19 @@ function gateAndRankDiscoveryVideos(videos, topic, policy) {
         if (isDisliked) { rejectCandidate(v, "disliked"); return false; }
         if (rejectedFacetHit) { rejectCandidate(v, "rejected-facet"); return false; }
         if (v.score <= -10) { rejectCandidate(v, "low-score"); return false; }
+        if (isTopicMismatch(v, likedExempt)) {
+            topicMismatchDropped += 1;
+            rejectCandidate(v, "topic-mismatch");
+            return false;
+        }
         return true;
     });
 
     if (Object.keys(spamDropped).length) {
         debug(`[Discovery] "${topic}": dropped spam-shaped ${JSON.stringify(spamDropped)}`);
+    }
+    if (topicMismatchDropped) {
+        debug(`[Discovery] "${topic}": dropped ${topicMismatchDropped} topic-mismatch result(s)`);
     }
     if (Object.keys(gateLog).length) {
         debug(`[Discovery] "${topic}": channel gates ${JSON.stringify(gateLog)}`);
@@ -13718,12 +13768,17 @@ async function fetchLikedChannelUploads() {
                     return [];
                 });
                 // discoveryTopic: the channel's dominant mined topic — the
-                // reason the user liked this channel — else the channel name.
-                const topic = dominantMinedTopicForChannel(c.channelName) || c.channelName;
+                // reason the user liked this channel — but only on an upload
+                // whose title carries it. A channel-level claim is not a label
+                // for every upload: the rest carry no topic, only provenance.
+                const minedTopic = dominantMinedTopicForChannel(c.channelName);
+                const minedSubject = new Set(minedTopic ? subjectTokens(minedTopic) : []);
                 items.forEach((item, idx) => {
                     if (!item || !item.video_id) return;
                     if (knownIds.has(item.video_id) || seen.has(item.video_id)) return;
                     seen.add(item.video_id);
+                    const grounded = minedSubject.size > 0 &&
+                        clusterTokens(item.title || "").some(t => minedSubject.has(t));
                     fresh.push({
                         id: item.video_id,
                         title: item.title,
@@ -13736,7 +13791,9 @@ async function fetchLikedChannelUploads() {
                         viewCount: item.view_count,
                         ...scraperChannelFields(item),
                         isDiscover: true,
-                        discoveryTopic: topic,
+                        discoveryTopic: grounded ? minedTopic : "",
+                        _source: "liked-channel",
+                        _sourceChannel: item.channel || c.channelName,
                         _form: "liked-channel",
                         _fetchRank: idx
                     });
@@ -13746,16 +13803,18 @@ async function fetchLikedChannelUploads() {
             if (!fresh.length) return [];
             // Same pool pipeline as the search forms: spam/channel gates,
             // scoring and dedupe all live in gateAndRankDiscoveryVideos.
+            // An unlabelled upload is pooled under its channel name (the
+            // internal `_topic` bucket key, never rendered as a topic chip).
             const byTopic = new Map();
             fresh.forEach(v => {
-                const k = v.discoveryTopic || "";
+                const k = v.discoveryTopic || v._sourceChannel || "";
                 if (!byTopic.has(k)) byTopic.set(k, []);
                 byTopic.get(k).push(v);
             });
             const added = [];
             const timestamp = Date.now();
             byTopic.forEach((group, topic) => {
-                const gated = gateAndRankDiscoveryVideos(group, topic, getTopicPolicy(topic));
+                const gated = gateAndRankDiscoveryVideos(group, topic, getTopicPolicy(topic), { likedChannelSupply: true });
                 const normTopic = normalizeTopic(topic);
                 const chKey = v => (v && (v.channelId || (v.channelName || "").toLowerCase())) || "";
                 const existingChCounts = new Map();

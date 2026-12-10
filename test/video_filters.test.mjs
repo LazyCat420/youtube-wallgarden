@@ -198,4 +198,65 @@ console.log("Running Video Filter Tests...\n");
   console.log("✅ stale uploads: maturity tapers past 12y, legacy score era-blind");
 }
 
+// Search-result relevance gate: a search row whose title shares no subject
+// token with the query is rejected as `topic-mismatch` before it can wear
+// that query as its topic chip.
+{
+  const { get, state } = boot();
+  const gate = get("gateAndRankDiscoveryVideos");
+  const ledger = () => get("window").wgFeedCandidates();
+  const now = Date.now();
+  const topic = "cast iron skillet restoration";
+  const policy = get("getTopicPolicy")(topic);
+  const mk = (id, title, channelName, form = "broad") => ({
+    id, title, channelName, channelId: "UC" + id, viewCount: 200000, duration: 900,
+    published: now - 3 * 86400e3, isDiscover: true, discoveryTopic: topic, _form: form, _fetchRank: 0,
+  });
+  const rowsFor = () => Object.fromEntries(ledger().map(r => [r.video_id, r]));
+
+  // Zero overlap rejected; one shared subject token kept.
+  const offTopic = mk("off1", "Rescuing an abandoned kitten from the rain", "Kitten Rescue");
+  const oneShared = mk("one1", "Seasoning my skillet every single morning", "Breakfast Daily");
+  const full = mk("full1", "Cast iron skillet restoration with electrolysis", "Rust Lab");
+  const kept = gate([offTopic, oneShared, full], topic, policy).map(v => v.id);
+  assert.ok(!kept.includes("off1"), "zero-overlap search row rejected");
+  assert.ok(kept.includes("one1"), "one shared subject token keeps the row");
+  assert.ok(kept.includes("full1"), "on-topic row kept");
+  let rows = rowsFor();
+  assert.strictEqual(rows.off1.rejected, "topic-mismatch", "ledger records the topic-mismatch reason");
+  assert.strictEqual(rows.off1.accepted, false);
+  assert.strictEqual(rows.one1.rejected, null);
+
+  // Single-token topic: too little query text to judge, kept.
+  const single = gate([mk("single1", "Rescuing an abandoned kitten from the rain", "Kitten Rescue")],
+    "aquascaping", get("getTopicPolicy")("aquascaping"));
+  assert.deepStrictEqual(single.map(v => v.id), ["single1"], "single-token topic is exempt");
+
+  // Liked-channel supply (flag from the call site) is exempt.
+  const supply = gate([mk("sup1", "Rescuing an abandoned kitten from the rain", "Kitten Rescue", "liked-channel")],
+    topic, policy, { likedChannelSupply: true });
+  assert.deepStrictEqual(supply.map(v => v.id), ["sup1"], "liked-channel supply row exempt");
+
+  // A search row from a channel the user liked is exempt too.
+  state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "old fave", channelName: "Kitten Rescue", channelId: "UCk" } } };
+  get("invalidateLikedChannelCache")();
+  const liked = gate([mk("lkd1", "Rescuing an abandoned kitten from the rain", "Kitten Rescue")], topic, policy);
+  assert.deepStrictEqual(liked.map(v => v.id), ["lkd1"], "liked-channel search row exempt");
+  state.ratingStates = {};
+  get("invalidateLikedChannelCache")();
+
+  // Kept rows rank and score exactly as with the gate off.
+  const batch = () => [
+    mk("off1", "Rescuing an abandoned kitten from the rain", "Kitten Rescue"),
+    mk("one1", "Seasoning my skillet every single morning", "Breakfast Daily"),
+    mk("full1", "Cast iron skillet restoration with electrolysis", "Rust Lab"),
+  ];
+  const on = gate(batch(), topic, policy);
+  const off = gate(batch(), topic, policy, { likedChannelSupply: true }).filter(v => v.id !== "off1");
+  assert.deepStrictEqual(on.map(v => v.id), off.map(v => v.id), "kept-row order unchanged");
+  assert.deepStrictEqual(on.map(v => v._rankScore), off.map(v => v._rankScore), "kept-row rank scores unchanged");
+  assert.deepStrictEqual(on.map(v => v.score), off.map(v => v.score), "kept-row legacy scores unchanged");
+  console.log("✅ relevance gate: zero overlap rejected (topic-mismatch); shared token, single-token topic, liked supply/channel kept; ranking unchanged");
+}
+
 console.log("\nAll Video Filter tests passed!");
