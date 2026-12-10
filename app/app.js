@@ -877,7 +877,10 @@ function composeTopicQueue(topics, n) {
         if (!probeDue) return [];
         let served = pickProbeCandidate(topics, now);
         // Every candidate is cooling down: the least recently probed one is a
-        // last resort, at most once per day after the last dead-feed probe.
+        // last resort, at most once per day. The daily window is stamped by every
+        // dead-feed probe, so the fallback can only fire on a day without one.
+        // A label leaving cooldown is served regardless of this window: its own
+        // cooldown is the rate limit, so the window can never starve a feed.
         const lastAt = Number(state.topicProbeLastResortAt);
         const lastResortOpen = !(Number.isFinite(lastAt) && lastAt > 0 && now - lastAt < TOPIC_PROBE_LAST_RESORT_MS);
         if (!served && lastResortOpen) {
@@ -886,8 +889,6 @@ function composeTopicQueue(topics, n) {
         }
         if (!served) return [];
         const phrase = served.phrase.toLowerCase();
-        // Every dead-feed probe restarts the last-resort day, so a feed whose
-        // labels all just cooled down waits a day instead of re-serving one now.
         state.topicProbeLastResortAt = now;
         recordTopicProbe(phrase, now);
         return [phrase];

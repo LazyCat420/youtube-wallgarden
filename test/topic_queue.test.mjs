@@ -520,6 +520,18 @@ console.log("Running Topic Queue Tests...\n");
   for (let i = 0; i < 4; i++) later.push(...plain(get("composeTopicQueue")(state.topics, 5)));
   assert.strictEqual(later.length, 1, "a day later the last resort may serve once more");
   console.log("✅ a dead feed probes each label once per cooldown and the last resort once per day");
+
+  // An off-cooldown serve must not open the all-cooling fallback on the same
+  // day: one label leaves cooldown, the other keeps cooling, and nothing else
+  // is served behind the daily window.
+  state.topicProbeSeq = 0;
+  state.topicProbeLog = { "pottery making": now - 8 * DAY, "hip hop": now };
+  state.topicProbeLastResortAt = now;
+  const mixed = [];
+  for (let i = 0; i < 8; i++) mixed.push(...plain(get("composeTopicQueue")(state.topics, 5)));
+  assert.deepStrictEqual(mixed, ["pottery making"], "the off-cooldown label is served once, the cooling one never");
+  assert.ok(state.topicProbeLastResortAt >= now, "the dead-feed stamp advanced");
+  console.log("✅ off-cooldown serves and the daily fallback never stack");
 }
 
 console.log("\nAll topic queue tests passed.");
