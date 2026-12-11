@@ -15,6 +15,7 @@ Exit code 0 = pass, 1 = fail.
 """
 import http.server
 import json
+import os
 import pathlib
 import socketserver
 import sys
@@ -83,7 +84,9 @@ def main():
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            # SMOKE_CHROMIUM points at a system/CI Chromium when the
+            # ms-playwright cache has no matching build.
+            browser = p.chromium.launch(executable_path=os.environ.get("SMOKE_CHROMIUM") or None)
             ctx = browser.new_context()
             ctx.add_init_script(
                 "(()=>{const s=%s;for(const k in s)localStorage.setItem(k,s[k]);})()"
@@ -169,6 +172,46 @@ def main():
             check("playVideo builds inline player", player["built"] and player["hasSidebar"], str(player))
             check("sidebar action buttons wired", player["sidebarButtons"] >= 4)
             check("playVideo sets currentlyPlaying", player["playing"] is True)
+
+            # 7. Home / Discover split, category feed, era window.
+            modules = page.evaluate(
+                "() => ({tax: !!window.WGTaxonomy, era: !!window.WGEraWindow, disc: !!window.WGDiscover})"
+            )
+            check("new modules load", all(modules.values()), str(modules))
+            home_label = page.locator('.nav-item[data-view="smart-feed"] .nav-label').inner_text()
+            check("home nav renamed", home_label.strip() == "Home", home_label)
+            discover_nav = page.locator('.nav-item[data-view="discover-feed"]')
+            check("discover nav present", discover_nav.count() == 1)
+
+            page.route("**/scraper/collect", lambda r: r.fulfill(
+                status=200, content_type="application/json", body=json.dumps({"items": [
+                    {"video_id": "disc0000001", "title": "Category Pick A", "channel": "Ch A",
+                     "channel_id": "UCa", "published_at": "2012-05-04T00:00:00",
+                     "duration_secs": 300, "view_count": 10},
+                    {"video_id": "disc0000002", "title": "Category Pick B", "channel": "Ch B",
+                     "channel_id": "UCb", "published_at": "2014-01-02T00:00:00",
+                     "duration_secs": 400, "view_count": 20},
+                ]})))
+            discover_nav.click()
+            page.wait_for_timeout(1000)
+            tiles = page.locator("#discover-cat-rail .discover-cat-tile").count()
+            check("discover categories render", tiles >= 8, f"tiles={tiles}")
+            page.locator("#discover-cat-rail .discover-cat-tile").first.click()
+            page.wait_for_timeout(1000)
+            subs = page.locator("#discover-sub-chips .discover-chip").count()
+            cards = page.locator("#discover-grid .video-card").count()
+            check("discover subchips render", subs >= 3, f"subs={subs}")
+            check("discover grid renders cards", cards >= 1, f"cards={cards}")
+            page.fill("#discover-era-before", "2015")
+            page.click("#discover-era-apply")
+            page.wait_for_timeout(800)
+            era_status = page.locator("#discover-era-status").inner_text()
+            check("era window applies", "2015" in era_status, era_status)
+            page.fill("#discover-topic-input", "raku firing")
+            page.click("#discover-topic-add")
+            page.wait_for_timeout(800)
+            custom = page.locator("#discover-custom-chips .discover-chip").count()
+            check("custom topic added", custom >= 1, f"custom={custom}")
 
             browser.close()
     finally:

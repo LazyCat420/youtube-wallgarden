@@ -317,8 +317,8 @@
     </style>
 
     <!-- Non-blocking full CSS via preload pattern -->
-    <link rel="preload" href="app.min.css?v=20261115-v75" as="style" onload="this.onload=null;this.rel='stylesheet'">
-    <noscript><link rel="stylesheet" href="app.min.css?v=20261115-v75"></noscript>
+    <link rel="preload" href="app.min.css?v=20261210-v80" as="style" onload="this.onload=null;this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="app.min.css?v=20261210-v80"></noscript>
 </head>
 <body>
     <div class="app-layout">
@@ -332,9 +332,13 @@
             </div>
 
             <nav class="sidebar-nav">
-                <button class="nav-item active" data-view="smart-feed" title="Discovery Feed">
-                    <svg class="nav-icon icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
-                    <span class="nav-label">Discovery Feed</span>
+                <button class="nav-item active" data-view="smart-feed" title="Home">
+                    <svg class="nav-icon icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
+                    <span class="nav-label">Home</span>
+                </button>
+                <button class="nav-item" data-view="discover-feed" title="Discover by category">
+                    <svg class="nav-icon icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                    <span class="nav-label">Discover</span>
                 </button>
                 <button class="nav-item" data-view="music-feed" title="Music Feed">
                     <svg class="nav-icon icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
@@ -392,7 +396,7 @@
                     <div class="header-search-row">
                         <form id="search-form" class="header-search-bar" action="" onsubmit="return false;">
                             <svg class="icon-svg search-icon" style="width: 16px; height: 16px; margin-right: 0.65rem;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-                            <input type="text" id="input-search-videos" placeholder="Search feed or query YouTube...">
+                            <input type="text" id="input-search-videos" placeholder="Search feed or query YouTube... (tip: before:2015, after:2010)">
                             <button id="btn-clear-search" class="btn-clear-search hidden" title="Clear search" type="button"><svg class="icon-svg icon-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
                             <button id="btn-submit-search" class="btn-submit-search" title="Search YouTube" type="submit">
                                 <svg class="icon-svg icon-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -406,7 +410,7 @@
                         <div class="header-title-area">
                             <div class="header-title-container">
                                 <button id="btn-sidebar-toggle" class="sidebar-toggle" aria-label="Toggle Navigation"><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg></button>
-                                <h1 id="current-view-title">Smart Feed</h1>
+                                <h1 id="current-view-title">Home</h1>
                             </div>
                             <p id="dashboard-status-text" class="status-subtitle">Loading feeds...</p>
                         </div>
@@ -445,6 +449,43 @@
 
                 <div id="video-grid" class="video-grid">
                     <!-- Cards injected dynamically -->
+                </div>
+
+                <!-- Discover (category-first) View -->
+                <div id="discover-feed-container" class="discover-feed-container hidden">
+                    <div class="discover-header-row">
+                        <p class="discover-intro">Browse by category. Pick a theme, drill into its subcategories, add your own topics, and optionally scope the whole view to an era.</p>
+                    </div>
+                    <div id="discover-era-controls" class="discover-era-controls">
+                        <label class="discover-era-field">After
+                            <input id="discover-era-after" class="filter-input discover-era-input" type="number" min="1800" max="2100" step="1" inputmode="numeric" placeholder="2010">
+                        </label>
+                        <label class="discover-era-field">Before
+                            <input id="discover-era-before" class="filter-input discover-era-input" type="number" min="1800" max="2100" step="1" inputmode="numeric" placeholder="2015">
+                        </label>
+                        <button id="discover-era-apply" class="btn btn-primary" type="button">Apply era</button>
+                        <button id="discover-era-clear" class="btn" type="button">Clear</button>
+                        <span id="discover-era-status" class="discover-status"></span>
+                    </div>
+                    <div id="discover-cat-rail" class="discover-cat-rail">
+                        <!-- Category tiles injected by discoverFeed.js -->
+                    </div>
+                    <div id="discover-toolbar" class="discover-toolbar">
+                        <div id="discover-sub-chips" class="discover-sub-chips">
+                            <!-- Subcategory chips injected by discoverFeed.js -->
+                        </div>
+                        <form id="discover-topic-form" class="discover-topic-form" onsubmit="return false;">
+                            <input id="discover-topic-input" class="filter-input" type="text" placeholder="Add a topic to this category...">
+                            <button id="discover-topic-add" class="btn btn-primary" type="submit">Add topic</button>
+                        </form>
+                        <span id="discover-topic-status" class="discover-status"></span>
+                    </div>
+                    <div id="discover-custom-chips" class="discover-custom-chips">
+                        <!-- User-added topic chips injected by discoverFeed.js -->
+                    </div>
+                    <div id="discover-grid" class="video-grid">
+                        <!-- Category videos injected by discoverFeed.js -->
+                    </div>
                 </div>
 
                 <!-- News Feed View -->
@@ -925,7 +966,10 @@
 
     <script src="ontology.js?v=20260916-v70" defer></script>
     <script src="ontologyRenderer.js?v=20260916-v70" defer></script>
-    <script src="app.min.js?v=20261210-v79" defer></script>
+    <script src="taxonomy.js?v=20261210-v80" defer></script>
+    <script src="eraWindow.js?v=20261210-v80" defer></script>
+    <script src="discoverFeed.js?v=20261210-v80" defer></script>
+    <script src="app.min.js?v=20261210-v80" defer></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {

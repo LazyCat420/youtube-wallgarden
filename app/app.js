@@ -81,6 +81,9 @@ let state = {
     },
     currentView: "smart-feed", // 'smart-feed', or search queries
     searchQuery: "",
+    // Active publication window from `before:`/`after:` tokens in a search
+    // (see app/eraWindow.js). Null when the search is unbounded.
+    searchEraRange: null,
     searchHistory: [], // Rolling history of searches (max 10)
     playlists: {}, // id -> { name, createdAt, videos: [] }
     queue: [], // list of queued video objects
@@ -4302,7 +4305,44 @@ function setupEventListeners() {
     setupSearchListeners();
     setupProfilesUI();
     setupHeaderAndLikedListeners();
+    setupDiscoverEraControls();
     setupKeyboardShortcuts();
+}
+
+// Discover view: bind the era window controls (after:/before: years) to
+// WGDiscover.setEraRange(). app/eraWindow.js owns parsing/formatting; this
+// only turns two year inputs into YYYYMMDD bounds.
+function setupDiscoverEraControls() {
+    const applyBtn = document.getElementById("discover-era-apply");
+    const clearBtn = document.getElementById("discover-era-clear");
+    const afterInput = document.getElementById("discover-era-after");
+    const beforeInput = document.getElementById("discover-era-before");
+    const status = document.getElementById("discover-era-status");
+    if (!applyBtn || typeof WGDiscover === "undefined" || !WGDiscover) return;
+
+    const yearBound = (el, endOfPeriod) => {
+        const raw = el && el.value ? parseInt(el.value, 10) : NaN;
+        if (!Number.isFinite(raw) || raw < 1800 || raw > 2100) return null;
+        return `${raw}${endOfPeriod ? "1231" : "0101"}`;
+    };
+    const apply = () => {
+        const range = (typeof WGEraWindow !== "undefined" && WGEraWindow && typeof WGEraWindow.rangeFrom === "function")
+            ? WGEraWindow.rangeFrom({ after: yearBound(afterInput, false), before: yearBound(beforeInput, true) })
+            : { after: yearBound(afterInput, false), before: yearBound(beforeInput, true) };
+        WGDiscover.setEraRange((range.after || range.before) ? range : null);
+        if (status) status.textContent = (range.after || range.before) ? (WGEraWindow && WGEraWindow.describe ? WGEraWindow.describe(range) : "Era filtered") : "";
+    };
+    const clear = () => {
+        if (afterInput) afterInput.value = "";
+        if (beforeInput) beforeInput.value = "";
+        WGDiscover.setEraRange(null);
+        if (status) status.textContent = "";
+    };
+    applyBtn.addEventListener("click", apply);
+    if (clearBtn) clearBtn.addEventListener("click", clear);
+    [afterInput, beforeInput].forEach(el => {
+        if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
+    });
 }
 
 function setupNavListeners() {
@@ -4332,6 +4372,9 @@ function setupNavListeners() {
             state.currentView = btn.dataset.view;
             state.discoverBatchIndex = 0;
             state.discoverMaxReached = false;
+            // Leaving a search view drops its era window; Discover owns its own
+            // control (setupDiscoverEraControls) and Home uses the era prior.
+            state.searchEraRange = null;
             document.getElementById("current-view-title").textContent = btn.querySelector(".nav-label").textContent;
             
             if (state.currentView === "smart-feed") {
@@ -4342,6 +4385,10 @@ function setupNavListeners() {
                 initMusicFeed();
             } else if (state.currentView === "discover-channels") {
                 initDiscoverChannels();
+            } else if (state.currentView === "discover-feed") {
+                if (typeof WGDiscover !== "undefined" && WGDiscover && typeof WGDiscover.mount === "function") {
+                    WGDiscover.mount();
+                }
             }
             
             renderFeed();
@@ -7236,6 +7283,7 @@ function renderFeed() {
     const newsFeedContainer = document.getElementById("news-feed-container");
     const playlistsContainer = document.getElementById("playlists-container");
     const likedVideosContainer = document.getElementById("liked-videos-container");
+    const discoverFeedContainer = document.getElementById("discover-feed-container");
     
     // Setup feed sort dropdown if the current view supports sorting
     const topHeaderActions = document.querySelector(".header-actions");
@@ -7268,8 +7316,21 @@ function renderFeed() {
     if (newsFeedContainer) newsFeedContainer.classList.add("hidden");
     if (playlistsContainer) playlistsContainer.classList.add("hidden");
     if (likedVideosContainer) likedVideosContainer.classList.add("hidden");
+    if (discoverFeedContainer) discoverFeedContainer.classList.add("hidden");
     setupInfiniteScroll();
     
+    // Discover (category-first) view — app/discoverFeed.js owns its own grid,
+    // paging and request cache, so renderFeed only shows the container.
+    if (state.currentView === "discover-feed") {
+        if (grid) grid.classList.add("hidden");
+        if (discoverFeedContainer) discoverFeedContainer.classList.remove("hidden");
+        if (typeof WGDiscover !== "undefined" && WGDiscover) {
+            if (typeof WGDiscover.mount === "function") WGDiscover.mount();
+            if (typeof WGDiscover.render === "function") WGDiscover.render();
+        }
+        return;
+    }
+
     if (state.currentView === "news-feed") {
         if (grid) grid.classList.add("hidden");
         if (newsFeedContainer) newsFeedContainer.classList.remove("hidden");
@@ -8776,6 +8837,31 @@ function renderQueueUI() {
 
 function triggerGlobalSearch(query) {
     if (!query) return;
+
+    // `before:2015` / `after:2010` tokens are an era window, not part of the
+    // query text. See app/eraWindow.js: the tokens become the scraper's
+    // published_after/published_before and are stripped from the search.
+    query = query.trim();
+    let eraRange = null;
+    if (typeof WGEraWindow !== "undefined" && WGEraWindow && typeof WGEraWindow.parse === "function") {
+        const parsed = WGEraWindow.parse(query, Date.now());
+        if (parsed && (parsed.after || parsed.before)) {
+            eraRange = { after: parsed.after, before: parsed.before };
+            query = (parsed.text || "").trim() || query;
+        }
+    }
+    state.searchEraRange = eraRange;
+    const searchLabel = eraRange && WGEraWindow && typeof WGEraWindow.describe === "function"
+        ? `${query} (${WGEraWindow.describe(eraRange)})`
+        : query;
+
+    // Session results are cached per phrase, not per window, so a fresh search
+    // must drop the old window's page before rendering — otherwise an era
+    // change would replay the previous (unbounded or differently bounded)
+    // results. Pagination reuses the same phrase key within one search.
+    const _phraseKey = query.toLowerCase();
+    delete sessionTopicSearchCache[_phraseKey];
+    delete topicSearchPageTokens[_phraseKey];
     
     // If watching a video, minimize to floating miniplayer so search results have full width
     if (state.currentlyPlayingId && document.body.classList.contains("watch-mode")) {
@@ -8783,14 +8869,14 @@ function triggerGlobalSearch(query) {
     }
 
     // Append to search history, keeping max 10
-    state.searchHistory = [query, ...state.searchHistory.filter(q => q.toLowerCase() !== query.toLowerCase())].slice(0, 10);
+    state.searchHistory = [searchLabel, ...state.searchHistory.filter(q => q.toLowerCase() !== searchLabel.toLowerCase())].slice(0, 10);
     saveSearchHistory();
     
     // Switch navigation active states (clear active highlight on menu)
     document.querySelectorAll(".nav-item").forEach(btn => btn.classList.remove("active"));
     
     state.currentView = "search_" + query;
-    document.getElementById("current-view-title").textContent = `Search: "${query}"`;
+    document.getElementById("current-view-title").textContent = `Search: "${searchLabel}"`;
     state.discoverBatchIndex = 0;
     state.discoverMaxReached = false;
     
@@ -9240,8 +9326,16 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
             if (offset > 0 && topicSearchPageTokens[cacheKey]) {
                 pageTokenParam = `&pageToken=${topicSearchPageTokens[cacheKey]}`;
             }
+            // Era window: the Data API takes RFC3339 instants, inclusive.
+            // YYYYMMDD -> YYYY-MM-DDT00:00:00Z (start) / T23:59:59Z (end).
+            let eraParam = "";
+            if (state.searchEraRange && WGEraWindow && WGEraWindow.isActive(state.searchEraRange)) {
+                const isoDay = (ymd, endOfDay) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}T${endOfDay ? "23:59:59" : "00:00:00"}Z`;
+                if (state.searchEraRange.after) eraParam += `&publishedAfter=${encodeURIComponent(isoDay(state.searchEraRange.after, false))}`;
+                if (state.searchEraRange.before) eraParam += `&publishedBefore=${encodeURIComponent(isoDay(state.searchEraRange.before, true))}`;
+            }
             
-            const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(topicPhrase)}&type=video&maxResults=${DISCOVER_BATCH_SIZE}&key=${GOOGLE_API_KEY}${pageTokenParam}`;
+            const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(topicPhrase)}&type=video&maxResults=${DISCOVER_BATCH_SIZE}&key=${GOOGLE_API_KEY}${pageTokenParam}${eraParam}`;
             debug(`[Google API] Fetching search for "${topicPhrase}"`);
             
             const searchResp = await fetch(searchUrl);
@@ -9351,7 +9445,7 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
                 headers: {
                     "Content-Type": "application/json"
                 },
-                body: JSON.stringify({
+                body: JSON.stringify(Object.assign({
                     source: "youtube",
                     query: topicPhrase,
                     limit: DISCOVER_BATCH_SIZE,
@@ -9360,7 +9454,9 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
                     require_transcript: false,
                     stream: true,
                     sort: "relevance"
-                }),
+                }, (state.searchEraRange && typeof WGEraWindow !== "undefined" && WGEraWindow && WGEraWindow.isActive(state.searchEraRange))
+                    ? WGEraWindow.applyToBody({}, state.searchEraRange)
+                    : {})),
                 signal: controller.signal
             });
             clearTimeout(timeoutId);
