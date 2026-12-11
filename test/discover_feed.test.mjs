@@ -5,9 +5,12 @@ import assert from "node:assert/strict";
 console.log("Running Discover Feed Tests...");
 
 const src = fs.readFileSync(new URL("../app/discoverFeed.js", import.meta.url), "utf8");
+const eraSrc = fs.readFileSync(new URL("../app/eraWindow.js", import.meta.url), "utf8");
 
 function makeEl(tag) {
     const attrs = Object.create(null);
+    const listeners = [];
+    const live = (type) => listeners.filter((l) => l.type === type && !(l.signal && l.signal.aborted));
     const el = {
         tagName: tag,
         children: [],
@@ -33,8 +36,15 @@ function makeEl(tag) {
         setAttribute(k, v) { attrs[k] = String(v); },
         getAttribute(k) { return k in attrs ? attrs[k] : null; },
         removeAttribute(k) { delete attrs[k]; },
-        addEventListener() {},
-        removeEventListener() {},
+        addEventListener(type, fn, opts) {
+            listeners.push({ type, fn, signal: opts && opts.signal ? opts.signal : null });
+        },
+        removeEventListener(type, fn) {
+            const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
+            if (i >= 0) listeners.splice(i, 1);
+        },
+        listenerCount: (type) => live(type).length,
+        dispatch(type, event) { live(type).forEach((l) => l.fn(event)); },
         get firstChild() { return el.children[0] || null; }
     };
     return el;
@@ -50,6 +60,14 @@ for (const id of [
 }
 
 const fetchCalls = [];
+const okResponse = (items) => ({ ok: true, json: async () => ({ items }) });
+const DEFAULT_ITEMS = [
+    { video_id: "v1", title: "First", channel: "Chan", published_at: "2026-01-01T00:00:00Z", duration_secs: 100 },
+    { video_id: "v2", title: "Second", channel: "Chan", published_at: "2026-02-01T00:00:00Z", duration_secs: 120 }
+];
+const defaultFetch = async () => okResponse(DEFAULT_ITEMS);
+let fetchImpl = defaultFetch;
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const store = new Map();
 const documentStub = {
     getElementById: (id) => ids.get(id) || null,
@@ -68,21 +86,13 @@ const ctx = {
         setItem: (k, v) => store.set(k, String(v)),
         removeItem: (k) => store.delete(k)
     },
-    fetch: async (url, opts) => {
+    fetch: (url, opts) => {
         fetchCalls.push({ url, opts, body: JSON.parse(opts.body) });
-        return {
-            ok: true,
-            json: async () => ({
-                items: [
-                    { video_id: "v1", title: "First", channel: "Chan", published_at: "2026-01-01T00:00:00Z", duration_secs: 100 },
-                    { video_id: "v2", title: "Second", channel: "Chan", published_at: "2026-02-01T00:00:00Z", duration_secs: 120 }
-                ]
-            })
-        };
+        return fetchImpl(url, opts);
     },
     setTimeout,
     clearTimeout,
-    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    AbortController,
     Map
 };
 ctx.window = ctx;
@@ -154,22 +164,35 @@ assert.deepEqual(
         after: "2020-01-01T00:00:00Z",
         before: "2021-01-01T00:00:00Z"
     });
-    assert.equal(ranged.published_after, "2020-01-01T00:00:00Z");
-    assert.equal(ranged.published_before, "2021-01-01T00:00:00Z");
+    // Without WGEraWindow the local fallback still emits YYYYMMDD only.
+    assert.equal(ranged.published_after, "20200101");
+    assert.equal(ranged.published_before, "20210101");
+    const junkBare = WG.buildCollectBody("ambient", { after: "nope", before: "20151231" });
+    assert.equal("published_after" in junkBare, false, "an unparseable bound is dropped, not sent raw");
+    assert.equal(junkBare.published_before, "20151231");
 
+    // Regression: the body goes through WGEraWindow.rangeFrom, so ISO instants,
+    // dashed dates, epochs and alias keys all reach the scraper as YYYYMMDD.
+    const seen = [];
     ctx.WGEraWindow = {
-        applyToBody(body, range) {
-            body.eraTag = "hooked";
-            body.published_after = range.published_after;
-            body.published_before = range.published_before;
-        }
+        rangeFrom(range) { seen.push(plain(range)); return { after: "20100101", before: null }; }
     };
-    const hooked = WG.buildCollectBody("ambient", {
-        published_after: "A", published_before: "B"
+    const hooked = WG.buildCollectBody("ambient", { published_after: "A", published_before: "B" });
+    eq(seen, [{ after: "A", before: "B" }]);
+    assert.equal(hooked.published_after, "20100101");
+    assert.equal("published_before" in hooked, false);
+    delete ctx.WGEraWindow;
+
+    vm.runInContext(eraSrc, ctx);
+    assert.ok(ctx.WGEraWindow && typeof ctx.WGEraWindow.rangeFrom === "function");
+    const real = WG.buildCollectBody("ambient", {
+        after: "2020-01-01T00:00:00Z", before: Date.UTC(2021, 0, 1)
     });
-    assert.equal(hooked.eraTag, "hooked");
-    assert.equal(hooked.published_after, "A");
-    assert.equal(hooked.published_before, "B");
+    assert.equal(real.published_after, "20200101");
+    assert.equal(real.published_before, "20210101");
+    const realJunk = WG.buildCollectBody("ambient", { after: "nope", before: "2015-13-01" });
+    assert.equal("published_after" in realJunk, false);
+    assert.equal("published_before" in realJunk, false);
     delete ctx.WGEraWindow;
 }
 
@@ -240,6 +263,9 @@ assert.deepEqual(
     );
     assert.equal(state.cache["music-videos"][0].discoveryTopic, "chillhop");
     assert.equal(state.cache["music-videos"][0].isDiscover, true);
+    // Regression: published is epoch ms, like every other collector call site.
+    assert.equal(state.cache["music-videos"][0].published, Date.parse("2026-01-01T00:00:00Z"));
+    assert.equal(state.cache["music-videos"][1].published, Date.parse("2026-02-01T00:00:00Z"));
     assert.ok(ids.get("discover-grid").children.length >= 1, "grid received appended nodes");
     assert.match(ids.get("discover-topic-status").textContent, /chillhop/);
 
@@ -250,6 +276,176 @@ assert.deepEqual(
     assert.equal(dupe.ok, false);
     assert.equal(dupe.reason, "duplicate");
     assert.equal(fetchCalls.length, 1, "duplicate never refetches");
+}
+
+/* --- mapItem: absent/unparseable published_at becomes null --- */
+{
+    WG.resetState();
+    fetchImpl = async () => okResponse([
+        { video_id: "n1", title: "No date" },
+        { video_id: "n2", title: "Bad date", published_at: "sometime last week" },
+        { video_id: "n3", title: "Empty date", published_at: "" }
+    ]);
+    await WG.addCustomTopic("undated");
+    eq(WG.state.cache["music-videos"].map((v) => v.published), [null, null, null]);
+    fetchImpl = defaultFetch;
+}
+
+/* --- failed/aborted requests are not cached as an empty result --- */
+{
+    const abortError = Object.assign(new Error("aborted"), { name: "AbortError" });
+    const failures = [
+        async () => ({ ok: false, status: 502, json: async () => ({}) }),
+        async () => { throw new Error("network down"); },
+        async () => { throw abortError; }
+    ];
+    for (const failing of failures) {
+        WG.resetState();
+        fetchCalls.length = 0;
+        fetchImpl = failing;
+        const failed = await WG.addCustomTopic("flaky topic");
+        assert.equal(failed.ok, true, "the topic itself is still added");
+        eq(failed.videos, []);
+        assert.match(ids.get("discover-topic-status").textContent, /fetch failed/);
+        assert.equal(WG.state.cache["music-videos"], undefined);
+
+        fetchImpl = defaultFetch;
+        WG.removeTopic(WG.state, "music-videos", "flaky topic");
+        const retried = await WG.addCustomTopic("flaky topic");
+        assert.equal(fetchCalls.length, 2, "a failure must not be served from the cache");
+        eq(retried.videos.map((v) => v.id), ["v1", "v2"]);
+    }
+
+    // Same for a whole category slate: every query is retried after a failure.
+    WG.resetState();
+    fetchCalls.length = 0;
+    fetchImpl = failures[0];
+    eq(await WG.loadCategory("gaming"), []);
+    assert.equal(fetchCalls.length, 3);
+    fetchImpl = defaultFetch;
+    const reloaded = await WG.loadCategory("gaming");
+    assert.equal(fetchCalls.length, 6, "failed slate queries refetch instead of hitting the cache");
+    eq(reloaded.map((v) => v.id), ["v1", "v2"]);
+}
+
+/* --- response cache is bounded (hard cap 200, oldest evicted) --- */
+{
+    WG.resetState();
+    fetchCalls.length = 0;
+    const readd = async (phrase) => {
+        assert.equal((await WG.addCustomTopic(phrase)).ok, true);
+        WG.removeTopic(WG.state, "music-videos", phrase);
+    };
+    for (let i = 0; i <= 200; i += 1) await readd("bounded topic " + i);
+    assert.equal(fetchCalls.length, 201);
+    await readd("bounded topic 200");
+    assert.equal(fetchCalls.length, 201, "a recent entry is still served from the cache");
+    await readd("bounded topic 0");
+    assert.equal(fetchCalls.length, 202, "the oldest entry was evicted at the cap");
+}
+
+/* --- addCustomTopic drops a response that outlived its category --- */
+{
+    const grid = ids.get("discover-grid");
+    const status = ids.get("discover-topic-status");
+    const deferred = () => {
+        let release;
+        const impl = () => new Promise((resolve) => { release = () => resolve(okResponse(DEFAULT_ITEMS)); });
+        return { impl, release: () => release() };
+    };
+
+    // (a) the user switched category, which reloaded the grid.
+    WG.resetState();
+    let slow = deferred();
+    fetchImpl = slow.impl;
+    let pending = WG.addCustomTopic("slow topic");
+    fetchImpl = async () => okResponse([{ video_id: "g1", title: "Gaming" }]);
+    await WG.loadCategory("gaming");
+    let statusBefore = status.textContent;
+    let gridBefore = grid.children.length;
+    slow.release();
+    let late = await pending;
+    eq(late, { ok: true, reason: "", videos: [] });
+    assert.equal(WG.state.cache["music-videos"], undefined, "old category cache is not written");
+    eq(WG.state.cache.gaming.map((v) => v.id), ["g1"]);
+    assert.equal(grid.children.length, gridBefore, "old category videos never reach the new grid");
+    assert.equal(status.textContent, statusBefore, "status is not overwritten by the stale response");
+
+    // (b) the selected category changed without a reload in between.
+    WG.resetState();
+    slow = deferred();
+    fetchImpl = slow.impl;
+    pending = WG.addCustomTopic("slow topic two");
+    WG.state.selectedCategory = "gaming";
+    statusBefore = status.textContent;
+    gridBefore = grid.children.length;
+    slow.release();
+    late = await pending;
+    eq(late.videos, []);
+    eq(WG.state.cache, {});
+    assert.equal(grid.children.length, gridBefore);
+    assert.equal(status.textContent, statusBefore);
+
+    // (c) a stale failure does not overwrite the status either.
+    WG.resetState();
+    let fail;
+    fetchImpl = () => new Promise((resolve, reject) => { fail = () => reject(new Error("late")); });
+    pending = WG.addCustomTopic("slow topic three");
+    WG.state.selectedCategory = "gaming";
+    statusBefore = status.textContent;
+    fail();
+    await pending;
+    assert.equal(status.textContent, statusBefore);
+    fetchImpl = defaultFetch;
+}
+
+/* --- mount binds once per element and resetState unbinds --- */
+{
+    WG.resetState();
+    store.clear();
+    const container = ids.get("discover-feed-container");
+    const input = ids.get("discover-topic-input");
+    const addButton = ids.get("discover-topic-add");
+    addButton.id = "discover-topic-add";
+    addButton.type = "button";
+    const clickAdd = async (phrase) => {
+        input.value = phrase;
+        container.dispatch("click", { target: addButton });
+        await tick();
+    };
+
+    assert.equal(WG.mount(), true);
+    assert.equal(WG.mount(), false, "same element is never bound twice");
+    assert.equal(container.listenerCount("click"), 1);
+    assert.equal(container.listenerCount("submit"), 1);
+    assert.equal(ctx.__wgDiscoverMount.el, container);
+
+    WG.resetState();
+    assert.equal(container.listenerCount("click"), 0, "resetState removes the click listener");
+    assert.equal(container.listenerCount("submit"), 0, "resetState removes the submit listener");
+    assert.equal(WG.mount(), true, "re-mount after resetState binds again");
+    assert.equal(container.listenerCount("click"), 1);
+    assert.equal(container.listenerCount("submit"), 1);
+
+    fetchCalls.length = 0;
+    await clickAdd("remount topic");
+    assert.equal(fetchCalls.length, 1, "one click, one fetch after a re-mount");
+    assert.equal(WG.state.customTopics["music-videos"].length, 1);
+    assert.match(ids.get("discover-topic-status").textContent, /queued|no new videos/,
+        "status is not flipped to the duplicate message by a second handler");
+
+    // A replaced container gets the listeners; the old one loses them.
+    const replacement = makeEl("div");
+    ids.set("discover-feed-container", replacement);
+    assert.equal(WG.mount(), true, "a different element re-attaches");
+    assert.equal(container.listenerCount("click"), 0);
+    assert.equal(container.listenerCount("submit"), 0);
+    assert.equal(replacement.listenerCount("click"), 1);
+    assert.equal(replacement.listenerCount("submit"), 1);
+    ids.set("discover-feed-container", container);
+    WG.resetState();
+    assert.equal(replacement.listenerCount("click"), 0);
+    store.clear();
 }
 
 /* --- accessors --- */

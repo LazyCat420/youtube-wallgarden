@@ -147,4 +147,37 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
     console.log("✅ matches() range semantics");
 }
 
+// 10. rangeFrom accepts every stamp shape callers hand it, rejects the rest.
+{
+    const iso = WGEraWindow.rangeFrom({ after: "2020-01-01T00:00:00Z", before: "2021-06-30T23:59:59.999Z" });
+    assert.deepStrictEqual(plain(iso), { after: "20200101", before: "20210630" }, "ISO instants map to their UTC date");
+
+    const offset = WGEraWindow.rangeFrom({ after: "2020-01-01T00:30:00+02:00" });
+    assert.strictEqual(offset.after, "20191231", "an offset instant uses the UTC date");
+
+    const epoch = WGEraWindow.rangeFrom({ after: Date.UTC(2020, 0, 1), before: Date.UTC(2021, 0, 1) / 1000 });
+    assert.deepStrictEqual(plain(epoch), { after: "20200101", before: "20210101" }, "epoch ms and seconds");
+
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: " 2020-01-01 " }).after, "20200101");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "20200101" }).after, "20200101");
+
+    for (const bad of [
+        "2020", "2020-01", "2020-0101", "20-200101", "2020-1-1", "2020/01/01", "January 1, 2020",
+        "2020-02-30", "2020-02-30T00:00:00Z", "2020-13-01T00:00:00Z", "2020-01-01Tgarbage",
+        "", "1577836800", NaN, Infinity, 8.64e15 + 1, true, {}, [], null, undefined
+    ]) {
+        assert.strictEqual(WGEraWindow.rangeFrom({ after: bad }).after, null, `rejects ${String(bad)}`);
+    }
+
+    assert.strictEqual(WGEraWindow.isActive({ after: "2020-01-01T00:00:00Z" }), true);
+    assert.strictEqual(WGEraWindow.describe({ after: "2020-01-01T00:00:00Z" }), "after 2020");
+    assert.deepStrictEqual(
+        plain(WGEraWindow.applyToBody({ query: "x" }, { after: "2020-01-01T00:00:00Z" })),
+        { query: "x", published_after: "20200101" }
+    );
+    assert.strictEqual(WGEraWindow.matches("2019-06-01", { after: "2020-01-01T00:00:00Z" }), false);
+    assert.strictEqual(WGEraWindow.matches("2020-06-01", { after: "2020-01-01T00:00:00Z" }), true);
+    console.log("✅ rangeFrom accepts YYYYMMDD, dashed, ISO instants and epochs");
+}
+
 console.log("\nAll Era Window tests passed.");

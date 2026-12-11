@@ -7,13 +7,15 @@
  *
  * Soft dependencies, resolved at call time only:
  *   - window.WGTaxonomy  (optional): category labels/default queries/subs
- *   - window.WGEraWindow (optional): applyToBody(body, range), matches(video, range)
+ *   - window.WGEraWindow (optional): rangeFrom(range), matches(published, range)
  *   - app.js globals     (optional): createVideoCard, playVideo, escapeHTML
  */
 (function (root) {
     "use strict";
 
     var CACHE_TTL_MS = 120000;
+    var CACHE_MAX_ENTRIES = 200;
+    var STAMP_RE = /^\d{8}$/;
     var MAX_TOPICS_PER_CATEGORY = 25;
     var MAX_FETCHES_PER_SLATE = 3;
     var DEFAULT_MERGE_MAX = 24;
@@ -436,20 +438,23 @@
             sort: "relevance"
         };
         if (!range) return body;
-        var era = eraWindow();
-        if (era && typeof era.applyToBody === "function") {
-            try {
-                var applied = era.applyToBody(body, range);
-                if (applied && typeof applied === "object") body = applied;
-            } catch (e) { /* fall through to local bounds */ }
-        }
+        // The scraper only understands YYYYMMDD, so every bound is normalized
+        // (WGEraWindow.rangeFrom when loaded, compactStamp otherwise) and a
+        // bound that does not normalize is dropped rather than sent raw.
         var bounds = eraRangeBounds(range);
-        if (body.published_after === undefined && bounds.after !== null) {
-            body.published_after = bounds.after;
+        var era = eraWindow();
+        var normalized = null;
+        if (era && typeof era.rangeFrom === "function") {
+            try { normalized = era.rangeFrom(bounds); } catch (e) { normalized = null; }
         }
-        if (body.published_before === undefined && bounds.before !== null) {
-            body.published_before = bounds.before;
+        if (!normalized || typeof normalized !== "object") {
+            normalized = {
+                after: bounds.after === null ? null : compactStamp(bounds.after),
+                before: bounds.before === null ? null : compactStamp(bounds.before)
+            };
         }
+        if (STAMP_RE.test(normalized.after)) body.published_after = normalized.after;
+        if (STAMP_RE.test(normalized.before)) body.published_before = normalized.before;
         return body;
     }
 
@@ -670,6 +675,15 @@
         inFlight = new Map();
     }
 
+    /* Epoch ms like every other collector call site, null when the item
+       carries no parseable date. */
+    function publishedMs(value) {
+        if (typeof value === "number") return isFinite(value) ? value : null;
+        if (typeof value !== "string" || !value) return null;
+        var time = Date.parse(value);
+        return isFinite(time) ? time : null;
+    }
+
     function mapItem(item, query) {
         if (!item || !item.video_id) return null;
         return {
@@ -677,7 +691,7 @@
             title: item.title || "",
             channelName: item.channel || "",
             channelId: item.channel_id || "",
-            published: item.published_at,
+            published: publishedMs(item.published_at),
             duration: item.duration_secs,
             viewCount: item.view_count,
             discoveryTopic: query,
@@ -692,8 +706,11 @@
         return [];
     }
 
+    /* Resolves the item list on success and null on any failure (no fetch,
+       non-2xx, network error, timeout/abort, unreadable body), so callers can
+       tell "the scraper found nothing" from "the request never worked". */
     async function requestCollect(body) {
-        if (typeof fetch !== "function") return [];
+        if (typeof fetch !== "function") return null;
         var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
         var timer = null;
         if (controller && typeof setTimeout === "function") {
@@ -709,16 +726,35 @@
             };
             if (controller) options.signal = controller.signal;
             var resp = await fetch("/scraper/collect", options);
-            if (!resp || !resp.ok) return [];
-            var data = typeof resp.json === "function" ? await resp.json() : null;
+            if (!resp || !resp.ok) return null;
+            if (typeof resp.json !== "function") return null;
+            var data = await resp.json();
+            if (!data || typeof data !== "object") return null;
             return extractItems(data);
         } catch (e) {
-            return [];
+            return null;
         } finally {
             clearTimeout(timer);
         }
     }
 
+    /* Drop expired entries, then the oldest ones until there is room for one
+       more (Map iterates in insertion order). */
+    function cacheStore(key, videos) {
+        var now = Date.now();
+        responseCache.delete(key);
+        responseCache.forEach(function (entry, entryKey) {
+            if ((now - entry.at) >= CACHE_TTL_MS) responseCache.delete(entryKey);
+        });
+        var keys = responseCache.keys();
+        while (responseCache.size >= CACHE_MAX_ENTRIES) {
+            responseCache.delete(keys.next().value);
+        }
+        responseCache.set(key, { at: now, videos: videos });
+    }
+
+    /* Resolves the mapped videos; rejects when the request failed, timed out
+       or was aborted. Only successful responses are cached. */
     function fetchVideosForQuery(body) {
         var key = JSON.stringify(body);
         var now = Date.now();
@@ -729,15 +765,14 @@
         if (inFlight.has(key)) return inFlight.get(key);
         var query = body && body.query ? String(body.query) : "";
         var promise = requestCollect(body).then(function (items) {
+            if (!Array.isArray(items)) throw new Error("discover collect failed");
             var videos = [];
             items.forEach(function (item) {
                 var video = mapItem(item, query);
                 if (video) videos.push(video);
             });
-            responseCache.set(key, { at: Date.now(), videos: videos });
+            cacheStore(key, videos);
             return videos;
-        }).catch(function () {
-            return [];
         });
         promise.then(function () { inFlight.delete(key); }, function () { inFlight.delete(key); });
         inFlight.set(key, promise);
@@ -864,6 +899,8 @@
     }
 
     function prependFreshVideos(categoryId, videos) {
+        // The grid shows state.selectedCategory; never draw another one into it.
+        if (state.selectedCategory !== categoryId) return [];
         var grid = elById("discover-grid");
         var existing = state.cache && Array.isArray(state.cache[categoryId]) ? state.cache[categoryId] : [];
         var seen = Object.create(null);
@@ -908,6 +945,7 @@
         var rendered = Object.create(null);
         var collected = [];
         var skeletonVisible = true;
+        var failed = 0;
 
         var tasks = queries.map(function (query) {
             var body = buildCollectBody(query, activeRange);
@@ -930,6 +968,7 @@
                 mergeIntoSlate(state, catId, videos || []);
                 return fresh;
             }).catch(function () {
+                failed += 1;
                 return [];
             });
         });
@@ -938,7 +977,9 @@
             if (seq !== loadSeq) return collected;
             clearSkeletons(grid);
             if (!collected.length || !gridHasCards(grid)) {
-                showEmptyMessage(grid, options.emptyMessage || "Nothing new for this category yet.");
+                showEmptyMessage(grid, failed === queries.length
+                    ? "Could not load this category. Try again in a moment."
+                    : (options.emptyMessage || "Nothing new for this category yet."));
             }
             return collected;
         });
@@ -972,7 +1013,15 @@
         if (input) input.value = "";
         setStatus("Added \u201c" + clean + "\u201d \u00b7 fetching\u2026");
         var body = buildCollectBody(clean, activeRange);
+        var seq = loadSeq;
+        // Stale once the grid was reloaded or the category changed underneath
+        // this request: the response then belongs to a slate no longer shown.
+        var isStale = function () {
+            return seq !== loadSeq || state.selectedCategory !== catId;
+        };
+        var staleResult = { ok: true, reason: "", videos: [] };
         return fetchVideosForQuery(body).then(function (videos) {
+            if (isStale()) return staleResult;
             var fresh = prependFreshVideos(catId, videos || []);
             mergeIntoSlate(state, catId, videos || []);
             if (fresh.length) {
@@ -983,6 +1032,7 @@
             }
             return { ok: true, reason: "", videos: fresh };
         }).catch(function () {
+            if (isStale()) return staleResult;
             setStatus("Added \u201c" + clean + "\u201d \u00b7 fetch failed, try again later");
             return { ok: true, reason: "", videos: [] };
         });
@@ -1058,13 +1108,30 @@
         if (Object.keys(topics).length) state.customTopics = topics;
     }
 
+    /* Detach the delegated listeners from whichever element mount() bound. */
+    function unbindMount() {
+        var mounted = root.__wgDiscoverMount;
+        root.__wgDiscoverMount = null;
+        if (!mounted) return;
+        if (mounted.controller) {
+            try { mounted.controller.abort(); } catch (e) { /* already aborted */ }
+        } else if (mounted.el && typeof mounted.el.removeEventListener === "function") {
+            mounted.el.removeEventListener("click", handleClick);
+            mounted.el.removeEventListener("submit", handleSubmit);
+        }
+    }
+
     function mount() {
         var container = elById("discover-feed-container");
         if (!container || typeof container.addEventListener !== "function") return false;
-        if (root.__wgDiscoverMounted) return false;
-        root.__wgDiscoverMounted = true;
-        container.addEventListener("click", handleClick);
-        container.addEventListener("submit", handleSubmit);
+        var mounted = root.__wgDiscoverMount;
+        if (mounted && mounted.el === container) return false;
+        unbindMount(); // the recorded element was replaced: move the listeners
+        var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        var listenerOptions = controller ? { signal: controller.signal } : undefined;
+        container.addEventListener("click", handleClick, listenerOptions);
+        container.addEventListener("submit", handleSubmit, listenerOptions);
+        root.__wgDiscoverMount = { el: container, controller: controller };
         loadPersistedTopics();
         loadSeq += 1; // cancel any in-flight render from a previous mount
         renderCategoryRail();
@@ -1100,7 +1167,7 @@
         loadSeq += 1;
         skeletonNodes = [];
         resetFetchCache();
-        root.__wgDiscoverMounted = false;
+        unbindMount();
         return state;
     }
 

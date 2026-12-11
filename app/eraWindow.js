@@ -58,17 +58,43 @@
         return `${year}${PAD(month)}${PAD(day)}`;
     }
 
-    // YYYYMMDD string or null.
+    const STAMP_RE = /^(\d{4})(\d{2})(\d{2})$/;
+    const DASHED_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+    const INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ]\d{2}:\d{2}/;
+    // Below this magnitude a number is epoch seconds, above it epoch ms.
+    const EPOCH_MS_FLOOR = 1e11;
+
+    function validDate(y, mo, d) {
+        return mo >= 1 && mo <= 12 && d >= 1 && d <= daysInMonth(y, mo);
+    }
+
+    function utcStamp(ms) {
+        const d = new Date(ms);
+        if (!isFinite(d.getTime())) return null;
+        const y = d.getUTCFullYear();
+        if (y < 0 || y > 9999) return null;
+        return `${String(y).padStart(4, "0")}${PAD(d.getUTCMonth() + 1)}${PAD(d.getUTCDate())}`;
+    }
+
+    // Accepts YYYYMMDD, YYYY-MM-DD, a full ISO instant (its UTC date) or an
+    // epoch number in ms or seconds. Returns YYYYMMDD, or null for anything else.
     function normalizeStamp(value) {
+        if (typeof value === "number") {
+            if (!isFinite(value)) return null;
+            return utcStamp(Math.abs(value) < EPOCH_MS_FLOOR ? value * 1000 : value);
+        }
         if (typeof value !== "string") return null;
-        const v = value.replace(/-/g, "");
-        if (!/^\d{8}$/.test(v)) return null;
-        const y = Number(v.slice(0, 4));
-        const mo = Number(v.slice(4, 6));
-        const d = Number(v.slice(6, 8));
-        if (mo < 1 || mo > 12) return null;
-        if (d < 1 || d > daysInMonth(y, mo)) return null;
-        return v;
+        const v = value.trim();
+        const plain = STAMP_RE.exec(v) || DASHED_RE.exec(v);
+        if (plain) {
+            if (!validDate(Number(plain[1]), Number(plain[2]), Number(plain[3]))) return null;
+            return `${plain[1]}${plain[2]}${plain[3]}`;
+        }
+        const instant = INSTANT_RE.exec(v);
+        if (!instant) return null;
+        if (!validDate(Number(instant[1]), Number(instant[2]), Number(instant[3]))) return null;
+        const t = Date.parse(v);
+        return isFinite(t) ? utcStamp(t) : null;
     }
 
     function parse(text, nowMs) {
