@@ -382,30 +382,40 @@
         return { ok: removed > 0, removed: removed };
     }
 
-    /* Query slate for one category: default queries first, then the user's
-       custom topics; deduped case-insensitively on the trimmed phrase. */
+    /* Query slate for one category: default queries then the user's custom
+       topics, deduped case-insensitively on the trimmed phrase. A limit keeps
+       one default query and gives the rest of the budget to custom topics, so
+       a saved topic is still fetched on reload (it used to be cut off). */
     function slateFor(stateRef, categoryId, limit) {
-        var out = [];
         var seen = Object.create(null);
-        function push(value) {
-            var text = String(value == null ? "" : value).trim();
-            if (!text) return;
-            var key = text.toLowerCase();
-            if (seen[key]) return;
-            seen[key] = 1;
-            out.push(text);
+        function collect(target) {
+            return function (value) {
+                var text = String(value == null ? "" : value).trim();
+                if (!text) return;
+                var key = text.toLowerCase();
+                if (seen[key]) return;
+                seen[key] = 1;
+                target.push(text);
+            };
         }
+        var defaults = [];
+        var customs = [];
+        var pushDefault = collect(defaults);
+        var pushCustom = collect(customs);
         var cat = findCategory(categoryId);
         var sub = stateRef ? findSub(cat, stateRef.selectedSub) : null;
-        if (sub) normalizeQueries(sub.queries).forEach(push);
-        defaultQueriesFor(cat, categoryId).forEach(push);
+        if (sub) normalizeQueries(sub.queries).forEach(pushDefault);
+        defaultQueriesFor(cat, categoryId).forEach(pushDefault);
         if (stateRef && stateRef.customTopics && Array.isArray(stateRef.customTopics[categoryId])) {
             stateRef.customTopics[categoryId].forEach(function (topic) {
-                push(topic && topic.phrase);
+                pushCustom(topic && topic.phrase);
             });
         }
-        if (typeof limit === "number" && limit > 0) return out.slice(0, limit);
-        return out;
+        if (typeof limit === "number" && limit > 0) {
+            var reserved = Math.min(customs.length, Math.max(0, limit - 1));
+            return defaults.slice(0, Math.max(0, limit - reserved)).concat(customs.slice(0, reserved));
+        }
+        return defaults.concat(customs);
     }
 
     /* ------------------------------------------------------------------

@@ -146,8 +146,13 @@ assert.deepEqual(
     const slate = WG.slateFor(s, "music-videos", 10);
     eq(slate, ["official music video", "new music video", "live performance", "Custom Beat"]);
     const limited = WG.slateFor(s, "music-videos", 2);
-    eq(limited, ["official music video", "new music video"]);
+    eq(limited, ["official music video", "Custom Beat"]);
     eq(WG.slateFor(s, "music-videos", 25).length, 4);
+    /* Two customs and a three-query budget: one default + both customs. */
+    WG.addTopic(s, "music-videos", "Vinyl Rips", 3);
+    eq(WG.slateFor(s, "music-videos", 3), ["official music video", "Custom Beat", "Vinyl Rips"]);
+    /* The loadCategory budget itself keeps a custom topic reachable. */
+    eq(WG.slateFor(s, "music-videos", 3).some((q) => /custom beat|vinyl rips/i.test(q)), true);
 }
 
 /* --- buildCollectBody shape, era range, absence of range --- */
