@@ -213,6 +213,20 @@ def main():
             custom = page.locator("#discover-custom-chips .discover-chip").count()
             check("custom topic added", custom >= 1, f"custom={custom}")
 
+            # 8. Era-only search names no topic: it must not search the token.
+            page.locator('.nav-item[data-view="smart-feed"]').click()
+            page.wait_for_timeout(300)
+            page.fill("#input-search-videos", "before:2015")
+            page.press("#input-search-videos", "Enter")
+            page.wait_for_timeout(500)
+            era_only = {
+                "title": page.locator("#current-view-title").inner_text(),
+                "view": page.evaluate("() => state.currentView"),
+            }
+            check("era-only search refuses to search the token",
+                  era_only["view"] == "smart-feed" and "before:2015" not in era_only["title"],
+                  str(era_only))
+
             browser.close()
     finally:
         httpd.shutdown()

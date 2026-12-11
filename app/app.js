@@ -8847,8 +8847,16 @@ function triggerGlobalSearch(query) {
         const parsed = WGEraWindow.parse(query, Date.now());
         if (parsed && (parsed.after || parsed.before)) {
             eraRange = { after: parsed.after, before: parsed.before };
-            query = (parsed.text || "").trim() || query;
+            // Strip the token even when it is the whole search: `before:2015`
+            // alone names no topic, and searching the literal token would
+            // return results for the operator instead of the era. The guard
+            // below asks for a phrase instead.
+            query = (parsed.text || "").trim();
         }
+    }
+    if (!query) {
+        updateStatusText("Add a topic with the era window, e.g. \"lofi before:2015\".");
+        return;
     }
     state.searchEraRange = eraRange;
     const searchLabel = eraRange && WGEraWindow && typeof WGEraWindow.describe === "function"
