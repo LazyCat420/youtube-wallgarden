@@ -54,3 +54,25 @@ No, before this change. `before:`/`after:` appeared only as JavaScript loop vari
 - `pytest tests/test_youtube_era_window.py` in trading-service.
 - Superseded `agents/scraper-service` draft removed; that repo's `/app` is a build copy.
 - Live smoke: serve `app/`, navigate Home → Discover, pick a category, add a topic, set era window.
+
+## Landed
+- youtube-wallgarden `master` `f40d4ad` (commits 2651781, 945f9a4, 02c21cc, 9a60942, 747d611, f40d4ad), deployed to the NAS container `f40d4ad`; page serves `v=20261210-v80`, nav has Home/Discover, `#discover-feed-container` present.
+- trading-service `master` `2ebdb025` (15eb5e88 + 2ebdb025), scraper-service redeployed from it (`main@79543a9`).
+- Docs: `apps/doc-client` 9511147c/a600041c (wallgarden chapters + index) and 571d3bae/b7405df7/47bbef2c (scraper era-window decision in the agent project + hub index).
+
+## Post-landing audit fixes (747d611, f40d4ad)
+- `mount()` binds through one `AbortController`, aborted in `resetState()`; re-mount no longer double re-binds listeners.
+- `addCustomTopic()`/`prependFreshVideos()` drop responses whose load sequence or selected category changed.
+- `normalizeStamp()` accepts YYYYMMDD, YYYY-MM-DD, ISO instants and epoch numbers; collect body normalized via `WGEraWindow.rangeFrom()`.
+- Failed/timeout/aborted collects are no longer cached as an empty slate; cache sweeps expired keys, capped at 200.
+- `mapItem()` publishes epoch ms; `slateFor()` reserves up to `limit-1` slots for custom topics so a saved topic is still fetched on category reload.
+
+## Live verification (deployed scraper, 2026-12-11)
+- `published_before=20100101` + "official music video" -> Linkin Park "In The End" (2009-12-11, `published_at_estimated: true`).
+- `published_after=20240101&published_before=20250101` + "live performance" -> three 2024-12-11 rows.
+- `published_before="20xx"` -> HTTP 422 "must be an 8-digit YYYYMMDD date (e.g. 20150331)".
+- Local: `npm test` exit 0, playwright smoke 21/21, `test/era_search_wiring.test.mjs` exit 0.
+
+## Known limits
+- yt-dlp `upload_date` is approximate (about a year), so `before:2015` is a soft boundary; every affected row is flagged `published_at_estimated`.
+- No embeddings anywhere in the pipeline: topic similarity is lexical (token overlap, Jaccard) plus the co-like `brain_graph` personalization; an embedding-based topic model is a future upgrade, not part of this change.
