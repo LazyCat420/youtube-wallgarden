@@ -6705,6 +6705,44 @@ function videoCardBadgeHtml(video, categoryText) {
     return categoryText ? `<div class="category-badge">${categoryText}</div>` : "";
 }
 
+// Thumbnails start at mqdefault (320×180, ~15 KB) and upgrade ONCE to
+// hqdefault (~120 KB) on hover/focus or when the card is >=50% visible.
+// One observer is shared by every card — a per-card instance made scrolling
+// pay for hundreds of observers. There is deliberately no downgrade path:
+// the src is only ever replaced with the larger image and `data-hq` is
+// consumed, so the two paths can never fight.
+let thumbnailUpgradeObserver = null;
+
+function upgradeCardThumbnail(card) {
+    const img = card && card.querySelector ? card.querySelector(".thumbnail-img") : null;
+    if (!img || !img.dataset) return;
+    const hq = img.dataset.hq;
+    if (!hq) return;   // already upgraded (or no larger image to swap in)
+    img.src = hq;
+    delete img.dataset.hq;
+    if (thumbnailUpgradeObserver && card) {
+        try { thumbnailUpgradeObserver.unobserve(card); } catch (e) { /* already gone */ }
+    }
+}
+
+function getThumbnailUpgradeObserver() {
+    if (thumbnailUpgradeObserver || typeof IntersectionObserver === "undefined") return thumbnailUpgradeObserver;
+    thumbnailUpgradeObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+            if (entry && entry.isIntersecting) upgradeCardThumbnail(entry.target);
+        });
+    }, { threshold: 0.5 });
+    return thumbnailUpgradeObserver;
+}
+
+function wireCardThumbnailUpgrade(card) {
+    if (!card || !card.addEventListener) return;
+    card.addEventListener("mouseenter", () => upgradeCardThumbnail(card), { once: true });
+    card.addEventListener("focusin", () => upgradeCardThumbnail(card), { once: true });
+    const observer = getThumbnailUpgradeObserver();
+    if (observer) observer.observe(card);
+}
+
 // Render Helper Function (declared globally for reuse)
 function createVideoCard(video) {
     const card = document.createElement("div");
@@ -6738,7 +6776,7 @@ function createVideoCard(video) {
     
     card.innerHTML = `
         <div class="thumbnail-area">
-            <img class="thumbnail-img" src="https://i.ytimg.com/vi/${video.id}/hqdefault.jpg" alt="${escapeHTML(video.title)}" loading="lazy" decoding="async">
+            <img class="thumbnail-img" src="https://i.ytimg.com/vi/${video.id}/mqdefault.jpg" width="320" height="180" data-hq="https://i.ytimg.com/vi/${video.id}/hqdefault.jpg" alt="${escapeHTML(video.title)}" loading="lazy" decoding="async">
             <div class="thumbnail-play-overlay">
                 <div class="play-icon-circle">▶</div>
             </div>
@@ -6814,6 +6852,10 @@ function createVideoCard(video) {
         watchSignalVideos.set(card, video);
         watchObserver.observe(card);
     }
+
+    // Upgrade the mqdefault placeholder to hqdefault exactly once: hover,
+    // focus, or >=50% visibility (shared observer above).
+    wireCardThumbnailUpgrade(card);
 
     return card;
 }
@@ -12777,6 +12819,12 @@ const MIX_SIG_GAP = 50;             // same normalized title signature
 const MIX_EXPLORE_TRAILING = 30;    // "zero impressions" is measured here
 const MIX_DEFICIT_DECAY = 0.5;      // per-batch decay of the carried deficit
 const SMART_FEED_BATCH_SIZE = 6;    // 6 cards = 6 distinct clusters per row
+// Cold start fires this many topics at once. Each topic is 4 yt-dlp forms
+// behind the scraper's 3-wide gate, so 3 topics (12 requests) is the widest
+// fan-out that still returns a first batch in ~one queue round-trip. It is
+// deliberately NOT SMART_FEED_BATCH_SIZE: that 6 is the row/cluster target,
+// not a request-concurrency budget.
+const COLD_START_TOPIC_FAN = 3;
 const LEGACY_SMART_FEED_BATCH_SIZE = 12;
 const POOL_KEEP_PER_TOPIC = 4;      // 200-video reservoir holds ~50 distinct topics
 const MIX_TARGET_READY_CLUSTERS = 20; // keep parallel preload fan-out active until >= 20 unblocked clusters
@@ -14228,6 +14276,43 @@ let smartFeedPreloadTimeout = null;
 let currentPreloadPromise = null;
 let _preloadStalledRounds = 0;
 
+// Preloader-only memo: the same normalized topic asked twice in one round (or
+// again within 60 s) shares one in-flight promise / resolved result instead of
+// re-firing all four /scraper/collect forms for a queue that has 3 slots.
+// Empty and rejected rounds are dropped so a scraper miss is retried, not
+// pinned for a minute. fetchVideosForTopic itself stays uncached — tests call
+// it directly and assert real call counts.
+const PRELOAD_TOPIC_TTL_MS = 60000;
+const _preloadTopicCache = new Map();   // normalized topic -> { at, promise }
+
+function _preloadTopicOnce(topic) {
+    const key = normalizeTopic(topic);
+    const now = Date.now();
+    const hit = _preloadTopicCache.get(key);
+    if (hit && now - hit.at < PRELOAD_TOPIC_TTL_MS) return hit.promise;
+
+    if (_preloadTopicCache.size > 128) {
+        for (const [k, rec] of _preloadTopicCache) {
+            if (now - rec.at >= PRELOAD_TOPIC_TTL_MS) _preloadTopicCache.delete(k);
+        }
+    }
+
+    const promise = fetchVideosForTopic(topic).then(videos => {
+        const rec = _preloadTopicCache.get(key);
+        if (rec && rec.promise === promise) {
+            if (Array.isArray(videos) && videos.length > 0) rec.at = Date.now();
+            else _preloadTopicCache.delete(key);
+        }
+        return videos;
+    }, err => {
+        const rec = _preloadTopicCache.get(key);
+        if (rec && rec.promise === promise) _preloadTopicCache.delete(key);
+        throw err;
+    });
+    _preloadTopicCache.set(key, { at: now, promise });
+    return promise;
+}
+
 // Fisher-Yates shuffle for unbiased randomization
 function shuffleArray(arr) {
     for (let i = arr.length - 1; i > 0; i--) {
@@ -14305,12 +14390,13 @@ async function fillSmartFeedPreloadBuffer() {
     const isPoolLow = state.smartFeedSuggestionPool.length < 24;
     const isPoolEmpty = state.smartFeedSuggestionPool.length === 0;
     const needsBreadth = mixerOn && unblockedBefore < MIX_TARGET_READY_CLUSTERS;
-    // Cold start is the latency-critical path: fan out wider so the first
-    // batch renders after ONE round-trip instead of several sequential rounds.
-    // Keep fanning out at SMART_FEED_BATCH_SIZE until MIX_TARGET_READY_CLUSTERS
-    // unblocked clusters exist so Rows 2 & 3 don't stall on 1-topic ticks.
+    // Cold start is the latency-critical path: fan out so the first batch
+    // renders after ONE queue round-trip instead of several sequential rounds,
+    // but cap it at COLD_START_TOPIC_FAN (3 topics × 4 forms = 12 requests
+    // behind the scraper's 3-wide gate). SMART_FEED_BATCH_SIZE stays the
+    // row/cluster readiness target, not a request-concurrency budget.
     const parallelCount = isPoolEmpty
-        ? (mixerOn ? SMART_FEED_BATCH_SIZE : 3)
+        ? COLD_START_TOPIC_FAN
         : (needsBreadth ? SMART_FEED_BATCH_SIZE : (isPoolLow ? 2 : 1));
 
     // Phase B4/B5: while the reservoir is low, opportunistically (a) top it
@@ -14413,9 +14499,10 @@ async function fillSmartFeedPreloadBuffer() {
     
     currentPreloadPromise = (async () => {
         try {
-            // Fire all topic fetches in parallel
+            // Fire all topic fetches in parallel (shared memo: one request set
+            // per topic, not one per arm).
             const fetchPromises = topicsToFetch.map(topic => 
-                fetchVideosForTopic(topic)
+                _preloadTopicOnce(topic)
                     .then(videos => ({ topic, videos: videos || [] }))
                     .catch(err => {
                         console.warn(`[Smart Feed Preload] Failed for "${topic}":`, err.message);
@@ -14471,11 +14558,14 @@ async function fillSmartFeedPreloadBuffer() {
                         }
                     }
 
-                    // First render of a session waits for a full batch of
-                    // distinct clusters: composing from one topic's videos is a
-                    // wall of that topic. Absorb also wakes subsequent rows
-                    // deferred on smartFeedAwaitingDiversity once a full batch
-                    // of unblocked clusters has landed.
+                    // Progressive render: this topic's videos have landed in
+                    // the pool, so ask the existing batch append path to paint
+                    // now instead of waiting for this round's slowest topic.
+                    // loadNextSmartFeedBatch() keeps its own gates (first render
+                    // needs 2 distinct topics; later rows wait for a full
+                    // unblocked cluster batch), dedupes against
+                    // state.smartFeedVideos, and runs one DocumentFragment
+                    // append — no layout reads inside the loop.
                     if (limitedVideos.length && state.currentView === "smart-feed" && !state.smartFeedLoading) {
                         if (state.smartFeedVideos.length === 0 &&
                             distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&

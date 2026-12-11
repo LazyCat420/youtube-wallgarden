@@ -118,8 +118,69 @@ console.log("Running Feed Latency Tests...\n");
   const fetchFn = src.slice(src.indexOf("async function fetchVideosForTopic"), src.indexOf("// ── Grounding gate"));
   assert.ok(!/await classifyCandidatesWithLLM\(/.test(fetchFn), "no awaited classifier inside fetchVideosForTopic");
   assert.ok(!/const results = await Promise\.all\(fetchPromises\)/.test(src), "cold start no longer waits for every topic");
-  assert.ok(/isPoolEmpty\s*\?\s*\(mixerOn \? SMART_FEED_BATCH_SIZE/.test(src), "cold-start fan-out matches one topic per 6-card cluster target");
-  console.log("✅ regression gate: classifier not awaited, no all-topics barrier, fan-out 6");
+  assert.ok(/isPoolEmpty\s*\?\s*COLD_START_TOPIC_FAN/.test(src), "cold-start fan-out uses the 3-topic constant");
+  console.log("✅ regression gate: classifier not awaited, no all-topics barrier, fan-out 3");
+}
+
+// 5. Cold-start fan-out is 3 topics (a request-concurrency budget), not the
+//    6-card row target; the preloader memo shares one promise per normalized
+//    topic within 60 s and drops empty results; cards ship an mqdefault
+//    placeholder plus the hqdefault upgrade URL.
+{
+  const { get, ctx } = boot();
+
+  assert.strictEqual(get("COLD_START_TOPIC_FAN"), 3, "cold-start fan-out constant is 3");
+  assert.strictEqual(get("SMART_FEED_BATCH_SIZE"), 6, "6 stays the row/cluster target");
+  assert.strictEqual(get("PRELOAD_TOPIC_TTL_MS"), 60000, "memo TTL is 60 s");
+
+  // -- memo: in-flight share, resolved reuse, empty results retried --
+  const topicOnce = get("_preloadTopicOnce");
+  const setFetch = get("(function(){ return (fn) => { fetchVideosForTopic = fn; }; })()");
+  let calls = 0;
+  let resolveFetch;
+  setFetch(() => { calls += 1; return new Promise(res => { resolveFetch = res; }); });
+
+  const p1 = topicOnce("Kiln Restore");
+  const p2 = topicOnce("kiln restore");
+  assert.strictEqual(p1, p2, "identical topics share one in-flight promise");
+  assert.strictEqual(calls, 1, "only one fetch set fired for the shared topic");
+
+  resolveFetch([{ id: "v1" }]);
+  await p1;
+  const p3 = topicOnce("kiln restore");
+  assert.strictEqual(p3, p1, "resolved non-empty result is reused inside the TTL");
+  assert.strictEqual(calls, 1, "no re-fetch inside the TTL");
+
+  let emptyCalls = 0;
+  setFetch(() => { emptyCalls += 1; return Promise.resolve([]); });
+  const empty1 = topicOnce("empty topic");
+  await empty1;
+  const empty2 = topicOnce("empty topic");
+  assert.notStrictEqual(empty2, empty1, "an empty result is not pinned for the TTL");
+  await empty2;
+  assert.strictEqual(emptyCalls, 2, "empty rounds re-fetch on the next round");
+
+  // -- card html: mqdefault first, hqdefault parked in data-hq --
+  const makeEl = () => {
+    const el = {
+      innerHTML: "", className: "", dataset: {}, style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [],
+      appendChild(c) { el.children.push(c); return c; },
+      addEventListener() {}, removeEventListener() {},
+      setAttribute() {}, getAttribute() { return null; },
+      querySelector() { return makeEl(); },
+      querySelectorAll() { return []; },
+      remove() {}, contains() { return false; },
+    };
+    return el;
+  };
+  ctx.document.createElement = () => makeEl();
+  const card = get("createVideoCard")({ id: "abc123", title: "T", channelName: "C", duration: 60 });
+  assert.match(card.innerHTML, /mqdefault\.jpg/, "card starts on the 320×180 mqdefault");
+  assert.match(card.innerHTML, /data-hq="https:\/\/i\.ytimg\.com\/vi\/abc123\/hqdefault\.jpg"/, "card carries the hqdefault upgrade URL");
+  assert.match(card.innerHTML, /width="320" height="180"/, "explicit dimensions reserve the thumbnail box");
+  console.log("✅ cold-start fan-out 3, topic memo, and mqdefault/hqdefault card are pinned");
 }
 
 console.log("\nAll feed latency tests passed.");
