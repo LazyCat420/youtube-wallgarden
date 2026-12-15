@@ -2026,7 +2026,9 @@ function startSyncObservers() {
             watchedSynced = false;
             return;
         }
-        if (videoEl === trackedVideoEl && currentVideoId === trackedVideoId) return;
+        // Same <video> element means the same media until loadeddata confirms
+        // a new load; an early URL change must not re-label the old player.
+        if (videoEl === trackedVideoEl) return;
         detachTrackedVideo();
         trackedVideoEl = videoEl;
         trackedVideoId = currentVideoId;

@@ -180,8 +180,8 @@ Verified: **11 categories, 55 subcategories, 123 unique curated queries** (5 sub
 - `background.js`: documented end-to-end sync flow (`:16-41`); added `withPendingLock()` (`:78`) to serialize `wg_pending_sync` read-modify-write cycles; `queuePendingEvent()` uses the lock (`:93`); `flushPendingToServer()` re-reads under the lock and removes only actually delivered events (`:239-281`).
 - `popup.js`: shared `defaultBlocklist()`/`normalizeBlocklist()` (`:25-43`) used by load/save/remove; removed dead setting/text key reads; `popup.css` removed invalid CSS block.
 - `content.js`: shared blocklist normalizers (`:53-66`); shared card selectors (`:78-83`) and `channelIdFromHref()`/`readCardChannelName()` (`:85-104`); `escapeAttr()` used for block-label HTML (`:2431`); invalid `:contains`-style CSS removed from `applyBlockingCSS()` (`:715`) in favor of the JS fallback; SPA video observer and batch dedupe fixes (`processVideos` `:1597`, observer `:1519`).
-- `wallgarden-bridge.js`: unified `isExtensionContextAlive()`, `sendToBackground()` (ignores invalidated-context races), `postSyncToPage()`, and load-time pending replay (`:14-67`).
-- Tests touched: `test/music_filter.test.mjs`, `test/comment_filter_e2e.py`, `test/popup_layout_e2e.py` (plus extension-side behavior covered by these suites).
+- `wallgarden-bridge.js`: unified `isExtensionContextAlive()`, `sendToBackground()` (ignores invalidated-context races), `postSyncToPage()`, and the app-ready flush trigger (`WALLGARDEN_APP_READY`); the background flushes queued events to the server while the dashboard pulls server state, and any legacy `pending` response entries are still forwarded (`:14-67`).
+- Tests touched: `test/music_filter.test.mjs`, `test/comment_filter_e2e.py`, `test/popup_layout_e2e.py`, new `test/extension_sync_audit.test.mjs` (plus extension-side behavior covered by these suites).
 
 ---
 

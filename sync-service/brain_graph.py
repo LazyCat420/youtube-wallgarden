@@ -554,6 +554,33 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     }
 
 
+def _grounding_title_result_pairs(item: dict) -> list[tuple[str, dict | None]]:
+    """Return `(title, matching result row)` pairs for grounding.
+
+    Supplied titles keep their original result index so filtering an empty
+    entry never shifts later metadata. If no usable supplied title exists, fall
+    back to titles found on validated result rows.
+    """
+    results = item.get("results")
+    if not isinstance(results, list):
+        results = []
+    raw_titles = item.get("titles")
+    pairs: list[tuple[str, dict | None]] = []
+    if isinstance(raw_titles, list):
+        for idx, raw in enumerate(raw_titles):
+            if not raw:
+                continue
+            row = results[idx] if idx < len(results) and isinstance(results[idx], dict) else None
+            pairs.append((str(raw), row))
+    if pairs:
+        return pairs
+    return [
+        (str(row.get("title")), row)
+        for row in results
+        if isinstance(row, dict) and row.get("title")
+    ]
+
+
 def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | None = None) -> list[dict]:
     """Deterministic < 5ms grounding scorer replacing `/wallgarden/judge-topics`
     on the Jetson. Returns `{ topic, verdict, reason, metrics }` for each item.
@@ -574,20 +601,8 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
             })
             continue
 
-        results = item.get("results")
-        if not isinstance(results, list):
-            results = []
-        raw_titles = item.get("titles")
-        if isinstance(raw_titles, list):
-            titles = [str(t) for t in raw_titles if t]
-        else:
-            titles = []
-        if not titles:
-            titles = [
-                str(r.get("title")) for r in results
-                if isinstance(r, dict) and r.get("title")
-            ]
-        if not titles:
+        title_pairs = _grounding_title_result_pairs(item)
+        if not title_pairs:
             verdicts.append({"topic": item["topic"], "verdict": "DEAD", "reason": "no search results"})
             continue
 
@@ -599,7 +614,7 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
         token_matches = 0
         rejected_title_hits = 0
 
-        for idx, t_str in enumerate(titles):
+        for t_str, r in title_pairs:
             if SPAM_TITLE_RE.search(t_str):
                 spam_hits += 1
             if is_rejected_by_facets(t_str, rejected_facets):
@@ -607,8 +622,7 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
             t_tokens = set(tokenize_topic(t_str))
             if not topic_tokens or (topic_tokens & t_tokens):
                 token_matches += 1
-            if idx < len(results) and isinstance(results[idx], dict):
-                r = results[idx]
+            if isinstance(r, dict):
                 if r.get("channel"):
                     channels.add(str(r["channel"]).strip().lower())
                 if isinstance(r.get("views"), (int, float)):
@@ -620,7 +634,7 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
             if ch:
                 channels.add(str(ch).strip().lower())
 
-        n_res = len(titles)
+        n_res = len(title_pairs)
         spam_ratio = (spam_hits + rejected_title_hits) / n_res
         match_ratio = token_matches / n_res
         median_views = sorted(views_list)[len(views_list) // 2] if views_list else 5000.0

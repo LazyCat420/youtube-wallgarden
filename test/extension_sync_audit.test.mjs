@@ -204,4 +204,25 @@ function bootContent() {
   console.log("✅ replaced players detach and batch envelopes omit page videoId");
 }
 
+// 3. Reused video element keeps the old identity until loadeddata confirms new media.
+{
+  const h = bootContent();
+  const el = h.makeVideoEl();
+  h.setVideoEl(el);
+  h.intervals[0]();
+  assert.strictEqual(el.listenerCount("ended"), 1);
+
+  h.windowLocation.search = "?v=nextvid003";
+  h.intervals[0](); // URL changed, same <video> element, no loadeddata yet
+  el.emit("ended"); // completion of the previous media
+  assert.strictEqual(h.sent.length, 0, "old media completion must not be attributed to the new URL");
+
+  el.emit("loadeddata"); // new media confirmed
+  el.emit("ended");
+  assert.strictEqual(h.sent.length, 1);
+  assert.strictEqual(h.sent[0].data.action, "WATCHED");
+  assert.strictEqual(h.sent[0].data.videoId, "nextvid003");
+  console.log("✅ reused video element waits for loadeddata before re-attributing completion");
+}
+
 console.log("\nAll extension sync audit tests passed!");

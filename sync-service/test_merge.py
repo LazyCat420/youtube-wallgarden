@@ -993,6 +993,23 @@ def test_ground_topics_uses_result_titles_when_titles_list_is_empty():
     assert verdicts[0]["verdict"] == "REAL", verdicts[0]
 
 
+def test_ground_topics_keeps_result_metadata_aligned_with_fallback_titles():
+    year = time.gmtime().tm_year
+    verdicts = ground_topics_algorithmically([{
+        "topic": "kiln firing",
+        "titles": [],
+        "results": [
+            {"title": "", "channel": "", "views": 1, "year": year - 20},
+            {"title": "Kiln Firing Basics", "channel": "Solo Studio", "views": 12000, "year": year},
+            {"title": "Kiln Firing Temperatures", "channel": "Solo Studio", "views": 9000, "year": year},
+            {"title": "Kiln Firing Guide", "channel": "Glaze Studio", "views": 11000, "year": year},
+        ],
+    }])
+    # Correct pairing sees Solo Studio + Glaze Studio (2 channels) -> REAL.
+    # Index-compacted titles would score r0/r1/r2 and see only one channel -> MIXED.
+    assert verdicts[0]["verdict"] == "REAL", verdicts[0]
+
+
 def test_infinity_timestamps_do_not_crash_mergers():
     # JSON accepts Infinity; int(float("inf")) raises OverflowError.
     assert _merge_reset_at(float("inf"), 5) == 5
