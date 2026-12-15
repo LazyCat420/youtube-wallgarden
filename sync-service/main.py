@@ -367,9 +367,9 @@ def post_brain_reject_facet(body: dict = Body(default={})):
         else []
     )
     doc = _state.find_one({"_id": DOC_ID}) or {}
-    res = extract_discriminating_facets(phrase, doc=doc, extra_positive_phrases=positive_phrases)
-    if res.get("rejectedFacets"):
-        merged_facets = _merge_lww_map(doc.get("rejectedFacets") or {}, res["rejectedFacets"])
+    facet_result = extract_discriminating_facets(phrase, doc=doc, extra_positive_phrases=positive_phrases)
+    if facet_result.get("rejectedFacets"):
+        merged_facets = _merge_lww_map(doc.get("rejectedFacets") or {}, facet_result["rejectedFacets"])
         _state.update_one(
             {"_id": DOC_ID},
             {
@@ -380,8 +380,8 @@ def post_brain_reject_facet(body: dict = Body(default={})):
             },
             upsert=True,
         )
-        res["mergedRejectedFacets"] = merged_facets
-    return res
+        facet_result["mergedRejectedFacets"] = merged_facets
+    return facet_result
 
 
 # Discovery-feed candidate ledger. The dashboard posts one row per candidate

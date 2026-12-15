@@ -368,11 +368,11 @@ def test_vegan_bbq_extracts_vegan_and_protects_bbq():
             }
         }
     }
-    res = extract_discriminating_facets("vegan bbq", doc=doc, now_ms=1700000000000)
-    assert res["protectedAnchors"] == ["bbq"]
-    assert "vegan" in res["rejectedFacets"]
-    assert "bbq" not in res["rejectedFacets"]
-    facets = res["rejectedFacets"]
+    facets = extract_discriminating_facets("vegan bbq", doc=doc, now_ms=1700000000000)
+    assert facets["protectedAnchors"] == ["bbq"]
+    assert "vegan" in facets["rejectedFacets"]
+    assert "bbq" not in facets["rejectedFacets"]
+    facets = facets["rejectedFacets"]
     assert is_rejected_by_facets("vegan bbq", facets) == "vegan"
     assert is_rejected_by_facets("vegan ribs", facets) == "vegan"
     assert is_rejected_by_facets("plant-based brisket", facets) == "vegan"
@@ -406,11 +406,11 @@ def test_rank_brain_topics_decays_stale_likes_and_excludes_ignored():
             "ash glaze": {"t": now_ms, "c": {"cA": {"imp": 3, "play": 0, "open": 0}}, "f": {}},
         },
     }
-    res = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
-    rec_topics = [r["topic"] for r in res["recommendations"]]
+    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    rec_topics = [r["topic"] for r in ranking["recommendations"]]
     assert "oklo stock" not in rec_topics, "stale 90d single-like topic with 20 unplayed impressions must be excluded"
     assert rec_topics[0] == "ceramic glaze chemistry"
-    frontier_topics = [r["topic"] for r in res["exploreFrontier"]]
+    frontier_topics = [r["topic"] for r in ranking["exploreFrontier"]]
     assert "ash glaze" in frontier_topics, "co-mined low-impression (3 < 8) unengaged topic should appear in exploreFrontier via PPR"
 
 
@@ -433,9 +433,9 @@ def test_rank_brain_topics_ignores_pre_reset_signals_but_keeps_likes():
             "kiln firing": {"t": RESET + 1000, "c": {"cA": {"imp": 1, "play": 1}}, "f": {}},
         },
     }
-    res = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
-    by_topic = {r["topic"]: r for r in res["recommendations"]}
-    frontier = {r["topic"] for r in res["exploreFrontier"]}
+    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
+    frontier = {r["topic"] for r in ranking["exploreFrontier"]}
     assert "crypto memes" not in by_topic and "crypto memes" not in frontier, "pre-reset signal-only topic must vanish"
     assert "ceramic glaze chemistry" in by_topic, "like-derived topic must survive the reset"
     assert by_topic["ceramic glaze chemistry"]["likes"] >= 0.5
@@ -444,8 +444,8 @@ def test_rank_brain_topics_ignores_pre_reset_signals_but_keeps_likes():
 
     # Control: without the epoch the same stale signals DO count.
     no_reset = {k: v for k, v in doc.items() if k != "resetAt"}
-    res = rank_brain_topics(no_reset, n=10, now_ms=now_ms, deterministic=True)
-    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    ranking = rank_brain_topics(no_reset, n=10, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
     assert "crypto memes" in by_topic
     assert by_topic["ceramic glaze chemistry"]["impressions"] == 20
 
@@ -657,9 +657,9 @@ def _frontier_doc():
 
 
 def test_frontier_includes_low_imp_high_ppr_topic():
-    res = rank_brain_topics(_frontier_doc(), n=10, now_ms=NOW, deterministic=True)
-    rec = {r["topic"] for r in res["recommendations"]}
-    frontier = {r["topic"] for r in res["exploreFrontier"]}
+    ranking = rank_brain_topics(_frontier_doc(), n=10, now_ms=NOW, deterministic=True)
+    rec = {r["topic"] for r in ranking["recommendations"]}
+    frontier = {r["topic"] for r in ranking["exploreFrontier"]}
     assert "soda ash glaze" in rec
     assert "soda ash glaze" in frontier, (
         "low-imp (5 < 8) unengaged topic bridged into the liked cluster by PPR must be frontier"
@@ -669,9 +669,9 @@ def test_frontier_includes_low_imp_high_ppr_topic():
 def test_frontier_excludes_high_imp_dead_topic_even_with_ppr():
     # 'oklo glaze' shares the 'glaze' token with the liked cluster so its PPR
     # is non-zero; only the hard skip may keep it out — and it must.
-    res = rank_brain_topics(_frontier_doc(), n=10, now_ms=NOW, deterministic=True)
-    by_topic = {r["topic"]: r for r in res["recommendations"]}
-    frontier = {r["topic"] for r in res["exploreFrontier"]}
+    ranking = rank_brain_topics(_frontier_doc(), n=10, now_ms=NOW, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
+    frontier = {r["topic"] for r in ranking["exploreFrontier"]}
     assert "oklo glaze" not in by_topic, "9 unengaged impressions + no likes = hard skip"
     assert "oklo glaze" not in frontier, "the frontier must respect the same hard skip (imp >= 8)"
 
@@ -692,8 +692,8 @@ def test_frontier_never_shown_ranks_above_shown_low_ppr():
         "c": {"cA": {"imp": 1, "play": 0, "open": 0}},
         "f": {},
     }
-    res = rank_brain_topics(doc, n=10, now_ms=NOW, deterministic=True)
-    frontier = [r["topic"] for r in res["exploreFrontier"]]
+    ranking = rank_brain_topics(doc, n=10, now_ms=NOW, deterministic=True)
+    frontier = [r["topic"] for r in ranking["exploreFrontier"]]
     assert "soda ash glaze" in frontier and "wood kiln shelf" in frontier
     assert frontier.index("soda ash glaze") < frontier.index("wood kiln shelf"), (
         "never-shown high-PPR topic must lead a shown-once low-PPR topic"
@@ -919,8 +919,8 @@ def test_rank_brain_topics_handles_garbage_doc_and_normalized_signal_keys():
             "bad": "not a dict",
         },
     }
-    res = rank_brain_topics(doc, deterministic=True)
-    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    ranking = rank_brain_topics(doc, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
     assert by_topic["kiln firing"]["impressions"] == 2
     assert "bad" not in by_topic
 
@@ -943,8 +943,8 @@ def test_rank_brain_topics_merges_colliding_signal_keys_per_client():
             },
         },
     }
-    res = rank_brain_topics(doc, deterministic=True)
-    item = {r["topic"]: r for r in res["recommendations"]}["kiln firing"]
+    ranking = rank_brain_topics(doc, deterministic=True)
+    item = {r["topic"]: r for r in ranking["recommendations"]}["kiln firing"]
     # Per-client high-water: cA imp=max(2,1)=2, plays=max(1,3)=3, opens=max(0,2)=2;
     # cB adds imp=4. Using only the newest record would report 5 impressions.
     assert item["impressions"] == 6
@@ -1064,15 +1064,15 @@ def test_ranking_with_infinite_signal_values_stays_finite():
             },
         },
     }
-    res = rank_brain_topics(doc, deterministic=True, now_ms=1_700_000_000_000)
-    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    ranking = rank_brain_topics(doc, deterministic=True, now_ms=1_700_000_000_000)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
     assert "kiln firing" in by_topic
     item = by_topic["kiln firing"]
     assert item["impressions"] == 0
     assert item["plays"] == 0
     for key in ("score", "ppr", "posteriorMean", "likes"):
         assert math.isfinite(item[key]), key
-    for seed in res["exploreFrontier"]:
+    for seed in ranking["exploreFrontier"]:
         for key in ("score", "ppr", "posteriorMean", "likes"):
             assert math.isfinite(seed[key]), key
 
