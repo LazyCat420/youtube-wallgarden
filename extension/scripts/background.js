@@ -59,14 +59,14 @@ function isWallgardenTab(tab) {
 }
 
 async function getApiBase() {
-    const data = await chrome.storage.local.get([API_BASE_KEY]);
-    return String(data[API_BASE_KEY] || DEFAULT_API_BASE).replace(/\/+$/, "");
+    const stored = await chrome.storage.local.get([API_BASE_KEY]);
+    return String(stored[API_BASE_KEY] || DEFAULT_API_BASE).replace(/\/+$/, "");
 }
 
 /** Reflect the offline-queue depth on the toolbar icon so waiting saves are visible. */
 async function updateBadge() {
-    const data = await chrome.storage.local.get([PENDING_KEY]);
-    const count = (data[PENDING_KEY] || []).length;
+    const stored = await chrome.storage.local.get([PENDING_KEY]);
+    const count = (stored[PENDING_KEY] || []).length;
     chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
     chrome.action.setBadgeBackgroundColor({ color: "#2e7d46" });
 }
@@ -93,9 +93,9 @@ function withPendingLock(task) {
  */
 async function queuePendingEvent(event) {
     return withPendingLock(async () => {
-        const data = await chrome.storage.local.get([PENDING_KEY]);
+        const stored = await chrome.storage.local.get([PENDING_KEY]);
         const isBatch = BATCH_SYNC_ACTIONS.has(event.action);
-        const pending = (data[PENDING_KEY] || []).filter(
+        const pending = (stored[PENDING_KEY] || []).filter(
             e => !(
                 !isBatch && !BATCH_SYNC_ACTIONS.has(e.action) &&
                 e.videoId && e.videoId === event.videoId && e.action === event.action
@@ -218,12 +218,12 @@ async function postEventToServer(ev) {
     if (!fields) return; // nothing to persist for this action
 
     const base = await getApiBase();
-    const res = await fetch(`${base}/sync/global`, {
+    const syncResponse = await fetch(`${base}/sync/global`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fields })
     });
-    if (!res.ok) throw new Error(`sync API responded ${res.status}`);
+    if (!syncResponse.ok) throw new Error(`sync API responded ${syncResponse.status}`);
     console.log(`[Background] ${ev.action} ${ev.videoId || (ev.items && ev.items.length) || ''} → synced to server`);
 }
 
@@ -250,8 +250,8 @@ async function flushPendingToServer() {
     try {
         do {
             _flushAgain = false;
-            const data = await chrome.storage.local.get([PENDING_KEY]);
-            const pending = data[PENDING_KEY] || [];
+            const stored = await chrome.storage.local.get([PENDING_KEY]);
+            const pending = stored[PENDING_KEY] || [];
             if (pending.length === 0) continue;
 
             const delivered = new Set();

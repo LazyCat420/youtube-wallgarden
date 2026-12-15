@@ -49,6 +49,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const addChannelInput = document.getElementById('addChannelInput');
     const openDashboardBtn = document.getElementById('openDashboardBtn');
 
+    /** Show a transient message in the status line, cleared after `ms`. */
+    function flashStatus(message, ms) {
+        saveStatus.textContent = message;
+        setTimeout(() => { saveStatus.textContent = ''; }, ms);
+    }
+
     // Dashboard sync panel
     openDashboardBtn.addEventListener('click', () => {
         chrome.tabs.create({ url: WG_DASHBOARD_URL });
@@ -67,26 +73,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 url.includes('list=LL');
 
             if (onLikedPlaylist && tab.id !== undefined) {
-                chrome.tabs.sendMessage(tab.id, { type: 'WG_SCRAPE_LIKED_PLAYLIST' }, (res) => {
-                    if (chrome.runtime.lastError || !res || !res.ok) {
-                        saveStatus.textContent = '⚠️ Could not read this page — reload it and retry';
+                chrome.tabs.sendMessage(tab.id, { type: 'WG_SCRAPE_LIKED_PLAYLIST' }, (scrapeReply) => {
+                    if (chrome.runtime.lastError || !scrapeReply || !scrapeReply.ok) {
+                        flashStatus('⚠️ Could not read this page — reload it and retry', 2500);
                     } else {
-                        saveStatus.textContent = `✓ Synced ${res.count} liked video${res.count === 1 ? '' : 's'}`;
+                        flashStatus(`✓ Synced ${scrapeReply.count} liked video${scrapeReply.count === 1 ? '' : 's'}`, 2500);
                     }
-                    setTimeout(() => { saveStatus.textContent = ''; }, 2500);
                 });
             } else {
                 chrome.tabs.create({ url: LIKED_PLAYLIST_URL });
-                saveStatus.textContent = 'Opened your Liked Videos — syncing…';
-                setTimeout(() => { saveStatus.textContent = ''; }, 2500);
+                flashStatus('Opened your Liked Videos — syncing…', 2500);
             }
         });
     });
 
-    function renderSyncStatus(data) {
-        const safeData = data || {};
-        const appStateData = safeData.wg_app_state || {};
-        const pending = safeData.wg_pending_sync || [];
+    function renderSyncStatus(syncStorage) {
+        const stored = syncStorage || {};
+        const appStateData = stored.wg_app_state || {};
+        const pending = stored.wg_pending_sync || [];
         const playlists = appStateData.playlists || [];
         const savedCount = (appStateData.savedVideoIds || []).length;
 
@@ -116,8 +120,8 @@ document.addEventListener('DOMContentLoaded', () => {
     function addChannelFromInput() {
         const name = addChannelInput.value.trim();
         if (!name) return;
-        chrome.storage.local.get('blocklist', (data) => {
-            const bl = normalizeBlocklist(data.blocklist);
+        chrome.storage.local.get('blocklist', (stored) => {
+            const bl = normalizeBlocklist(stored.blocklist);
             const lower = name.toLowerCase();
             if (!bl.channels.includes(lower)) {
                 bl.channels.push(lower);
@@ -127,8 +131,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
             } else {
                 addChannelInput.value = '';
-                saveStatus.textContent = 'Already blocked!';
-                setTimeout(() => { saveStatus.textContent = ''; }, 1500);
+                flashStatus('Already blocked!', 1500);
             }
         });
     }
@@ -139,14 +142,14 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Load existing settings
-    chrome.storage.local.get([...SETTING_KEYS, 'blocklist'], (data) => {
+    chrome.storage.local.get([...SETTING_KEYS, 'blocklist'], (stored) => {
         SETTING_KEYS.forEach(key => {
-            const el = document.getElementById(key);
-            if (el && data[key] !== undefined) el.checked = data[key];
+            const checkbox = document.getElementById(key);
+            if (checkbox && stored[key] !== undefined) checkbox.checked = stored[key];
         });
 
         // Render blocklist
-        renderBlocklist(data.blocklist);
+        renderBlocklist(stored.blocklist);
         // Counts read the checkboxes, so they must run after the values land.
         refreshSectionCounts();
     });
@@ -157,13 +160,12 @@ document.addEventListener('DOMContentLoaded', () => {
     saveBtn.addEventListener('click', () => {
         const payload = {};
         SETTING_KEYS.forEach(key => {
-            const el = document.getElementById(key);
-            if (el) payload[key] = el.checked;
+            const checkbox = document.getElementById(key);
+            if (checkbox) payload[key] = checkbox.checked;
         });
 
         chrome.storage.local.set(payload, () => {
-            saveStatus.textContent = '✓ Settings saved!';
-            setTimeout(() => { saveStatus.textContent = ''; }, 2000);
+            flashStatus('✓ Settings saved!', 2000);
         });
     });
 
@@ -174,8 +176,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Export blocklist as JSON
     exportBtn.addEventListener('click', () => {
-        chrome.storage.local.get('blocklist', (data) => {
-            const blob = new Blob([JSON.stringify(data.blocklist || {}, null, 2)], { type: 'application/json' });
+        chrome.storage.local.get('blocklist', (stored) => {
+            const blob = new Blob([JSON.stringify(stored.blocklist || {}, null, 2)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
@@ -191,8 +193,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const empty = defaultBlocklist();
             chrome.storage.local.set({ blocklist: empty }, () => {
                 renderBlocklist(empty);
-                saveStatus.textContent = '✓ Blocklist cleared!';
-                setTimeout(() => { saveStatus.textContent = ''; }, 2000);
+                flashStatus('✓ Blocklist cleared!', 2000);
             });
         }
     });
@@ -201,8 +202,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // any time: they simply get re-classified on the next page load.
     document.getElementById('clearCommentAllowlist')?.addEventListener('click', () => {
         chrome.storage.local.set({ commentAllowlist: [] }, () => {
-            saveStatus.textContent = '✓ Cleared "not spam" decisions';
-            setTimeout(() => { saveStatus.textContent = ''; }, 2000);
+            flashStatus('✓ Cleared "not spam" decisions', 2000);
         });
     });
 });
@@ -214,13 +214,13 @@ const OPEN_SECTIONS_KEY = 'popupOpenSections';
 
 function initCollapsibleSections() {
     const sections = [...document.querySelectorAll('.section[data-sec]')];
-    chrome.storage.local.get([OPEN_SECTIONS_KEY], (data) => {
-        const open = new Set(data[OPEN_SECTIONS_KEY] || []);
+    chrome.storage.local.get([OPEN_SECTIONS_KEY], (stored) => {
+        const open = new Set(stored[OPEN_SECTIONS_KEY] || []);
         sections.forEach(s => { s.open = open.has(s.dataset.sec); });
     });
     sections.forEach(s => {
         s.addEventListener('toggle', () => {
-            const open = sections.filter(x => x.open).map(x => x.dataset.sec);
+            const open = sections.filter(section => section.open).map(section => section.dataset.sec);
             chrome.storage.local.set({ [OPEN_SECTIONS_KEY]: open });
         });
     });
@@ -273,8 +273,8 @@ function renderBlocklist(blocklist) {
     }
 
     bl.channels.forEach(channel => {
-        const item = document.createElement('div');
-        item.className = 'blocked-item';
+        const row = document.createElement('div');
+        row.className = 'blocked-item';
 
         const name = document.createElement('span');
         name.textContent = channel;
@@ -287,9 +287,9 @@ function renderBlocklist(blocklist) {
             removeChannel(channel);
         });
 
-        item.appendChild(name);
-        item.appendChild(removeBtn);
-        listEl.appendChild(item);
+        row.appendChild(name);
+        row.appendChild(removeBtn);
+        listEl.appendChild(row);
     });
 }
 
@@ -297,8 +297,8 @@ function renderBlocklist(blocklist) {
  * Remove a single channel from the blocklist
  */
 function removeChannel(channelName) {
-    chrome.storage.local.get('blocklist', (data) => {
-        const bl = normalizeBlocklist(data.blocklist);
+    chrome.storage.local.get('blocklist', (stored) => {
+        const bl = normalizeBlocklist(stored.blocklist);
         bl.channels = bl.channels.filter(c => c !== channelName);
         chrome.storage.local.set({ blocklist: bl }, () => {
             renderBlocklist(bl);

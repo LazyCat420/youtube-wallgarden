@@ -142,20 +142,20 @@ function normalizeAppState(raw) {
 }
 
 // Load settings + blocklist initially
-chrome.storage.local.get(null, (data) => {
+chrome.storage.local.get(null, (stored) => {
     // One-time migration: reset blockShorts to true if it was saved as false from v6 default change
-    if (!data._v7_shorts_reset) {
+    if (!stored._v7_shorts_reset) {
         chrome.storage.local.set({ blockShorts: true, _v7_shorts_reset: true });
-        data.blockShorts = true;
+        stored.blockShorts = true;
     }
     // Only hydrate setting keys we actually know about; storage also holds
     // blocklist, app state, and extension bookkeeping.
     for (const key of Object.keys(settings)) {
-        if (data[key] !== undefined) settings[key] = data[key];
+        if (stored[key] !== undefined) settings[key] = stored[key];
     }
-    if (data.blocklist) blocklist = normalizeBlocklist(data.blocklist);
-    if (data.wg_app_state) appState = normalizeAppState(data.wg_app_state);
-    if (Array.isArray(data.commentAllowlist)) commentAllowlist = new Set(data.commentAllowlist);
+    if (stored.blocklist) blocklist = normalizeBlocklist(stored.blocklist);
+    if (stored.wg_app_state) appState = normalizeAppState(stored.wg_app_state);
+    if (Array.isArray(stored.commentAllowlist)) commentAllowlist = new Set(stored.commentAllowlist);
     applyBlockingCSS();
     syncCollapseClasses();
     injectCollapseBars();
@@ -1101,9 +1101,9 @@ function parseCommentCount(raw) {
  * YouTube exposes a real comment id (`lc=` on the timestamp permalink) but only
  * on some surfaces, so fall back to a hash of author + text. djb2.
  */
-function commentKey(info) {
-    if (info.id) return info.id;
-    const src = `${info.author}\u0000${info.text.slice(0, 120)}`;
+function commentKey(comment) {
+    if (comment.id) return comment.id;
+    const src = `${comment.author}\u0000${comment.text.slice(0, 120)}`;
     let h = 5381;
     for (let i = 0; i < src.length; i++) h = ((h << 5) + h + src.charCodeAt(i)) | 0;
     return `h${(h >>> 0).toString(36)}`;
@@ -1141,9 +1141,9 @@ function scrapeComment(threadEl) {
     const permalink = q('a[href*="lc="]')?.getAttribute('href') || '';
     const id = permalink.match(/lc=([\w.\-]+)/)?.[1] || '';
 
-    const info = { text, author, likes, replies, pinned, hearted, byOwner, id };
-    info.key = commentKey(info);
-    return info;
+    const comment = { text, author, likes, replies, pinned, hearted, byOwner, id };
+    comment.key = commentKey(comment);
+    return comment;
 }
 
 /**
@@ -1235,15 +1235,15 @@ let commentFilterStats = {};
 /**
  * @returns {{filtered: boolean, rule?: object, protectedBy?: string}}
  */
-function classifyComment(info) {
-    if (commentAllowlist.has(info.key)) return { filtered: false, protectedBy: 'you cleared it' };
-    for (const p of COMMENT_PROTECTIONS) {
-        const why = p(info);
+function classifyComment(comment) {
+    if (commentAllowlist.has(comment.key)) return { filtered: false, protectedBy: 'you cleared it' };
+    for (const protection of COMMENT_PROTECTIONS) {
+        const why = protection(comment);
         if (why) return { filtered: false, protectedBy: why };
     }
     for (const rule of WG_COMMENT_RULES) {
         let hit = false;
-        try { hit = !!rule.test(info); } catch { hit = false; }
+        try { hit = !!rule.test(comment); } catch { hit = false; }
         if (hit) return { filtered: true, rule };
     }
     return { filtered: false };
@@ -1336,7 +1336,7 @@ function syncCommentFilterClasses() {
 }
 
 /** Mark the "not spam" affordance onto a filtered comment. */
-function tagFilteredComment(threadEl, info, rule) {
+function tagFilteredComment(threadEl, comment, rule) {
     let tag = threadEl.querySelector(':scope > .wg-cf-tag');
     if (!tag) {
         tag = document.createElement('div');
@@ -1352,14 +1352,14 @@ function tagFilteredComment(threadEl, info, rule) {
     btn.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
-        clearFilteredComment(threadEl, info);
+        clearFilteredComment(threadEl, comment);
     });
     tag.append(label, btn);
 }
 
 /** User says we got it wrong: restore it and remember, across pages and sessions. */
-function clearFilteredComment(threadEl, info) {
-    commentAllowlist.add(info.key);
+function clearFilteredComment(threadEl, comment) {
+    commentAllowlist.add(comment.key);
     chrome.storage.local.set({ commentAllowlist: [...commentAllowlist] });
     threadEl.classList.remove('wg-comment-filtered');
     threadEl.querySelector(':scope > .wg-cf-tag')?.remove();
@@ -1383,20 +1383,20 @@ function filterComments() {
     if (!threads.length) return;
 
     threads.forEach(threadEl => {
-        const info = scrapeComment(threadEl);
+        const comment = scrapeComment(threadEl);
         // No text yet means the thread is still rendering — leave it unmarked
         // so the next mutation batch picks it up rather than passing it
         // permanently on an empty read.
-        if (!info.text) return;
+        if (!comment.text) return;
         threadEl.dataset.wgCf = '1';
 
-        const verdict = classifyComment(info);
+        const verdict = classifyComment(comment);
         if (!verdict.filtered) return;
 
         threadEl.classList.add('wg-comment-filtered');
         threadEl.dataset.wgCfRule = verdict.rule.id;
         commentFilterStats[verdict.rule.id] = (commentFilterStats[verdict.rule.id] || 0) + 1;
-        tagFilteredComment(threadEl, info, verdict.rule);
+        tagFilteredComment(threadEl, comment, verdict.rule);
     });
 
     renderCommentFilterBar();
@@ -2280,15 +2280,15 @@ function startFypAvoidanceTracker() {
     const flushUnclicked = () => {
         const now = Date.now();
         const unclicked = [];
-        for (const [vid, info] of _seenFypCards.entries()) {
-            if (!info.clicked && !info.sent && (now - info.seenAt) >= 15000) {
-                info.sent = true;
+        for (const [vid, card] of _seenFypCards.entries()) {
+            if (!card.clicked && !card.sent && (now - card.seenAt) >= 15000) {
+                card.sent = true;
                 rememberFypTerminal(vid);
                 unclicked.push({
-                    videoId: info.videoId,
-                    title: info.title,
-                    channelName: info.channelName,
-                    t: info.seenAt
+                    videoId: card.videoId,
+                    title: card.title,
+                    channelName: card.channelName,
+                    t: card.seenAt
                 });
             }
         }
@@ -2298,8 +2298,8 @@ function startFypAvoidanceTracker() {
         }
         // Prune old terminal records so the map stays bounded on long sessions.
         const PRUNE_AFTER_MS = 10 * 60 * 1000;
-        for (const [videoId, info] of _seenFypCards) {
-            if ((info.sent || info.clicked) && (now - info.seenAt) >= PRUNE_AFTER_MS) {
+        for (const [videoId, card] of _seenFypCards) {
+            if ((card.sent || card.clicked) && (now - card.seenAt) >= PRUNE_AFTER_MS) {
                 _seenFypCards.delete(videoId);
             }
         }
