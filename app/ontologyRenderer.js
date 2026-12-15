@@ -66,20 +66,21 @@ function drawRoundedRect(ctx, x, y, width, height, radius) {
     ctx.closePath();
 }
 
+// Layout/colour bucket for a node; untyped nodes share the 'default' bucket.
+function nodeTypeKey(node) {
+    return node.type || 'default';
+}
+
 function initLayout(nodes, edges, width, height) {
     const centerX = width / 2;
     const centerY = height / 2;
 
     const degreeMap = buildDegreeMap(nodes, edges);
 
-    const typeGroups = {};
-    nodes.forEach(node => {
-        const nodeType = node.type || 'default';
-        if (!typeGroups[nodeType]) typeGroups[nodeType] = [];
-        typeGroups[nodeType].push(node);
-    });
+    const presentTypes = {};
+    nodes.forEach(node => { presentTypes[nodeTypeKey(node)] = true; });
 
-    const typeKeys = Object.keys(typeGroups);
+    const typeKeys = Object.keys(presentTypes);
     const typeAngleMap = {};
     typeKeys.forEach((type, index) => {
         typeAngleMap[type] = (2 * Math.PI * index) / Math.max(typeKeys.length, 1);
@@ -89,8 +90,7 @@ function initLayout(nodes, edges, width, height) {
     const jitterAmount = Math.min(width, height) * 0.08;
 
     return nodes.map(node => {
-        const nodeType = node.type || 'default';
-        const angle = typeAngleMap[nodeType];
+        const angle = typeAngleMap[nodeTypeKey(node)];
         const groupCenterX = centerX + clusterRadius * Math.cos(angle);
         const groupCenterY = centerY + clusterRadius * Math.sin(angle);
         const degreeCount = degreeMap[node.id] || 0;
@@ -129,7 +129,7 @@ function physicsTick(nodes, edges, nodeMapById, alpha) {
     const typeCounts = {};
 
     nodes.forEach(node => {
-        const nodeType = node.type || 'default';
+        const nodeType = nodeTypeKey(node);
         if (!typeCentroids[nodeType]) {
             typeCentroids[nodeType] = { x: 0, y: 0 };
             typeCounts[nodeType] = 0;
@@ -206,39 +206,32 @@ function physicsTick(nodes, edges, nodeMapById, alpha) {
         targetNode.vy -= forceY;
     });
 
+    // Per-node pulls and integration. Every pull reads only precomputed
+    // centroids, so handling each node start to finish is order-independent.
     nodes.forEach(node => {
         if (node._dragging) return;
-        const deltaX = centerOfMassX - node.x;
-        const deltaY = centerOfMassY - node.y;
-        node.vx += deltaX * centerGravity * alpha;
-        node.vy += deltaY * centerGravity * alpha;
-    });
 
-    nodes.forEach(node => {
-        if (node._dragging) return;
-        const nodeType = node.type || 'default';
-        const centroid = typeCentroids[nodeType];
-        if (!centroid) return;
-        const deltaX = centroid.x - node.x;
-        const deltaY = centroid.y - node.y;
-        node.vx += deltaX * groupGravity * alpha;
-        node.vy += deltaY * groupGravity * alpha;
-    });
+        // Pull toward the overall centre of mass
+        node.vx += (centerOfMassX - node.x) * centerGravity * alpha;
+        node.vy += (centerOfMassY - node.y) * centerGravity * alpha;
 
-    // ── Fixed-offset type clustering ──
-    // Pulls each node type toward its fixed region so types separate visually.
-    nodes.forEach(node => {
-        if (node._dragging) return;
+        // Pull toward the node's type centroid
+        const centroid = typeCentroids[nodeTypeKey(node)];
+        if (centroid) {
+            node.vx += (centroid.x - node.x) * groupGravity * alpha;
+            node.vy += (centroid.y - node.y) * groupGravity * alpha;
+        }
+
+        // ── Fixed-offset type clustering ──
+        // Pulls each node type toward its fixed region so types separate visually.
         const offset = TYPE_CLUSTER_OFFSETS[node.type];
-        if (!offset) return;
-        const targetX = centerOfMassX + offset.x * TYPE_CLUSTER_SPACING;
-        const targetY = centerOfMassY + offset.y * TYPE_CLUSTER_SPACING;
-        node.vx += (targetX - node.x) * clusterOffsetGravity * alpha;
-        node.vy += (targetY - node.y) * clusterOffsetGravity * alpha;
-    });
+        if (offset) {
+            const targetX = centerOfMassX + offset.x * TYPE_CLUSTER_SPACING;
+            const targetY = centerOfMassY + offset.y * TYPE_CLUSTER_SPACING;
+            node.vx += (targetX - node.x) * clusterOffsetGravity * alpha;
+            node.vy += (targetY - node.y) * clusterOffsetGravity * alpha;
+        }
 
-    nodes.forEach(node => {
-        if (node._dragging) return;
         node.vx *= damping;
         node.vy *= damping;
         const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy);
@@ -279,7 +272,7 @@ class OntologyGraphCanvas {
         this.hoveredNodeId = null;
         this.selectedNodeId = null;
         
-        this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+        this.resetDragState();
         
         this.handleResize = this.handleResize.bind(this);
         this.handleMouseDown = this.handleMouseDown.bind(this);
@@ -292,10 +285,24 @@ class OntologyGraphCanvas {
         this.handleResize();
     }
     
+    resetDragState() {
+        this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+    }
+
+    rebuildNodeMap() {
+        this.nodeMapById = {};
+        this.nodes.forEach(node => { this.nodeMapById[node.id] = node; });
+    }
+
+    // Mouse position relative to the canvas, in screen (pre-transform) pixels.
+    pointerPosition(event) {
+        const rect = this.canvas.getBoundingClientRect();
+        return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    }
+
     initEvents() {
-        const ro = new ResizeObserver(this.handleResize);
-        ro.observe(this.container);
-        this.ro = ro;
+        this.resizeObserver = new ResizeObserver(this.handleResize);
+        this.resizeObserver.observe(this.container);
         
         this.canvas.addEventListener('mousedown', this.handleMouseDown);
         this.canvas.addEventListener('mousemove', this.handleMouseMove);
@@ -308,7 +315,7 @@ class OntologyGraphCanvas {
         if (this.animationFrameId !== null) cancelAnimationFrame(this.animationFrameId);
         this.animationFrameId = null;
         this.renderRequested = false;
-        if (this.ro) this.ro.disconnect();
+        if (this.resizeObserver) this.resizeObserver.disconnect();
         this.canvas.removeEventListener('mousedown', this.handleMouseDown);
         this.canvas.removeEventListener('mousemove', this.handleMouseMove);
         this.canvas.removeEventListener('mouseup', this.handleMouseUp);
@@ -330,11 +337,11 @@ class OntologyGraphCanvas {
         this.requestRender();
     }
     
-    setData(nodesData, edgesData) {
+    setData(graphNodes, graphEdges) {
         const canvasWidth = this.canvas.width;
         const canvasHeight = this.canvas.height;
         
-        if (nodesData.length === 0) {
+        if (graphNodes.length === 0) {
             // Preserve a valid transform for the empty graph; without this the
             // min/max recenter math produces NaN offsets and the next update
             // never draws.
@@ -344,7 +351,7 @@ class OntologyGraphCanvas {
             const hadSelection = !!this.selectedNodeId;
             this.selectedNodeId = null;
             this.hoveredNodeId = null;
-            this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+            this.resetDragState();
             if (hadSelection && this.onNodeSelected) this.onNodeSelected(null);
             this.transform = { scale: 1, offsetX: canvasWidth / 2, offsetY: canvasHeight / 2 };
             this.alpha = 0;
@@ -352,21 +359,19 @@ class OntologyGraphCanvas {
             return;
         }
 
-        const newLayoutNodes = initLayout(nodesData, edgesData, canvasWidth, canvasHeight);
-        this.nodes = newLayoutNodes;
-        this.edges = edgesData.map(e => ({
-            ...e,
-            _addedAt: e.createdAt || Date.now()
+        this.nodes = initLayout(graphNodes, graphEdges, canvasWidth, canvasHeight);
+        this.edges = graphEdges.map(edge => ({
+            ...edge,
+            _addedAt: edge.createdAt || Date.now()
         }));
         
-        this.nodeMapById = {};
-        this.nodes.forEach(n => this.nodeMapById[n.id] = n);
+        this.rebuildNodeMap();
         
         // Settle quickly
-        const settleTicks = nodesData.length > 500 ? 50 : 240;
+        const settleTicks = graphNodes.length > 500 ? 50 : 240;
         for (let i = 0; i < settleTicks; i++) {
-            const preAlpha = 1.0 - (i / settleTicks) * 0.8;
-            physicsTick(this.nodes, this.edges, this.nodeMapById, preAlpha);
+            const settleAlpha = 1.0 - (i / settleTicks) * 0.8;
+            physicsTick(this.nodes, this.edges, this.nodeMapById, settleAlpha);
         }
         
         this.alpha = 0.4; // Cool down
@@ -392,20 +397,20 @@ class OntologyGraphCanvas {
         this.requestRender();
     }
     
-    updateData(nodesData, edgesData) {
-        const incomingById = new Map(nodesData.map(n => [n.id, n]));
+    updateData(graphNodes, graphEdges) {
+        const incomingById = new Map(graphNodes.map(node => [node.id, node]));
         const incomingIds = new Set(incomingById.keys());
-        const existingIds = new Set(this.nodes.map(n => n.id));
-        const newNodes = nodesData.filter(n => !existingIds.has(n.id));
-        const degreeMap = buildDegreeMap(nodesData, edgesData);
+        const existingIds = new Set(this.nodes.map(node => node.id));
+        const newNodes = graphNodes.filter(node => !existingIds.has(node.id));
+        const degreeMap = buildDegreeMap(graphNodes, graphEdges);
         const defaultCenter = this.screenToWorld(this.canvas.width / 2, this.canvas.height / 2);
 
         newNodes.forEach(node => {
             let startX = defaultCenter.x;
             let startY = defaultCenter.y;
-            const connectedEdge = edgesData.find(e =>
-                (e.source === node.id && incomingIds.has(e.target)) ||
-                (e.target === node.id && incomingIds.has(e.source)));
+            const connectedEdge = graphEdges.find(edge =>
+                (edge.source === node.id && incomingIds.has(edge.target)) ||
+                (edge.target === node.id && incomingIds.has(edge.source)));
             if (connectedEdge) {
                 const neighborId = connectedEdge.source === node.id ? connectedEdge.target : connectedEdge.source;
                 const neighborNode = this.nodeMapById[neighborId];
@@ -422,7 +427,7 @@ class OntologyGraphCanvas {
         });
 
         // Remove old nodes and clear stale interaction references
-        this.nodes = this.nodes.filter(n => incomingIds.has(n.id));
+        this.nodes = this.nodes.filter(node => incomingIds.has(node.id));
         if (this.selectedNodeId && !incomingIds.has(this.selectedNodeId)) {
             this.selectedNodeId = null;
             if (this.onNodeSelected) this.onNodeSelected(null);
@@ -431,7 +436,7 @@ class OntologyGraphCanvas {
             this.hoveredNodeId = null;
         }
         if (this.dragState.nodeId && !incomingIds.has(this.dragState.nodeId)) {
-            this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+            this.resetDragState();
         }
 
         // Update existing nodes without resetting physics position/velocity
@@ -448,17 +453,16 @@ class OntologyGraphCanvas {
             physicsNode.radius = computeNodeRadius(physicsNode.weight, physicsNode._degree);
         });
 
-        const previousEdgeAddedAt = new Map(this.edges.map(e => [e.id, e._addedAt]));
-        this.edges = edgesData.map(e => {
-            const previous = previousEdgeAddedAt.get(e.id);
+        const previousEdgeAddedAt = new Map(this.edges.map(edge => [edge.id, edge._addedAt]));
+        this.edges = graphEdges.map(edge => {
+            const previousAddedAt = previousEdgeAddedAt.get(edge.id);
             return {
-                ...e,
-                _addedAt: previous !== undefined ? previous : (e.createdAt || Date.now())
+                ...edge,
+                _addedAt: previousAddedAt !== undefined ? previousAddedAt : (edge.createdAt || Date.now())
             };
         });
 
-        this.nodeMapById = {};
-        this.nodes.forEach(n => this.nodeMapById[n.id] = n);
+        this.rebuildNodeMap();
 
         if (newNodes.length > 0) {
             this.alpha = Math.max(this.alpha, 0.5);
@@ -486,10 +490,8 @@ class OntologyGraphCanvas {
         return null;
     }
     
-    handleMouseDown(e) {
-        const rect = this.canvas.getBoundingClientRect();
-        const screenX = e.clientX - rect.left;
-        const screenY = e.clientY - rect.top;
+    handleMouseDown(event) {
+        const { x: screenX, y: screenY } = this.pointerPosition(event);
         const { x: worldX, y: worldY } = this.screenToWorld(screenX, screenY);
         
         const node = this.findNodeAt(worldX, worldY);
@@ -504,7 +506,7 @@ class OntologyGraphCanvas {
             this.dragState = {
                 dragging: false, nodeId: null, isPan: true,
                 panStartX: screenX, panStartY: screenY,
-                origOx: this.transform.offsetX, origOy: this.transform.offsetY
+                panOriginOffsetX: this.transform.offsetX, panOriginOffsetY: this.transform.offsetY
             };
             this.selectedNodeId = null;
             if (this.onNodeSelected) this.onNodeSelected(null);
@@ -512,10 +514,8 @@ class OntologyGraphCanvas {
         this.requestRender();
     }
     
-    handleMouseMove(e) {
-        const rect = this.canvas.getBoundingClientRect();
-        const screenX = e.clientX - rect.left;
-        const screenY = e.clientY - rect.top;
+    handleMouseMove(event) {
+        const { x: screenX, y: screenY } = this.pointerPosition(event);
         const { x: worldX, y: worldY } = this.screenToWorld(screenX, screenY);
         
         if (this.dragState.dragging && this.dragState.nodeId) {
@@ -531,9 +531,9 @@ class OntologyGraphCanvas {
             return;
         }
         
-        if (this.dragState.isPan && this.dragState.origOx !== undefined) {
-            this.transform.offsetX = this.dragState.origOx + (screenX - this.dragState.panStartX);
-            this.transform.offsetY = this.dragState.origOy + (screenY - this.dragState.panStartY);
+        if (this.dragState.isPan && this.dragState.panOriginOffsetX !== undefined) {
+            this.transform.offsetX = this.dragState.panOriginOffsetX + (screenX - this.dragState.panStartX);
+            this.transform.offsetY = this.dragState.panOriginOffsetY + (screenY - this.dragState.panStartY);
             this.requestRender();
             return;
         }
@@ -549,22 +549,20 @@ class OntologyGraphCanvas {
         }
     }
     
-    handleMouseUp(e) {
+    handleMouseUp() {
         if (this.dragState.nodeId) {
             const node = this.nodeMapById[this.dragState.nodeId];
             if (node) node._dragging = false;
         }
-        this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+        this.resetDragState();
         this.canvas.style.cursor = 'default';
         this.requestRender();
     }
     
-    handleWheel(e) {
-        e.preventDefault();
-        const rect = this.canvas.getBoundingClientRect();
-        const mouseX = e.clientX - rect.left;
-        const mouseY = e.clientY - rect.top;
-        const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
+    handleWheel(event) {
+        event.preventDefault();
+        const { x: mouseX, y: mouseY } = this.pointerPosition(event);
+        const zoomFactor = event.deltaY < 0 ? 1.1 : 0.9;
         const newScale = Math.max(0.05, Math.min(10, this.transform.scale * zoomFactor));
         this.transform.offsetX = mouseX - ((mouseX - this.transform.offsetX) / this.transform.scale) * newScale;
         this.transform.offsetY = mouseY - ((mouseY - this.transform.offsetY) / this.transform.scale) * newScale;
@@ -582,6 +580,31 @@ class OntologyGraphCanvas {
         }
     }
     
+    // Pill-shaped label drawn just below a node of the given drawn radius.
+    drawNodeLabel(node, computedRadius, degree, isSelected, isHovered) {
+        const labelText = node.label || node.id;
+        const fontSize = isSelected ? 11 : Math.max(8, Math.min(10, 8 + degree * 0.25));
+        this.ctx.font = isSelected || isHovered ? `bold ${fontSize}px Inter` : `${fontSize}px Inter`;
+        this.ctx.textAlign = 'center';
+        this.ctx.textBaseline = 'middle';
+
+        const textWidth = this.ctx.measureText(labelText).width;
+        const padX = 6, padY = 4;
+        const rectWidth = textWidth + padX * 2, rectHeight = fontSize + padY * 2;
+        const rectX = node.x - rectWidth / 2, rectY = node.y + computedRadius + 6;
+        this.ctx.globalAlpha = isHovered || isSelected ? 1.0 : Math.min(1.0, 0.45 + degree * 0.08);
+        drawRoundedRect(this.ctx, rectX, rectY, rectWidth, rectHeight, 4);
+        this.ctx.fillStyle = isSelected ? 'rgba(18, 22, 19, 0.95)' : isHovered ? 'rgba(27, 33, 28, 0.92)' : 'rgba(12, 15, 13, 0.78)';
+        this.ctx.fill();
+        this.ctx.strokeStyle = isSelected ? '#ffffff' : isHovered ? 'rgba(255, 255, 255, 0.5)' : 'rgba(255, 255, 255, 0.08)';
+        this.ctx.lineWidth = isSelected ? 1.5 : 1;
+        this.ctx.stroke();
+        this.ctx.fillStyle = isSelected ? '#ffffff' : isHovered ? '#F1EFE6' : '#A9B2A4';
+        this.ctx.fillText(labelText, node.x, rectY + rectHeight / 2);
+        this.ctx.globalAlpha = 1.0;
+        this.ctx.textBaseline = 'alphabetic';
+    }
+
     render() {
         this.renderRequested = false;
         
@@ -627,10 +650,11 @@ class OntologyGraphCanvas {
             const edgeWeight = Math.max(0.1, Math.min(10, edge.weight)) / 10;
             const targetRadius = targetNode.radius || 8;
             const sourceRadius = sourceNode.radius || 8;
-            const fullTargetX = targetNode.x - (deltaX / distance) * targetRadius;
-            const fullTargetY = targetNode.y - (deltaY / distance) * targetRadius;
-            const computedSourceX = sourceNode.x + (deltaX / distance) * sourceRadius;
-            const computedSourceY = sourceNode.y + (deltaY / distance) * sourceRadius;
+            // Edge runs between the two node rims, not their centres
+            const rimTargetX = targetNode.x - (deltaX / distance) * targetRadius;
+            const rimTargetY = targetNode.y - (deltaY / distance) * targetRadius;
+            const rimSourceX = sourceNode.x + (deltaX / distance) * sourceRadius;
+            const rimSourceY = sourceNode.y + (deltaY / distance) * sourceRadius;
             
             let edgeProgress = 1.0;
             let edgeAlpha = 1.0;
@@ -642,14 +666,15 @@ class OntologyGraphCanvas {
                 }
             }
             
-            const targetX = computedSourceX + (fullTargetX - computedSourceX) * edgeProgress;
-            const targetY = computedSourceY + (fullTargetY - computedSourceY) * edgeProgress;
+            // While the edge animates in, it grows from the source rim
+            const drawnEndX = rimSourceX + (rimTargetX - rimSourceX) * edgeProgress;
+            const drawnEndY = rimSourceY + (rimTargetY - rimSourceY) * edgeProgress;
             
             const baseOpacity = 0.1 + edgeWeight * 0.5;
             this.ctx.globalAlpha = edgeAlpha;
             this.ctx.beginPath();
-            this.ctx.moveTo(computedSourceX, computedSourceY);
-            this.ctx.lineTo(targetX, targetY);
+            this.ctx.moveTo(rimSourceX, rimSourceY);
+            this.ctx.lineTo(drawnEndX, drawnEndY);
             this.ctx.strokeStyle = `rgba(140, 150, 140, ${baseOpacity})`;
             this.ctx.lineWidth = 0.3 + edgeWeight * 2.5;
             this.ctx.stroke();
@@ -659,9 +684,9 @@ class OntologyGraphCanvas {
                 const arrowAngle = Math.PI / 7;
                 const angle = Math.atan2(deltaY, deltaX);
                 this.ctx.beginPath();
-                this.ctx.moveTo(targetX, targetY);
-                this.ctx.lineTo(targetX - arrowLength * Math.cos(angle - arrowAngle), targetY - arrowLength * Math.sin(angle - arrowAngle));
-                this.ctx.lineTo(targetX - arrowLength * Math.cos(angle + arrowAngle), targetY - arrowLength * Math.sin(angle + arrowAngle));
+                this.ctx.moveTo(drawnEndX, drawnEndY);
+                this.ctx.lineTo(drawnEndX - arrowLength * Math.cos(angle - arrowAngle), drawnEndY - arrowLength * Math.sin(angle - arrowAngle));
+                this.ctx.lineTo(drawnEndX - arrowLength * Math.cos(angle + arrowAngle), drawnEndY - arrowLength * Math.sin(angle + arrowAngle));
                 this.ctx.closePath();
                 this.ctx.fillStyle = `rgba(140, 150, 140, ${baseOpacity * 0.8})`;
                 this.ctx.fill();
@@ -669,19 +694,18 @@ class OntologyGraphCanvas {
             this.ctx.globalAlpha = 1.0;
         });
         
-        const now = frameNow;
-        
         this.nodes.forEach(node => {
-            const nodeType = node.type || 'default';
-            const nodeColor = TYPE_COLORS[nodeType] || TYPE_COLORS.default;
+            const nodeColor = TYPE_COLORS[nodeTypeKey(node)] || TYPE_COLORS.default;
             const isHovered = this.hoveredNodeId === node.id;
             const isSelected = this.selectedNodeId === node.id;
             const baseRadius = node.radius || 8;
+            const activation = node.activation || 0;
+            const degree = node._degree || 0;
             
             let computedRadius = baseRadius;
             let nodeAlpha = 1.0;
             if (node._addedAt) {
-                const elapsed = now - node._addedAt;
+                const elapsed = frameNow - node._addedAt;
                 if (elapsed < NODE_SPRING_DURATION_MS) {
                     const progressRatio = elapsed / NODE_SPRING_DURATION_MS;
                     const springValue = 1 - Math.exp(-6 * progressRatio) * Math.cos(8 * progressRatio);
@@ -691,9 +715,9 @@ class OntologyGraphCanvas {
             }
             if (computedRadius < 0.5) return;
             
-            if (((node.activation || 0) > 0.3 || isSelected) && this.transform.scale > 0.3) {
-                const glowRadius = computedRadius + 6 + (node.activation || 0) * 8;
-                const glowAlpha = 0.04 + (node.activation || 0) * 0.08;
+            if ((activation > 0.3 || isSelected) && this.transform.scale > 0.3) {
+                const glowRadius = computedRadius + 6 + activation * 8;
+                const glowAlpha = 0.04 + activation * 0.08;
                 this.ctx.beginPath();
                 this.ctx.arc(node.x, node.y, glowRadius, 0, Math.PI * 2);
                 this.ctx.fillStyle = `rgba(127, 180, 139, ${glowAlpha})`;
@@ -714,8 +738,8 @@ class OntologyGraphCanvas {
             }
             this.ctx.globalAlpha = 1.0;
             
-            if ((node.activation || 0) > 0.5) {
-                const pulse = (Math.sin(now / 200) + 1) / 2;
+            if (activation > 0.5) {
+                const pulse = (Math.sin(frameNow / 200) + 1) / 2;
                 this.ctx.beginPath();
                 this.ctx.arc(node.x, node.y, computedRadius + 3 + pulse * 5, 0, Math.PI * 2);
                 this.ctx.strokeStyle = `rgba(255, 255, 255, ${0.3 - pulse * 0.3})`;
@@ -737,46 +761,20 @@ class OntologyGraphCanvas {
                 this.ctx.stroke();
             }
             
-            const isImportant = (node._degree || 0) > 4 || (node.activation || 0) > 0.3;
-            const isSemiImportant = (node._degree || 0) > 1 || (node.activation || 0) > 0.05;
-            const shouldShowLabel = isSelected || isHovered || (this.transform.scale > 1.2) || (this.transform.scale > 0.8 && isSemiImportant) || (this.transform.scale > 0.5 && isImportant) || ((node._degree || 0) > 6 || (node.activation || 0) > 0.5);
+            const isImportant = degree > 4 || activation > 0.3;
+            const isSemiImportant = degree > 1 || activation > 0.05;
+            const shouldShowLabel = isSelected || isHovered || (this.transform.scale > 1.2) || (this.transform.scale > 0.8 && isSemiImportant) || (this.transform.scale > 0.5 && isImportant) || (degree > 6 || activation > 0.5);
             
             if (shouldShowLabel) {
-                const labelText = node.label || node.id;
-                const fontSize = isSelected ? 11 : Math.max(8, Math.min(10, 8 + (node._degree || 0) * 0.25));
-                this.ctx.font = isSelected || isHovered ? `bold ${fontSize}px Inter` : `${fontSize}px Inter`;
-                this.ctx.textAlign = 'center';
-                this.ctx.textBaseline = 'middle';
-                
-                const textWidth = this.ctx.measureText(labelText).width;
-                const padX = 6, padY = 4;
-                const rectWidth = textWidth + padX * 2, rectHeight = fontSize + padY * 2;
-                const rectX = node.x - rectWidth / 2, rectY = node.y + computedRadius + 6;
-                
-                const baseAlpha = isHovered || isSelected ? 1.0 : Math.min(1.0, 0.45 + (node._degree || 0) * 0.08);
-                this.ctx.globalAlpha = baseAlpha;
-                
-                drawRoundedRect(this.ctx, rectX, rectY, rectWidth, rectHeight, 4);
-                this.ctx.fillStyle = isSelected ? 'rgba(18, 22, 19, 0.95)' : isHovered ? 'rgba(27, 33, 28, 0.92)' : 'rgba(12, 15, 13, 0.78)';
-                this.ctx.fill();
-                
-                this.ctx.strokeStyle = isSelected ? '#ffffff' : isHovered ? 'rgba(255, 255, 255, 0.5)' : 'rgba(255, 255, 255, 0.08)';
-                this.ctx.lineWidth = isSelected ? 1.5 : 1;
-                this.ctx.stroke();
-                
-                this.ctx.fillStyle = isSelected ? '#ffffff' : isHovered ? '#F1EFE6' : '#A9B2A4';
-                this.ctx.fillText(labelText, node.x, rectY + rectHeight / 2);
-                
-                this.ctx.globalAlpha = 1.0;
-                this.ctx.textBaseline = 'alphabetic';
+                this.drawNodeLabel(node, computedRadius, degree, isSelected, isHovered);
             }
         });
         
         this.ctx.restore();
         
         // Schedule next frame only if needed
-        const hasAnimatingNodes = this.nodes.some(node => node._addedAt && (now - node._addedAt < NODE_SPRING_DURATION_MS));
-        const hasAnimatingEdges = this.edges.some(edge => edge._addedAt && (now - edge._addedAt < EDGE_ANIM_DURATION_MS));
+        const hasAnimatingNodes = this.nodes.some(node => node._addedAt && (frameNow - node._addedAt < NODE_SPRING_DURATION_MS));
+        const hasAnimatingEdges = this.edges.some(edge => edge._addedAt && (frameNow - edge._addedAt < EDGE_ANIM_DURATION_MS));
         const hasPulseNodes = this.nodes.some(node => (node.activation || 0) > 0.5);
         const isInteracting = this.dragState.dragging || this.dragState.isPan;
         

@@ -91,35 +91,32 @@
         }
     ];
 
-    function sourceGlobal() {
+    function globalScope() {
         return root || {};
     }
 
     function taxonomy() {
-        var g = sourceGlobal();
-        return g.WGTaxonomy || null;
+        return globalScope().WGTaxonomy || null;
     }
 
     function eraWindow() {
-        var g = sourceGlobal();
-        return g.WGEraWindow || null;
+        return globalScope().WGEraWindow || null;
     }
 
-    function appGlobal(name) {
-        var g = sourceGlobal();
-        var fn = g[name];
-        return typeof fn === "function" ? fn : null;
+    function appFunction(name) {
+        var candidate = globalScope()[name];
+        return typeof candidate === "function" ? candidate : null;
     }
 
-    function doc() {
+    function currentDocument() {
         return typeof document !== "undefined" ? document : null;
     }
 
     function elById(id) {
-        var d = doc();
-        if (!d || typeof d.getElementById !== "function") return null;
+        var page = currentDocument();
+        if (!page || typeof page.getElementById !== "function") return null;
         try {
-            return d.getElementById(id) || null;
+            return page.getElementById(id) || null;
         } catch (e) {
             return null;
         }
@@ -136,9 +133,9 @@
     /* Normalize whatever a taxonomy/era module hands us: a string, an object
        {query|q|phrase|text|label}, or an array of either. */
     function normalizeQueries(input) {
-        var out = [];
+        var queries = [];
         var seen = Object.create(null);
-        function push(value) {
+        function addQuery(value) {
             var text = "";
             if (typeof value === "string") text = value;
             else if (value && typeof value === "object") {
@@ -149,14 +146,18 @@
             var key = text.toLowerCase();
             if (seen[key]) return;
             seen[key] = 1;
-            out.push(text);
+            queries.push(text);
         }
-        if (Array.isArray(input)) input.forEach(push);
+        if (Array.isArray(input)) input.forEach(addQuery);
         else if (input && typeof input === "object") {
-            if (typeof input.query === "string" || typeof input.phrase === "string") push(input);
-            else Object.keys(input).forEach(function (k) { push(input[k]); });
-        } else push(input);
-        return out;
+            if (typeof input.query === "string" || typeof input.phrase === "string") addQuery(input);
+            else Object.keys(input).forEach(function (key) { addQuery(input[key]); });
+        } else addQuery(input);
+        return queries;
+    }
+
+    function normalizeRawQueries(raw) {
+        return normalizeQueries(raw.queries || raw.categoryQueries || raw.defaultQueries || []);
     }
 
     function normalizeSub(raw, fallbackId) {
@@ -169,7 +170,7 @@
         return {
             id: id,
             label: String(raw.label || raw.name || raw.title || id),
-            queries: normalizeQueries(raw.queries || raw.categoryQueries || raw.defaultQueries || [])
+            queries: normalizeRawQueries(raw)
         };
     }
 
@@ -180,27 +181,27 @@
         }
         var id = String(raw.id || raw.categoryId || raw.key || raw.slug || fallbackId || "");
         if (!id) return null;
-        var subsRaw = raw.subs || raw.subcategories || raw.subCategories || [];
+        var rawSubs = raw.subs || raw.subcategories || raw.subCategories || [];
         var subs = [];
-        if (Array.isArray(subsRaw)) {
-            subsRaw.forEach(function (sub, i) {
-                var norm = normalizeSub(sub, id + "-sub-" + i);
-                if (norm) subs.push(norm);
+        if (Array.isArray(rawSubs)) {
+            rawSubs.forEach(function (rawSub, i) {
+                var sub = normalizeSub(rawSub, id + "-sub-" + i);
+                if (sub) subs.push(sub);
             });
-        } else if (subsRaw && typeof subsRaw === "object") {
-            Object.keys(subsRaw).forEach(function (key) {
-                var value = subsRaw[key];
-                var norm = normalizeSub(
+        } else if (rawSubs && typeof rawSubs === "object") {
+            Object.keys(rawSubs).forEach(function (key) {
+                var value = rawSubs[key];
+                var sub = normalizeSub(
                     typeof value === "object" && value ? Object.assign({ id: key }, value) : { id: key, label: key, queries: value },
                     key
                 );
-                if (norm) subs.push(norm);
+                if (sub) subs.push(sub);
             });
         }
         return {
             id: id,
             label: String(raw.label || raw.name || raw.title || raw.displayName || id),
-            queries: normalizeQueries(raw.queries || raw.categoryQueries || raw.defaultQueries || []),
+            queries: normalizeRawQueries(raw),
             subs: subs
         };
     }
@@ -208,20 +209,20 @@
     /* Categories from WGTaxonomy when it exposes a recognisable shape, else the
        built-in starter set. Never cached: taxonomy.js may load after us. */
     function categoryList() {
-        var t = taxonomy();
-        var raw = [];
-        if (t) {
-            if (typeof t.listCategories === "function") {
-                try { raw = t.listCategories() || []; } catch (e) { raw = []; }
-            } else if (typeof t.categories === "function") {
-                try { raw = t.categories() || []; } catch (e) { raw = []; }
-            } else if (Array.isArray(t.categories)) {
-                raw = t.categories;
-            } else if (Array.isArray(t.CATEGORIES)) {
-                raw = t.CATEGORIES;
-            } else if (t.categories && typeof t.categories === "object") {
-                raw = Object.keys(t.categories).map(function (key) {
-                    var value = t.categories[key];
+        var taxonomyModule = taxonomy();
+        var rawCategories = [];
+        if (taxonomyModule) {
+            if (typeof taxonomyModule.listCategories === "function") {
+                try { rawCategories = taxonomyModule.listCategories() || []; } catch (e) { rawCategories = []; }
+            } else if (typeof taxonomyModule.categories === "function") {
+                try { rawCategories = taxonomyModule.categories() || []; } catch (e) { rawCategories = []; }
+            } else if (Array.isArray(taxonomyModule.categories)) {
+                rawCategories = taxonomyModule.categories;
+            } else if (Array.isArray(taxonomyModule.CATEGORIES)) {
+                rawCategories = taxonomyModule.CATEGORIES;
+            } else if (taxonomyModule.categories && typeof taxonomyModule.categories === "object") {
+                rawCategories = Object.keys(taxonomyModule.categories).map(function (key) {
+                    var value = taxonomyModule.categories[key];
                     if (value && typeof value === "object") {
                         return Object.assign({ id: key }, value);
                     }
@@ -229,20 +230,20 @@
                 });
             }
         }
-        var out = [];
-        raw.forEach(function (item, i) {
-            var norm = normalizeCategory(item, "cat-" + i);
-            if (norm) out.push(norm);
+        var categories = [];
+        rawCategories.forEach(function (rawCategory, i) {
+            var category = normalizeCategory(rawCategory, "cat-" + i);
+            if (category) categories.push(category);
         });
-        return out.length ? out : DEFAULT_CATEGORIES.map(normalizeCategory);
+        return categories.length ? categories : DEFAULT_CATEGORIES.map(normalizeCategory);
     }
 
     function findCategory(categoryId) {
         var id = String(categoryId || "");
         if (!id) return null;
-        var list = categoryList();
-        for (var i = 0; i < list.length; i += 1) {
-            if (list[i].id === id) return list[i];
+        var categories = categoryList();
+        for (var i = 0; i < categories.length; i += 1) {
+            if (categories[i].id === id) return categories[i];
         }
         return null;
     }
@@ -259,17 +260,17 @@
     /* WGTaxonomy may expose per-category queries several ways; try them all
        before falling back to our built-in starter queries. */
     function defaultQueriesFor(category, categoryId) {
-        var t = taxonomy();
+        var taxonomyModule = taxonomy();
         var queries = [];
-        if (t) {
-            var source = t.categoryQueries;
-            if (typeof source === "function") {
-                try { queries = normalizeQueries(source(categoryId)); } catch (e) { queries = []; }
-            } else if (source && typeof source === "object") {
-                queries = normalizeQueries(source[categoryId]);
+        if (taxonomyModule) {
+            var categoryQueries = taxonomyModule.categoryQueries;
+            if (typeof categoryQueries === "function") {
+                try { queries = normalizeQueries(categoryQueries(categoryId)); } catch (e) { queries = []; }
+            } else if (categoryQueries && typeof categoryQueries === "object") {
+                queries = normalizeQueries(categoryQueries[categoryId]);
             }
-            if (!queries.length && typeof t.queriesFor === "function") {
-                try { queries = normalizeQueries(t.queriesFor(categoryId)); } catch (e) { queries = []; }
+            if (!queries.length && typeof taxonomyModule.queriesFor === "function") {
+                try { queries = normalizeQueries(taxonomyModule.queriesFor(categoryId)); } catch (e) { queries = []; }
             }
         }
         if (!queries.length && category && Array.isArray(category.queries)) {
@@ -315,6 +316,11 @@
         return { phrase: phrase, addedAt: addedAt };
     }
 
+    /* Case-insensitive identity of a stored topic, "" when it has no phrase. */
+    function topicKey(topic) {
+        return topic && topic.phrase ? String(topic.phrase).trim().toLowerCase() : "";
+    }
+
     /* Read `{ [categoryId]: [{phrase, addedAt}] }`; any corruption degrades to
        an empty topic map rather than throwing. Surviving entries are trimmed,
        deduped case-insensitively per category and capped at
@@ -322,38 +328,38 @@
        state or the chip list. */
     function loadTopics(storage) {
         if (!storage || typeof storage.getItem !== "function") return {};
-        var raw;
+        var storedJson;
         try {
-            raw = storage.getItem(TOPICS_STORAGE_KEY);
+            storedJson = storage.getItem(TOPICS_STORAGE_KEY);
         } catch (e) {
             return {};
         }
-        if (typeof raw !== "string" || !raw) return {};
+        if (typeof storedJson !== "string" || !storedJson) return {};
         var parsed;
         try {
-            parsed = JSON.parse(raw);
+            parsed = JSON.parse(storedJson);
         } catch (e) {
             return {};
         }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-        var out = {};
+        var topicsByCategory = {};
         Object.keys(parsed).forEach(function (categoryId) {
-            var list = parsed[categoryId];
-            if (!Array.isArray(list)) return;
-            var clean = [];
+            var storedTopics = parsed[categoryId];
+            if (!Array.isArray(storedTopics)) return;
+            var cleanTopics = [];
             var seen = Object.create(null);
-            list.forEach(function (item) {
-                if (clean.length >= MAX_TOPICS_PER_CATEGORY) return;
-                var topic = normalizeTopic(item);
+            storedTopics.forEach(function (storedTopic) {
+                if (cleanTopics.length >= MAX_TOPICS_PER_CATEGORY) return;
+                var topic = normalizeTopic(storedTopic);
                 if (!topic) return;
-                var key = topic.phrase.toLowerCase();
+                var key = topicKey(topic);
                 if (seen[key]) return;
                 seen[key] = 1;
-                clean.push(topic);
+                cleanTopics.push(topic);
             });
-            if (clean.length) out[categoryId] = clean;
+            if (cleanTopics.length) topicsByCategory[categoryId] = cleanTopics;
         });
-        return out;
+        return topicsByCategory;
     }
 
     function saveTopics(stateRef, storage) {
@@ -369,8 +375,7 @@
         }
     }
 
-    function customListFor(stateRef, categoryId) {
-        if (!stateRef) return [];
+    function ensureCustomTopicList(stateRef, categoryId) {
         if (!stateRef.customTopics || typeof stateRef.customTopics !== "object") {
             stateRef.customTopics = {};
         }
@@ -381,43 +386,41 @@
     }
 
     function addTopic(stateRef, categoryId, phrase, nowMs) {
-        var cat = String(categoryId || "");
-        if (!cat) return { ok: false, reason: "no-category" };
-        var clean = typeof phrase === "string" ? phrase.trim() : "";
-        if (!clean) return { ok: false, reason: "empty" };
-        if (clean.length < 2) return { ok: false, reason: "too-short" };
+        var catId = String(categoryId || "");
+        if (!catId) return { ok: false, reason: "no-category" };
+        var cleanPhrase = typeof phrase === "string" ? phrase.trim() : "";
+        if (!cleanPhrase) return { ok: false, reason: "empty" };
+        if (cleanPhrase.length < 2) return { ok: false, reason: "too-short" };
         if (!stateRef) return { ok: false, reason: "no-state" };
-        var list = customListFor(stateRef, cat);
-        var lower = clean.toLowerCase();
-        for (var i = 0; i < list.length; i += 1) {
-            var existing = list[i] && list[i].phrase ? String(list[i].phrase).trim().toLowerCase() : "";
-            if (existing === lower) return { ok: false, reason: "duplicate" };
+        var topics = ensureCustomTopicList(stateRef, catId);
+        var newKey = cleanPhrase.toLowerCase();
+        for (var i = 0; i < topics.length; i += 1) {
+            if (topicKey(topics[i]) === newKey) return { ok: false, reason: "duplicate" };
         }
-        if (list.length >= MAX_TOPICS_PER_CATEGORY) return { ok: false, reason: "limit" };
-        list.push({
-            phrase: clean,
+        if (topics.length >= MAX_TOPICS_PER_CATEGORY) return { ok: false, reason: "limit" };
+        topics.push({
+            phrase: cleanPhrase,
             addedAt: typeof nowMs === "number" ? nowMs : Date.now()
         });
         return { ok: true, reason: "" };
     }
 
     function removeTopic(stateRef, categoryId, phrase) {
-        var cat = String(categoryId || "");
-        var clean = typeof phrase === "string" ? phrase.trim().toLowerCase() : "";
-        if (!stateRef || !cat || !clean) return { ok: false, removed: 0 };
-        if (!stateRef.customTopics || !Array.isArray(stateRef.customTopics[cat])) {
+        var catId = String(categoryId || "");
+        var removeKey = typeof phrase === "string" ? phrase.trim().toLowerCase() : "";
+        if (!stateRef || !catId || !removeKey) return { ok: false, removed: 0 };
+        if (!stateRef.customTopics || !Array.isArray(stateRef.customTopics[catId])) {
             return { ok: false, removed: 0 };
         }
-        var list = stateRef.customTopics[cat];
+        var topics = stateRef.customTopics[catId];
         var removed = 0;
-        for (var i = list.length - 1; i >= 0; i -= 1) {
-            var current = list[i] && list[i].phrase ? String(list[i].phrase).trim().toLowerCase() : "";
-            if (current === clean) {
-                list.splice(i, 1);
+        for (var i = topics.length - 1; i >= 0; i -= 1) {
+            if (topicKey(topics[i]) === removeKey) {
+                topics.splice(i, 1);
                 removed += 1;
             }
         }
-        if (!list.length) delete stateRef.customTopics[cat];
+        if (!topics.length) delete stateRef.customTopics[catId];
         return { ok: removed > 0, removed: removed };
     }
 
@@ -427,7 +430,7 @@
        a saved topic is still fetched on reload (it used to be cut off). */
     function slateFor(stateRef, categoryId, limit) {
         var seen = Object.create(null);
-        function collect(target) {
+        function unseenQueryAdder(target) {
             return function (value) {
                 var text = String(value == null ? "" : value).trim();
                 if (!text) return;
@@ -439,12 +442,12 @@
         }
         var defaults = [];
         var customs = [];
-        var pushDefault = collect(defaults);
-        var pushCustom = collect(customs);
-        var cat = findCategory(categoryId);
-        var sub = stateRef ? findSub(cat, stateRef.selectedSub) : null;
+        var pushDefault = unseenQueryAdder(defaults);
+        var pushCustom = unseenQueryAdder(customs);
+        var category = findCategory(categoryId);
+        var sub = stateRef ? findSub(category, stateRef.selectedSub) : null;
         if (sub) normalizeQueries(sub.queries).forEach(pushDefault);
-        defaultQueriesFor(cat, categoryId).forEach(pushDefault);
+        defaultQueriesFor(category, categoryId).forEach(pushDefault);
         if (stateRef && stateRef.customTopics && Array.isArray(stateRef.customTopics[categoryId])) {
             stateRef.customTopics[categoryId].forEach(function (topic) {
                 pushCustom(topic && topic.phrase);
@@ -461,7 +464,7 @@
        Pure fetch/merge helpers
        ------------------------------------------------------------------ */
 
-    function normalizeRangeValue(range, keys) {
+    function firstPresentRangeValue(range, keys) {
         if (!range || typeof range !== "object") return null;
         for (var i = 0; i < keys.length; i += 1) {
             var value = range[keys[i]];
@@ -472,8 +475,8 @@
 
     function eraRangeBounds(range) {
         return {
-            after: normalizeRangeValue(range, ["after", "published_after", "publishedAfter", "start", "from"]),
-            before: normalizeRangeValue(range, ["before", "published_before", "publishedBefore", "end", "to"])
+            after: firstPresentRangeValue(range, ["after", "published_after", "publishedAfter", "start", "from"]),
+            before: firstPresentRangeValue(range, ["before", "published_before", "publishedBefore", "end", "to"])
         };
     }
 
@@ -516,29 +519,29 @@
     }
 
     function dedupeVideos(existing, incoming) {
-        var out = [];
+        var unique = [];
         var seen = Object.create(null);
-        function collect(list) {
-            if (!Array.isArray(list)) return;
-            list.forEach(function (video) {
+        function addUnseen(videos) {
+            if (!Array.isArray(videos)) return;
+            videos.forEach(function (video) {
                 if (!video || typeof video !== "object") return;
                 var key = videoKey(video);
                 if (!key || seen[key]) return;
                 seen[key] = 1;
-                out.push(video);
+                unique.push(video);
             });
         }
-        collect(existing);
-        collect(incoming);
-        return out;
+        addUnseen(existing);
+        addUnseen(incoming);
+        return unique;
     }
 
     function mergeIntoSlate(stateRef, categoryId, videos, max) {
         if (!stateRef) return [];
         if (!stateRef.cache || typeof stateRef.cache !== "object") stateRef.cache = {};
         var cap = (typeof max === "number" && max > 0) ? max : DEFAULT_MERGE_MAX;
-        var current = Array.isArray(stateRef.cache[categoryId]) ? stateRef.cache[categoryId] : [];
-        var merged = dedupeVideos(current, videos).slice(0, cap);
+        var cachedVideos = Array.isArray(stateRef.cache[categoryId]) ? stateRef.cache[categoryId] : [];
+        var merged = dedupeVideos(cachedVideos, videos).slice(0, cap);
         stateRef.cache[categoryId] = merged;
         return merged;
     }
@@ -548,10 +551,10 @@
        ------------------------------------------------------------------ */
 
     function makeNode(tag, className) {
-        var d = doc();
-        if (!d || typeof d.createElement !== "function") return null;
+        var page = currentDocument();
+        if (!page || typeof page.createElement !== "function") return null;
         var node;
-        try { node = d.createElement(tag); } catch (e) { return null; }
+        try { node = page.createElement(tag); } catch (e) { return null; }
         if (!node) return null;
         if (className) node.className = className;
         return node;
@@ -602,41 +605,39 @@
     /* A card via app.js's createVideoCard when it is loaded, else a minimal
        thumbnail + title card drawn with textContent (never unescaped HTML). */
     function videoCardNode(video) {
-        var factory = appGlobal("createVideoCard");
-        if (factory) {
+        var createVideoCard = appFunction("createVideoCard");
+        if (createVideoCard) {
             try {
-                var made = factory(video);
-                if (made) return made;
+                var appCard = createVideoCard(video);
+                if (appCard) return appCard;
             } catch (e) { /* fall back to the minimal card */ }
         }
-        var d = doc();
-        if (!d) return null;
         var card = makeNode("div", "discover-card-min");
         if (!card) return null;
         var thumb = makeNode("img", "discover-card-thumb");
         if (thumb) {
-            var src = thumbnailFor(video);
+            var thumbUrl = thumbnailFor(video);
             if (typeof thumb.setAttribute === "function") {
-                thumb.setAttribute("src", src);
+                thumb.setAttribute("src", thumbUrl);
                 thumb.setAttribute("alt", "");
                 thumb.setAttribute("loading", "lazy");
             } else {
-                thumb.src = src;
+                thumb.src = thumbUrl;
             }
             card.appendChild(thumb);
         }
-        var title = makeNode("div", "discover-card-title");
-        setText(title, video && video.title ? video.title : "");
-        if (title) card.appendChild(title);
+        var titleNode = makeNode("div", "discover-card-title");
+        setText(titleNode, video && video.title ? video.title : "");
+        if (titleNode) card.appendChild(titleNode);
         if (video && video.discoveryTopic) {
-            var topic = makeNode("div", "discover-card-topic");
-            setText(topic, video.discoveryTopic);
-            if (topic) card.appendChild(topic);
+            var topicNode = makeNode("div", "discover-card-topic");
+            setText(topicNode, video.discoveryTopic);
+            if (topicNode) card.appendChild(topicNode);
         }
-        var player = appGlobal("playVideo");
-        if (player && typeof card.addEventListener === "function") {
+        var playVideo = appFunction("playVideo");
+        if (playVideo && typeof card.addEventListener === "function") {
             card.addEventListener("click", function () {
-                try { player(video); } catch (e) { /* playback is best-effort */ }
+                try { playVideo(video); } catch (e) { /* playback is best-effort */ }
             });
         }
         return card;
@@ -655,51 +656,51 @@
     function showSkeleton(grid) {
         clearSkeletons(grid);
         if (!grid) return;
-        var d = doc();
-        if (!d) return;
         for (var i = 0; i < SKELETON_COUNT; i += 1) {
-            var bone = makeNode("div", "discover-skeleton");
-            if (!bone) break;
-            bone.setAttribute && bone.setAttribute("aria-hidden", "true");
-            grid.appendChild(bone);
-            skeletonNodes.push(bone);
+            var skeleton = makeNode("div", "discover-skeleton");
+            if (!skeleton) break;
+            skeleton.setAttribute && skeleton.setAttribute("aria-hidden", "true");
+            grid.appendChild(skeleton);
+            skeletonNodes.push(skeleton);
         }
     }
 
     function showEmptyMessage(grid, message) {
         if (!grid) return null;
-        var box = makeNode("div", "discover-empty");
-        if (!box) return null;
-        setText(box, message);
-        grid.appendChild(box);
-        return box;
+        var emptyBox = makeNode("div", "discover-empty");
+        if (!emptyBox) return null;
+        setText(emptyBox, message);
+        grid.appendChild(emptyBox);
+        return emptyBox;
     }
 
+    /* True when the grid holds at least one real card (not an empty-state
+       box or a loading skeleton). */
     function gridHasCards(grid) {
         if (!grid) return false;
-        var count = 0;
         var children = grid.children && typeof grid.children.length === "number" ? grid.children : [];
         for (var i = 0; i < children.length; i += 1) {
             var child = children[i];
             if (!child) continue;
-            if (child.className && String(child.className).indexOf("discover-empty") !== -1) continue;
-            if (child.className && String(child.className).indexOf("discover-skeleton") !== -1) continue;
-            count += 1;
+            var className = child.className ? String(child.className) : "";
+            if (className.indexOf("discover-empty") !== -1) continue;
+            if (className.indexOf("discover-skeleton") !== -1) continue;
+            return true;
         }
-        return count > 0;
+        return false;
     }
 
     function appendVideos(grid, videos, prepend) {
         if (!grid || !Array.isArray(videos) || !videos.length) return 0;
-        var d = doc();
-        var fragment = d && typeof d.createDocumentFragment === "function" ? d.createDocumentFragment() : null;
+        var page = currentDocument();
+        var fragment = page && typeof page.createDocumentFragment === "function" ? page.createDocumentFragment() : null;
         var appended = 0;
         videos.forEach(function (video) {
-            var node = videoCardNode(video);
-            if (!node) return;
+            var card = videoCardNode(video);
+            if (!card) return;
             appended += 1;
-            if (fragment) fragment.appendChild(node);
-            else grid.appendChild(node);
+            if (fragment) fragment.appendChild(card);
+            else grid.appendChild(card);
         });
         if (!appended) return 0;
         if (fragment) {
@@ -733,7 +734,7 @@
         return isFinite(time) ? time : null;
     }
 
-    function mapItem(item, query) {
+    function videoFromScraperItem(item, query) {
         if (!item || !item.video_id) return null;
         return {
             id: item.video_id,
@@ -748,10 +749,10 @@
         };
     }
 
-    function extractItems(data) {
-        if (!data) return [];
-        if (Array.isArray(data.items)) return data.items;
-        if (Array.isArray(data.videos)) return data.videos;
+    function extractItems(payload) {
+        if (!payload) return [];
+        if (Array.isArray(payload.items)) return payload.items;
+        if (Array.isArray(payload.videos)) return payload.videos;
         return [];
     }
 
@@ -774,12 +775,12 @@
                 body: JSON.stringify(body)
             };
             if (controller) options.signal = controller.signal;
-            var resp = await fetch("/scraper/collect", options);
-            if (!resp || !resp.ok) return null;
-            if (typeof resp.json !== "function") return null;
-            var data = await resp.json();
-            if (!data || typeof data !== "object") return null;
-            return extractItems(data);
+            var response = await fetch("/scraper/collect", options);
+            if (!response || !response.ok) return null;
+            if (typeof response.json !== "function") return null;
+            var payload = await response.json();
+            if (!payload || typeof payload !== "object") return null;
+            return extractItems(payload);
         } catch (e) {
             return null;
         } finally {
@@ -789,7 +790,7 @@
 
     /* Drop expired entries, then the oldest ones until there is room for one
        more (Map iterates in insertion order). */
-    function cacheStore(key, videos) {
+    function cacheResponse(key, videos) {
         var now = Date.now();
         responseCache.delete(key);
         responseCache.forEach(function (entry, entryKey) {
@@ -807,25 +808,26 @@
     function fetchVideosForQuery(body) {
         var key = JSON.stringify(body);
         var now = Date.now();
-        var hit = responseCache.get(key);
-        if (hit && (now - hit.at) < CACHE_TTL_MS) {
-            return Promise.resolve(hit.videos);
+        var cached = responseCache.get(key);
+        if (cached && (now - cached.at) < CACHE_TTL_MS) {
+            return Promise.resolve(cached.videos);
         }
         if (inFlight.has(key)) return inFlight.get(key);
         var query = body && body.query ? String(body.query) : "";
-        var promise = requestCollect(body).then(function (items) {
+        var request = requestCollect(body).then(function (items) {
             if (!Array.isArray(items)) throw new Error("discover collect failed");
             var videos = [];
             items.forEach(function (item) {
-                var video = mapItem(item, query);
+                var video = videoFromScraperItem(item, query);
                 if (video) videos.push(video);
             });
-            cacheStore(key, videos);
+            cacheResponse(key, videos);
             return videos;
         });
-        promise.then(function () { inFlight.delete(key); }, function () { inFlight.delete(key); });
-        inFlight.set(key, promise);
-        return promise;
+        var clearInFlight = function () { inFlight.delete(key); };
+        request.then(clearInFlight, clearInFlight);
+        inFlight.set(key, request);
+        return request;
     }
 
     function pad2(n) {
@@ -886,13 +888,13 @@
         var subs = category && Array.isArray(category.subs) ? category.subs : [];
         if (!subs.length) { setHidden(host, true); return; }
         setHidden(host, false);
-        var all = makeNode("button", "discover-chip");
-        if (!all) return;
-        all.type = "button";
-        all.className = "discover-chip" + (state.selectedSub ? "" : " active");
-        if (all.setAttribute) all.setAttribute("data-sub", "");
-        setText(all, "All");
-        host.appendChild(all);
+        var allChip = makeNode("button", "discover-chip");
+        if (!allChip) return;
+        allChip.type = "button";
+        allChip.className = "discover-chip" + (state.selectedSub ? "" : " active");
+        if (allChip.setAttribute) allChip.setAttribute("data-sub", "");
+        setText(allChip, "All");
+        host.appendChild(allChip);
         subs.forEach(function (sub) {
             var chip = makeNode("button", "discover-chip");
             if (!chip) return;
@@ -908,24 +910,24 @@
         var host = elById("discover-custom-chips");
         if (!host) return;
         clearNode(host);
-        var list = state.customTopics && Array.isArray(state.customTopics[state.selectedCategory])
+        var topics = state.customTopics && Array.isArray(state.customTopics[state.selectedCategory])
             ? state.customTopics[state.selectedCategory]
             : [];
-        list.forEach(function (topic) {
+        topics.forEach(function (topic) {
             var chip = makeNode("span", "discover-chip discover-custom-chip");
             if (!chip) return;
-            var label = makeNode("span", "discover-chip-label");
-            setText(label, topic.phrase);
-            if (label) chip.appendChild(label);
-            var remove = makeNode("button", "discover-chip-remove");
-            if (remove) {
-                remove.type = "button";
-                if (remove.setAttribute) {
-                    remove.setAttribute("data-remove-topic", topic.phrase);
-                    remove.setAttribute("aria-label", "Remove " + topic.phrase);
+            var labelNode = makeNode("span", "discover-chip-label");
+            setText(labelNode, topic.phrase);
+            if (labelNode) chip.appendChild(labelNode);
+            var removeButton = makeNode("button", "discover-chip-remove");
+            if (removeButton) {
+                removeButton.type = "button";
+                if (removeButton.setAttribute) {
+                    removeButton.setAttribute("data-remove-topic", topic.phrase);
+                    removeButton.setAttribute("aria-label", "Remove " + topic.phrase);
                 }
-                setText(remove, "×");
-                chip.appendChild(remove);
+                setText(removeButton, "×");
+                chip.appendChild(removeButton);
             }
             host.appendChild(chip);
         });
@@ -935,33 +937,35 @@
        Category loading
        ------------------------------------------------------------------ */
 
-    function statusNode() {
-        return elById("discover-topic-status");
+    function setStatus(message) {
+        setText(elById("discover-topic-status"), message);
     }
 
-    function setStatus(message) {
-        setText(statusNode(), message);
+    /* Videos inside the active era range whose key is not in seenKeys yet;
+       marks each returned video's key as seen. */
+    function takeUnseenInRange(videos, seenKeys) {
+        var fresh = [];
+        (Array.isArray(videos) ? videos : []).forEach(function (video) {
+            if (!video || !eraMatches(video, activeRange)) return;
+            var key = videoKey(video);
+            if (!key || seenKeys[key]) return;
+            seenKeys[key] = 1;
+            fresh.push(video);
+        });
+        return fresh;
     }
 
     function prependFreshVideos(categoryId, videos) {
         // The grid shows state.selectedCategory; never draw another one into it.
         if (state.selectedCategory !== categoryId) return [];
         var grid = elById("discover-grid");
-        var existing = state.cache && Array.isArray(state.cache[categoryId]) ? state.cache[categoryId] : [];
-        var seen = Object.create(null);
-        existing.forEach(function (video) {
+        var cachedVideos = state.cache && Array.isArray(state.cache[categoryId]) ? state.cache[categoryId] : [];
+        var seenKeys = Object.create(null);
+        cachedVideos.forEach(function (video) {
             var key = videoKey(video);
-            if (key) seen[key] = 1;
+            if (key) seenKeys[key] = 1;
         });
-        var fresh = [];
-        (Array.isArray(videos) ? videos : []).forEach(function (video) {
-            if (!video) return;
-            var key = videoKey(video);
-            if (!key || seen[key]) return;
-            if (!eraMatches(video, activeRange)) return;
-            seen[key] = 1;
-            fresh.push(video);
-        });
+        var fresh = takeUnseenInRange(videos, seenKeys);
         if (grid && fresh.length) appendVideos(grid, fresh, true);
         return fresh;
     }
@@ -989,12 +993,12 @@
             return Promise.resolve([]);
         }
 
-        var rendered = Object.create(null);
+        var renderedKeys = Object.create(null);
         var collected = [];
         var skeletonVisible = true;
-        var failed = 0;
+        var failedCount = 0;
 
-        var tasks = queries.map(function (query) {
+        var queryFetches = queries.map(function (query) {
             var body = buildCollectBody(query, activeRange);
             return fetchVideosForQuery(body).then(function (videos) {
                 if (seq !== loadSeq) return [];
@@ -1002,29 +1006,22 @@
                     clearSkeletons(grid);
                     skeletonVisible = false;
                 }
-                var fresh = [];
-                (videos || []).forEach(function (video) {
-                    if (!video || !eraMatches(video, activeRange)) return;
-                    var key = videoKey(video);
-                    if (!key || rendered[key]) return;
-                    rendered[key] = 1;
-                    fresh.push(video);
-                });
+                var fresh = takeUnseenInRange(videos, renderedKeys);
                 if (fresh.length && grid) appendVideos(grid, fresh, false);
                 fresh.forEach(function (video) { collected.push(video); });
                 mergeIntoSlate(state, catId, videos || []);
                 return fresh;
             }).catch(function () {
-                failed += 1;
+                failedCount += 1;
                 return [];
             });
         });
 
-        return Promise.all(tasks).then(function () {
+        return Promise.all(queryFetches).then(function () {
             if (seq !== loadSeq) return collected;
             clearSkeletons(grid);
             if (!collected.length || !gridHasCards(grid)) {
-                showEmptyMessage(grid, failed === queries.length
+                showEmptyMessage(grid, failedCount === queries.length
                     ? "Could not load this category. Try again in a moment."
                     : (options.emptyMessage || "Nothing new for this category yet."));
             }
@@ -1052,14 +1049,16 @@
             setStatus(REASON_TEXT[result.reason] || "Could not add that topic.");
             return Promise.resolve(result);
         }
-        var clean = String(phrase).trim();
-        var storage = storageSafe();
-        saveTopics(state, storage);
+        var addedPhrase = String(phrase).trim();
+        var setAddedStatus = function (detail) {
+            setStatus("Added \u201c" + addedPhrase + "\u201d \u00b7 " + detail);
+        };
+        saveTopics(state, storageSafe());
         renderCustomChips();
         var input = elById("discover-topic-input");
         if (input) input.value = "";
-        setStatus("Added \u201c" + clean + "\u201d \u00b7 fetching\u2026");
-        var body = buildCollectBody(clean, activeRange);
+        setAddedStatus("fetching\u2026");
+        var body = buildCollectBody(addedPhrase, activeRange);
         var seq = loadSeq;
         // Stale once the grid was reloaded or the category changed underneath
         // this request: the response then belongs to a slate no longer shown.
@@ -1072,15 +1071,14 @@
             var fresh = prependFreshVideos(catId, videos || []);
             mergeIntoSlate(state, catId, videos || []);
             if (fresh.length) {
-                setStatus("Added \u201c" + clean + "\u201d \u00b7 " + fresh.length +
-                    (fresh.length === 1 ? " video" : " videos") + " queued");
+                setAddedStatus(fresh.length + (fresh.length === 1 ? " video" : " videos") + " queued");
             } else {
-                setStatus("Added \u201c" + clean + "\u201d \u00b7 no new videos found yet");
+                setAddedStatus("no new videos found yet");
             }
             return { ok: true, reason: "", videos: fresh };
         }).catch(function () {
             if (isStale()) return staleResult;
-            setStatus("Added \u201c" + clean + "\u201d \u00b7 fetch failed, try again later");
+            setAddedStatus("fetch failed, try again later");
             return { ok: true, reason: "", videos: [] };
         });
     }
@@ -1089,7 +1087,18 @@
        Delegated events + public entry points
        ------------------------------------------------------------------ */
 
-    function handleClick(event) {
+    /* Add the phrase typed in the topic input to the selected category. */
+    function addTopicFromInput() {
+        var input = elById("discover-topic-input");
+        var phrase = input && typeof input.value === "string" ? input.value : "";
+        if (!String(phrase).trim()) {
+            setStatus(REASON_TEXT.empty);
+            return;
+        }
+        addCustomTopic(phrase);
+    }
+
+    function onContainerClick(event) {
         var target = event && event.target;
         if (!target) return;
 
@@ -1111,13 +1120,7 @@
             // Inside a form the submit handler owns Enter/click; outside it,
             // the click handler must run the add itself.
             if (button && button.type === "submit" && button.form) return;
-            var input = elById("discover-topic-input");
-            var phrase = input && typeof input.value === "string" ? input.value : "";
-            if (!String(phrase).trim()) {
-                setStatus(REASON_TEXT.empty);
-                return;
-            }
-            addCustomTopic(phrase);
+            addTopicFromInput();
             return;
         }
 
@@ -1137,15 +1140,9 @@
         }
     }
 
-    function handleSubmit(event) {
+    function onContainerSubmit(event) {
         if (event && typeof event.preventDefault === "function") event.preventDefault();
-        var input = elById("discover-topic-input");
-        var phrase = input && typeof input.value === "string" ? input.value : "";
-        if (!String(phrase).trim()) {
-            setStatus(REASON_TEXT.empty);
-            return;
-        }
-        addCustomTopic(phrase);
+        addTopicFromInput();
     }
 
     function loadPersistedTopics() {
@@ -1163,8 +1160,8 @@
         if (mounted.controller) {
             try { mounted.controller.abort(); } catch (e) { /* already aborted */ }
         } else if (mounted.el && typeof mounted.el.removeEventListener === "function") {
-            mounted.el.removeEventListener("click", handleClick);
-            mounted.el.removeEventListener("submit", handleSubmit);
+            mounted.el.removeEventListener("click", onContainerClick);
+            mounted.el.removeEventListener("submit", onContainerSubmit);
         }
     }
 
@@ -1176,21 +1173,24 @@
         unbindMount(); // the recorded element was replaced: move the listeners
         var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
         var listenerOptions = controller ? { signal: controller.signal } : undefined;
-        container.addEventListener("click", handleClick, listenerOptions);
-        container.addEventListener("submit", handleSubmit, listenerOptions);
+        container.addEventListener("click", onContainerClick, listenerOptions);
+        container.addEventListener("submit", onContainerSubmit, listenerOptions);
         root.__wgDiscoverMount = { el: container, controller: controller };
         loadPersistedTopics();
         loadSeq += 1; // cancel any in-flight render from a previous mount
-        renderCategoryRail();
-        renderSubChips();
-        renderCustomChips();
+        renderChrome();
         return true;
     }
 
-    function render() {
+    /* Category rail, sub chips and custom-topic chips (everything but the grid). */
+    function renderChrome() {
         renderCategoryRail();
         renderSubChips();
         renderCustomChips();
+    }
+
+    function render() {
+        renderChrome();
         return loadCategory(state.selectedCategory, state.selectedSub, {});
     }
 
@@ -1217,9 +1217,6 @@
         unbindMount();
         return state;
     }
-
-
-
 
     var WGDiscover = {
         createState: createState,

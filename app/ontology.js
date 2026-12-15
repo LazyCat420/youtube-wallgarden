@@ -33,7 +33,6 @@
 
 // ── Lifecycle Classification ─────────────────────────────────
 const PERMANENT_NODE_TYPES = new Set(["Channel"]);
-const EPHEMERAL_NODE_TYPES = new Set(["Topic", "ContentPattern"]);
 
 // ── Pruning Constants ────────────────────────────────────────
 const CO_VIEWED_DECAY_DAYS = 14;       // CO_VIEWED edges decay after 14 days
@@ -63,9 +62,9 @@ const NON_TOPIC_MARKERS = new Set([
     ...CONTENT_PATTERN_MARKERS, "vintage",
     "liked-channel", "user-liked", "user-disliked"
 ]);
-function isTopicLabel(t) {
-    if (typeof t !== "string") return false;
-    const normalized = normalizeTopicLabel(t);
+function isTopicLabel(label) {
+    if (typeof label !== "string") return false;
+    const normalized = normalizeTopicLabel(label);
     return normalized.length > 0
         && !NON_TOPIC_MARKERS.has(normalized) && !normalized.startsWith("disliked:");
 }
@@ -122,16 +121,16 @@ function graphDeleteNode(graph, nodeId) {
     delete graph.nodes[nodeId];
     // Cascade: remove all edges referencing this node
     Object.keys(graph.edges).forEach(edgeId => {
-        const e = graph.edges[edgeId];
-        if (e.source === nodeId || e.target === nodeId) {
+        const edge = graph.edges[edgeId];
+        if (edge.source === nodeId || edge.target === nodeId) {
             delete graph.edges[edgeId];
         }
     });
     // Remove from clusters
     if (graph.clusters) {
         Object.values(graph.clusters).forEach(members => {
-            const idx = members.indexOf(nodeId);
-            if (idx > -1) members.splice(idx, 1);
+            const memberIndex = members.indexOf(nodeId);
+            if (memberIndex > -1) members.splice(memberIndex, 1);
         });
     }
 }
@@ -161,6 +160,39 @@ function graphUpsertEdge(graph, sourceId, targetId, type, weightDelta, descripti
     return id;
 }
 
+// Upserts one Topic node per video topic label, then the Channel node (keyed
+// by channelId, relabeled with the lowercase human channel name). Returns the
+// touched node ids as an insertion-ordered Set.
+function upsertVideoNodes(graph, video, weightDelta) {
+    const nodeIds = new Set();
+    collectVideoTopicLabels(video).forEach(label => {
+        nodeIds.add(graphUpsertNode(graph, label, "Topic", weightDelta));
+    });
+    if (video.channelId) {
+        const channelNodeId = graphUpsertNode(graph, video.channelId, "Channel", weightDelta);
+        if (graph.nodes[channelNodeId]) {
+            graph.nodes[channelNodeId].label = (video.channelName || video.channelId).toLowerCase();
+        }
+        nodeIds.add(channelNodeId);
+    }
+    return nodeIds;
+}
+
+// Upserts an edge for every (i < j) pair of nodeIds. describePair, when given,
+// returns the descriptionFn for that pair's edge.
+function linkNodePairs(graph, nodeIds, edgeType, weightDelta, describePair) {
+    for (let i = 0; i < nodeIds.length; i++) {
+        for (let j = i + 1; j < nodeIds.length; j++) {
+            const sourceId = nodeIds[i];
+            const targetId = nodeIds[j];
+            graphUpsertEdge(
+                graph, sourceId, targetId, edgeType, weightDelta,
+                describePair ? describePair(sourceId, targetId) : undefined
+            );
+        }
+    }
+}
+
 // ── Signal 1: Rating Handler (Strong Signal) ─────────────────
 // Call this whenever thumbs up/down is fired.
 // FIXED: Now extracts ALL matched topics, not just the first one.
@@ -176,59 +208,28 @@ function graphProcessRating(graph, video, rating) {
     const edgeDelta = isLike ? 1 : -2;
     const edgeType = isLike ? "CO_LIKED" : "CO_DISLIKED";
 
-    const involvedNodes = [];
-    const involvedSet = new Set();
-    const addInvolved = nodeId => {
-        if (involvedSet.has(nodeId)) return;
-        involvedSet.add(nodeId);
-        involvedNodes.push(nodeId);
-    };
-
-    // ── Extract ALL topics from the video (not just the first one) ──
-    const topicLabels = collectVideoTopicLabels(video);
-
-    // Upsert ALL topic nodes
-    topicLabels.forEach(label => {
-        addInvolved(graphUpsertNode(graph, label, "Topic", nodeDelta));
-    });
-
-    // Upsert Channel node (use channelId as stable key)
-    const channelLabel = video.channelName || null;
-    const channelId = video.channelId || null;
-
-    if (channelId) {
-        const nid = graphUpsertNode(graph, channelId, "Channel", nodeDelta);
-        // Override label with human name
-        if (graph.nodes[nid]) graph.nodes[nid].label = (channelLabel || channelId).toLowerCase();
-        addInvolved(nid);
-    }
+    const involvedIdSet = upsertVideoNodes(graph, video, nodeDelta);
 
     // Upsert ContentPattern nodes from heuristic matches (deduped)
-    (video.matchedTopics || []).forEach(t => {
-        if (CONTENT_PATTERN_MARKERS.has(t)) {
-            addInvolved(graphUpsertNode(graph, t, "ContentPattern", nodeDelta));
+    (video.matchedTopics || []).forEach(marker => {
+        if (CONTENT_PATTERN_MARKERS.has(marker)) {
+            involvedIdSet.add(graphUpsertNode(graph, marker, "ContentPattern", nodeDelta));
         }
     });
 
     // Create pairwise edges between ALL involved nodes
-    for (let i = 0; i < involvedNodes.length; i++) {
-        for (let j = i + 1; j < involvedNodes.length; j++) {
-            const sId = involvedNodes[i];
-            const tId = involvedNodes[j];
-            const sLabel = graph.nodes[sId]?.label || sId;
-            const tLabel = graph.nodes[tId]?.label || tId;
-            graphUpsertEdge(
-                graph, sId, tId, edgeType, edgeDelta,
-                (w) => `'${sLabel}' and '${tLabel}' co-${isLike ? "liked" : "disliked"} ${Math.abs(w)} time(s)`
-            );
-        }
-    }
+    const involvedIds = [...involvedIdSet];
+    linkNodePairs(graph, involvedIds, edgeType, edgeDelta, (sourceId, targetId) => {
+        const sourceLabel = graph.nodes[sourceId]?.label || sourceId;
+        const targetLabel = graph.nodes[targetId]?.label || targetId;
+        return (weight) => `'${sourceLabel}' and '${targetLabel}' co-${isLike ? "liked" : "disliked"} ${Math.abs(weight)} time(s)`;
+    });
 
     // ── Negative propagation: penalize connected topics on dislike ──
     if (!isLike) {
-        involvedNodes.forEach(nid => {
-            if (graph.nodes[nid]?.type === "Topic") {
-                graphPropagateNegative(graph, nid);
+        involvedIds.forEach(nodeId => {
+            if (graph.nodes[nodeId]?.type === "Topic") {
+                graphPropagateNegative(graph, nodeId);
             }
         });
     }
@@ -246,47 +247,23 @@ function graphProcessRating(graph, video, rating) {
 
 function graphProcessWatch(graph, video) {
     const watchDelta = 0.3;  // Weak positive signal
-    const edgeType = "CO_VIEWED";
 
-    const involvedNodes = [];
-    const involvedSet = new Set();
-    const addInvolved = nodeId => {
-        if (involvedSet.has(nodeId)) return;
-        involvedSet.add(nodeId);
-        involvedNodes.push(nodeId);
-    };
-
-    // Extract all topics (same rules as rating: discoveryTopic + matchedTopics)
-    collectVideoTopicLabels(video).forEach(label => {
-        addInvolved(graphUpsertNode(graph, label, "Topic", watchDelta));
-    });
-
-    // Channel node
-    if (video.channelId) {
-        const nid = graphUpsertNode(graph, video.channelId, "Channel", watchDelta);
-        if (graph.nodes[nid]) {
-            graph.nodes[nid].label = (video.channelName || video.channelId).toLowerCase();
-        }
-        addInvolved(nid);
-    }
+    // Same topic + channel nodes as a rating (discoveryTopic + matchedTopics)
+    const involvedIds = [...upsertVideoNodes(graph, video, watchDelta)];
 
     // Pairwise CO_VIEWED edges (weaker than ratings)
-    for (let i = 0; i < involvedNodes.length; i++) {
-        for (let j = i + 1; j < involvedNodes.length; j++) {
-            graphUpsertEdge(graph, involvedNodes[i], involvedNodes[j], edgeType, watchDelta);
-        }
-    }
+    linkNodePairs(graph, involvedIds, "CO_VIEWED", watchDelta);
 }
 
 // ── Signal 3: Channel Similarity (On-Demand Batch) ───────────
 // Runs when Knowledge Graph tab is opened.
 
 function graphBuildChannelSimilarity(graph) {
-    const channelNodes = Object.values(graph.nodes).filter(n => n.type === "Channel");
+    const channelNodes = Object.values(graph.nodes).filter(node => node.type === "Channel");
 
     // Pre-calculate connected topics for all channels in O(E) time
     const channelToTopicsMap = {};
-    channelNodes.forEach(c => { channelToTopicsMap[c.id] = []; });
+    channelNodes.forEach(channel => { channelToTopicsMap[channel.id] = []; });
 
     Object.values(graph.edges).forEach(edge => {
         const sourceNode = graph.nodes[edge.source];
@@ -306,28 +283,28 @@ function graphBuildChannelSimilarity(graph) {
 
     // Convert arrays to Sets for O(1) lookups
     const channelToTopicsSets = {};
-    for (const cid in channelToTopicsMap) {
-        channelToTopicsSets[cid] = new Set(channelToTopicsMap[cid]);
+    for (const channelId in channelToTopicsMap) {
+        channelToTopicsSets[channelId] = new Set(channelToTopicsMap[channelId]);
     }
 
     // Compare channel pairs
     for (let i = 0; i < channelNodes.length; i++) {
         const idI = channelNodes[i].id;
-        const setI = channelToTopicsSets[idI];
-        if (!setI || setI.size < MIN_SHARED_TOPICS_FOR_SIMILARITY) continue;
+        const topicsI = channelToTopicsSets[idI];
+        if (!topicsI || topicsI.size < MIN_SHARED_TOPICS_FOR_SIMILARITY) continue;
 
         for (let j = i + 1; j < channelNodes.length; j++) {
             const idJ = channelNodes[j].id;
-            const setJ = channelToTopicsSets[idJ];
-            if (!setJ || setJ.size < MIN_SHARED_TOPICS_FOR_SIMILARITY) continue;
+            const topicsJ = channelToTopicsSets[idJ];
+            if (!topicsJ || topicsJ.size < MIN_SHARED_TOPICS_FOR_SIMILARITY) continue;
 
             // Count shared topics by iterating over the smaller set
             let sharedCount = 0;
-            const smallerSet = setI.size < setJ.size ? setI : setJ;
-            const largerSet = smallerSet === setI ? setJ : setI;
+            const smallerSet = topicsI.size < topicsJ.size ? topicsI : topicsJ;
+            const largerSet = smallerSet === topicsI ? topicsJ : topicsI;
 
-            for (const t of smallerSet) {
-                if (largerSet.has(t)) {
+            for (const topicId of smallerSet) {
+                if (largerSet.has(topicId)) {
                     sharedCount++;
                 }
             }
@@ -348,7 +325,7 @@ function graphBuildChannelSimilarity(graph) {
                     graphUpsertEdge(
                         graph, idI, idJ,
                         "SIMILAR_TO", weightDelta,
-                        (w) => `${sharedCount} shared topics (strength: ${w.toFixed(1)})`
+                        (weight) => `${sharedCount} shared topics (strength: ${weight.toFixed(1)})`
                     );
                 }
             }
@@ -430,9 +407,9 @@ function graphSmartPrune(graph) {
     //   (a) disconnected (0 edges), AND
     //   (b) have negative weight (user actively disliked them)
     const activeNodeIds = new Set();
-    Object.values(graph.edges).forEach(e => {
-        activeNodeIds.add(e.source);
-        activeNodeIds.add(e.target);
+    Object.values(graph.edges).forEach(edge => {
+        activeNodeIds.add(edge.source);
+        activeNodeIds.add(edge.target);
     });
 
     Object.keys(graph.nodes).forEach(nodeId => {
@@ -452,10 +429,10 @@ function graphSmartPrune(graph) {
         const excessNodes = nodeEntries.length - GRAPH_MAX_NODES;
         // Evict lowest-weight ephemeral nodes first
         nodeEntries
-            .filter(n => !PERMANENT_NODE_TYPES.has(n.type))
+            .filter(node => !PERMANENT_NODE_TYPES.has(node.type))
             .sort((a, b) => a.weight - b.weight || (a.lastSeen || 0) - (b.lastSeen || 0))
             .slice(0, excessNodes)
-            .forEach(n => graphDeleteNode(graph, n.id));
+            .forEach(node => graphDeleteNode(graph, node.id));
     }
 
     const edgeEntries = Object.values(graph.edges);
@@ -464,7 +441,7 @@ function graphSmartPrune(graph) {
         edgeEntries
             .sort((a, b) => Math.abs(a.weight) - Math.abs(b.weight))
             .slice(0, excessEdges)
-            .forEach(e => delete graph.edges[e.id]);
+            .forEach(edge => delete graph.edges[edge.id]);
     }
 
     graph.lastPruned = now;
@@ -481,30 +458,10 @@ function graphPrune(graph) {
 
 // ── Graph Queries ────────────────────────────────────────────
 
-function graphGetRelatedTopics(graph, label, minEdgeWeight = 1) {
-    const nodeId = makeNodeId(label);
-    const related = [];
-    Object.values(graph.edges).forEach(edge => {
-        if (edge.weight < minEdgeWeight) return;
-        if (edge.type !== "CO_LIKED") return;
-        let otherNodeId = null;
-        if (edge.source === nodeId) otherNodeId = edge.target;
-        else if (edge.target === nodeId) otherNodeId = edge.source;
-        if (otherNodeId && graph.nodes[otherNodeId]?.type === "Topic") {
-            related.push({
-                label: graph.nodes[otherNodeId].label,
-                edgeWeight: edge.weight,
-                description: edge.description
-            });
-        }
-    });
-    return related.sort((a, b) => b.edgeWeight - a.edgeWeight);
-}
-
 function graphGetDislikedChannels(graph, threshold = -3) {
     return Object.values(graph.nodes)
-        .filter(n => n.type === "Channel" && n.weight <= threshold)
-        .map(n => ({ id: n.label, weight: n.weight })); // label holds channelId
+        .filter(node => node.type === "Channel" && node.weight <= threshold)
+        .map(node => ({ id: node.label, weight: node.weight })); // label holds channelId
 }
 
 // ── Graph-Based Topic Discovery for Smart Feed ───────────────
@@ -513,7 +470,7 @@ function graphGetDislikedChannels(graph, threshold = -3) {
 
 function graphGetRelatedForDiscovery(graph, recentLikedTopics, maxResults = 5) {
     const candidates = {};
-    const likedNodeIds = new Set(recentLikedTopics.map(t => makeNodeId(t)));
+    const likedNodeIds = new Set(recentLikedTopics.map(topic => makeNodeId(topic)));
 
     Object.values(graph.edges).forEach(edge => {
         if (edge.type !== "CO_LIKED" || edge.weight < 1) return;
@@ -536,7 +493,7 @@ function graphGetRelatedForDiscovery(graph, recentLikedTopics, maxResults = 5) {
     return Object.values(candidates)
         .sort((a, b) => b.score - a.score)
         .slice(0, maxResults)
-        .map(c => c.label);
+        .map(candidate => candidate.label);
 }
 
 // ── Graph-Aware Video Scoring ────────────────────────────────
@@ -550,11 +507,9 @@ function graphScoreVideo(graph, video) {
         if (node) bonus += Math.min(node.weight, 10); // cap bonus contribution
     });
 
-    const channelId = video.channelId;
-    if (channelId) {
-        const nid = makeNodeId(channelId);
-        const node = graph.nodes[nid];
-        if (node) bonus += Math.min(node.weight, 10);
+    if (video.channelId) {
+        const channelNode = graph.nodes[makeNodeId(video.channelId)];
+        if (channelNode) bonus += Math.min(channelNode.weight, 10);
     }
     return bonus;
 }
