@@ -40,6 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pymongo import MongoClient
 
 from brain_graph import (
+    EXPLORE_FRONTIER_LIMIT,
     classify_music_video,
     extract_discriminating_facets,
     extract_music_likes_feed,
@@ -95,7 +96,8 @@ def _notify_music_player_async(updated_at: int) -> None:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            urllib.request.urlopen(req, timeout=3).read()
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                resp.read()
         except Exception:
             pass
 
@@ -140,25 +142,27 @@ SYNC_FIELDS = [
 def _merge_lww_map(base, incoming):
     """Per-key last-write-wins on `t`. Newest decision wins — so a tombstone
     (rating r=0, or queue p=0) with a newer timestamp overrides an older add.
-    Used for both `ratings` and `queue`."""
+    Used for `ratings`, `queue`, `mined`, `avoided`, `rejectedFacets` and
+    `channel_negatives`. Timestamps are coerced through `_as_epoch_ms` before
+    comparison so malformed browser values read as epoch 0 (never crash)."""
     out = dict(base) if isinstance(base, dict) else {}  # tolerate legacy/garbage shapes
-    for key, rec in (incoming or {}).items():
+    incoming = incoming if isinstance(incoming, dict) else {}
+    for key, rec in incoming.items():
         if not isinstance(rec, dict):
             continue
         cur = out.get(key)
-        if not cur or (rec.get("t", 0) or 0) >= (cur.get("t", 0) or 0):
+        if not isinstance(cur, dict) or _as_epoch_ms(rec.get("t")) >= _as_epoch_ms(cur.get("t")):
             out[key] = rec
     return out
 
 
 def _merge_watched(base, incoming):
     """Union of {videoId: timestamp}, keeping the most recent watch time."""
-    out = dict(base or {})
-    for vid, ts in (incoming or {}).items():
-        try:
-            out[vid] = max(out.get(vid, 0) or 0, ts or 0)
-        except TypeError:
-            out[vid] = ts
+    base = base if isinstance(base, dict) else {}
+    incoming = incoming if isinstance(incoming, dict) else {}
+    out = dict(base)
+    for vid, ts in incoming.items():
+        out[vid] = max(_as_epoch_ms(out.get(vid)), _as_epoch_ms(ts))
     return out
 
 
@@ -168,18 +172,13 @@ def _merge_blocked_channels(base, incoming):
     active block instead of resurrecting it. Garbage keys/records are skipped
     and a non-dict base is tolerated."""
     out = dict(base) if isinstance(base, dict) else {}
-    for key, rec in (incoming or {}).items():
+    incoming = incoming if isinstance(incoming, dict) else {}
+    for key, rec in incoming.items():
         if not isinstance(rec, dict):
             continue
-        t = rec.get("t")
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
-            t = 0
+        t = _as_epoch_ms(rec.get("t"))
         cur = out.get(key)
-        cur_t = 0
-        if isinstance(cur, dict):
-            ct = cur.get("t")
-            if isinstance(ct, (int, float)) and not isinstance(ct, bool):
-                cur_t = ct
+        cur_t = _as_epoch_ms(cur.get("t")) if isinstance(cur, dict) else 0
         if cur is None or t >= cur_t:
             out[key] = rec
     return out
@@ -212,8 +211,9 @@ def _merge_playlists(base, incoming):
     nested videos map is per-item LWW — so a video removal (p=0) or a whole
     playlist deletion (deleted=true) with a newer timestamp propagates."""
     base = base if isinstance(base, dict) else {}  # tolerate legacy/garbage shapes
+    incoming = incoming if isinstance(incoming, dict) else {}
     out = {pid: dict(pl) for pid, pl in base.items() if isinstance(pl, dict)}
-    for pid, pl in (incoming or {}).items():
+    for pid, pl in incoming.items():
         if not isinstance(pl, dict):
             continue
         cur = out.get(pid)
@@ -221,7 +221,7 @@ def _merge_playlists(base, incoming):
             out[pid] = pl
             continue
         merged = dict(cur)
-        if (pl.get("t", 0) or 0) >= (cur.get("t", 0) or 0):
+        if _as_epoch_ms(pl.get("t")) >= _as_epoch_ms(cur.get("t")):
             merged["name"] = pl.get("name", cur.get("name"))
             merged["deleted"] = pl.get("deleted", cur.get("deleted", False))
             merged["createdAt"] = pl.get("createdAt", cur.get("createdAt"))
@@ -237,8 +237,8 @@ def _merge_profile(base, incoming):
         return base
     if not isinstance(base, dict) or not base:
         return incoming
-    base_t = base.get("generatedAt", 0) or 0
-    inc_t = incoming.get("generatedAt", 0) or 0
+    base_t = _as_epoch_ms(base.get("generatedAt"))
+    inc_t = _as_epoch_ms(incoming.get("generatedAt"))
     return incoming if inc_t >= base_t else base
 
 
@@ -311,6 +311,12 @@ def health():
 
 @app.get("/sync/brain/recommendations")
 def get_brain_recommendations(n: int = 30):
+    """Ranked topics + explore frontier computed from the global doc.
+
+    Response shape: `{recommendations, exploreFrontier, rejectedFacets,
+    totalActiveTopics}` from `brain_graph.rank_brain_topics` (PPR over the
+    like/signal association graph + Thompson-sampled Beta posteriors).
+    """
     doc = _state.find_one({"_id": DOC_ID}) or {}
     return rank_brain_topics(doc, n=n)
 
@@ -330,7 +336,7 @@ def get_brain_frontier_seeds(profile: str = "global"):
     ranked = rank_brain_topics(doc)
     seeds = [
         {"topic": s["topic"], "ppr": s["ppr"], "impressions": s["impressions"]}
-        for s in (ranked.get("exploreFrontier") or [])[:15]
+        for s in (ranked.get("exploreFrontier") or [])[:EXPLORE_FRONTIER_LIMIT]
     ]
     return {
         "profile": doc.get("profile"),
@@ -342,16 +348,24 @@ def get_brain_frontier_seeds(profile: str = "global"):
 @app.post("/sync/brain/ground")
 def post_brain_ground(body: dict = Body(default={})):
     doc = _state.find_one({"_id": DOC_ID}) or {}
-    items = (body or {}).get("items") or []
-    rejected_facets = (body or {}).get("rejectedFacets") or doc.get("rejectedFacets") or {}
+    items = (body or {}).get("items")
+    items = items if isinstance(items, list) else []
+    rejected_facets = (body or {}).get("rejectedFacets") or doc.get("rejectedFacets")
+    rejected_facets = rejected_facets if isinstance(rejected_facets, dict) else {}
     verdicts = ground_topics_algorithmically(items, rejected_facets=rejected_facets)
     return {"verdicts": verdicts, "count": len(verdicts), "failed": False}
 
 
 @app.post("/sync/brain/reject-facet")
 def post_brain_reject_facet(body: dict = Body(default={})):
-    phrase = (body or {}).get("phrase") or ""
-    positive_phrases = (body or {}).get("positivePhrases") or []
+    raw_phrase = (body or {}).get("phrase")
+    phrase = raw_phrase if isinstance(raw_phrase, str) else ""
+    raw_positive = (body or {}).get("positivePhrases")
+    positive_phrases = (
+        [p for p in raw_positive if isinstance(p, str)]
+        if isinstance(raw_positive, list)
+        else []
+    )
     doc = _state.find_one({"_id": DOC_ID}) or {}
     res = extract_discriminating_facets(phrase, doc=doc, extra_positive_phrases=positive_phrases)
     if res.get("rejectedFacets"):
@@ -392,8 +406,8 @@ def get_state(profile: str = "global"):
 
 
 # Music-player feed: only the ratings that classify as music, with the artist /
-# title split the player needs. Declared before the generic /sync/{profile}
-# route so "/sync/music/likes" is not swallowed as profile="music".
+# title split the player needs. The extra path segments mean this cannot be
+# swallowed by the single-segment /sync/{profile} route regardless of order.
 @app.get("/sync/music/likes")
 @app.get("/sync/{profile}/music/likes")
 def get_music_likes(profile: str = "global", since: int = 0, include_unliked: bool = True):

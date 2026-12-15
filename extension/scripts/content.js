@@ -49,6 +49,22 @@ let blocklist = {
     rejectionLog: []    // Array of { channel, title, timestamp }
 };
 
+/** Fresh blocklist shape shared by load/migration paths. */
+function emptyBlocklist() {
+    return { channels: [], keywords: {}, rejectionLog: [] };
+}
+
+/** Coerce stored blocklist data into the shape the content script mutates. */
+function normalizeBlocklist(raw) {
+    const bl = (raw && typeof raw === 'object') ? { ...raw } : emptyBlocklist();
+    bl.channels = Array.isArray(bl.channels) ? bl.channels : [];
+    bl.keywords = (bl.keywords && typeof bl.keywords === 'object' && !Array.isArray(bl.keywords))
+        ? bl.keywords
+        : {};
+    bl.rejectionLog = Array.isArray(bl.rejectionLog) ? bl.rejectionLog : [];
+    return bl;
+}
+
 // State tracker to avoid re-evaluating the same elements
 const evaluatedVideos = new Set();
 
@@ -56,6 +72,53 @@ const evaluatedVideos = new Set();
 // The Wallgarden dashboard the "Save"/"Open" buttons target. Matches the hosts
 // the bridge content script is registered on (see manifest.json).
 const WG_DASHBOARD_URL = "http://10.0.0.16:8007";
+
+// Selectors repeated across card scraping / injection paths. Keep these in
+// sync with YouTube's card DOM (rich feed, search, compact/sidebar, lockup).
+const WG_CARD_CHANNEL_SELECTOR =
+    '#channel-name .yt-simple-endpoint, #channel-name a, ' +
+    'ytd-channel-name .yt-simple-endpoint, ytd-channel-name a, ' +
+    '.ytd-channel-name a, a[href^="/@"]';
+const WG_CARD_MENU_SELECTOR = 'ytd-menu-renderer, #menu, button[aria-label="More actions"]';
+
+/** Resolve the channel link target (id for /channel/, @handle otherwise). */
+function channelIdFromHref(href) {
+    if (!href) return '';
+    if (href.startsWith('/channel/')) return href.replace('/channel/', '');
+    if (href.startsWith('/@')) return href.replace('/', '');
+    return '';
+}
+
+/** Read the channel display name from a video card element. */
+function readCardChannelName(cardEl) {
+    const channelEl = cardEl.querySelector(WG_CARD_CHANNEL_SELECTOR);
+    if (!channelEl) return '';
+    const text = channelEl.textContent.trim();
+    if (text) return text;
+    const href = channelEl.getAttribute('href') || '';
+    return href.startsWith('/@') ? '@' + href.slice(2) : '';
+}
+
+/** Locate the card's kebab-menu container for injecting inline actions. */
+function findCardMenuRenderer(cardEl) {
+    return cardEl.querySelector(WG_CARD_MENU_SELECTOR)?.closest('ytd-menu-renderer, #menu')
+        || cardEl.querySelector('button[aria-label="More actions"]')?.parentElement
+        || null;
+}
+
+/** Shared hover reveal for the inline block/save buttons on feed cards. */
+function attachCardHoverReveal(btn, cardEl) {
+    cardEl.addEventListener('mouseenter', () => {
+        btn.style.opacity = '1';
+        btn.style.transform = 'scale(1)';
+        btn.style.pointerEvents = 'auto';
+    });
+    cardEl.addEventListener('mouseleave', () => {
+        btn.style.opacity = '0';
+        btn.style.transform = 'scale(0.7)';
+        btn.style.pointerEvents = 'none';
+    });
+}
 
 // Cache of the dashboard's state, mirrored back to us over the reverse channel
 // (page → bridge → background → chrome.storage.local.wg_app_state). Lets the
@@ -85,8 +148,12 @@ chrome.storage.local.get(null, (data) => {
         chrome.storage.local.set({ blockShorts: true, _v7_shorts_reset: true });
         data.blockShorts = true;
     }
-    Object.assign(settings, data);
-    if (data.blocklist) blocklist = data.blocklist;
+    // Only hydrate setting keys we actually know about; storage also holds
+    // blocklist, app state, and extension bookkeeping.
+    for (const key of Object.keys(settings)) {
+        if (data[key] !== undefined) settings[key] = data[key];
+    }
+    if (data.blocklist) blocklist = normalizeBlocklist(data.blocklist);
     if (data.wg_app_state) appState = normalizeAppState(data.wg_app_state);
     if (Array.isArray(data.commentAllowlist)) commentAllowlist = new Set(data.commentAllowlist);
     applyBlockingCSS();
@@ -108,13 +175,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
         let appStateChanged = false;
         for (let [key, { newValue }] of Object.entries(changes)) {
             if (key === 'blocklist') {
-                blocklist = newValue;
+                blocklist = normalizeBlocklist(newValue);
             } else if (key === 'commentAllowlist') {
                 commentAllowlist = new Set(newValue || []);
             } else if (key === 'wg_app_state') {
                 appState = normalizeAppState(newValue);
                 appStateChanged = true;
-            } else {
+            } else if (key in settings) {
                 settings[key] = newValue;
             }
         }
@@ -319,15 +386,7 @@ function injectBlockMenuItem(listbox) {
     if (!settings.enableSmartBlock || !lastMenuTarget) return;
 
     // Extract channel name: try regular selectors first
-    let channelName = '';
-    const channelEl = lastMenuTarget.querySelector(
-        '#channel-name .yt-simple-endpoint, #channel-name a, ' +
-        'ytd-channel-name .yt-simple-endpoint, ytd-channel-name a, ' +
-        'a[href^="/@"]'
-    );
-    if (channelEl) {
-        channelName = channelEl.textContent.trim();
-    }
+    let channelName = readCardChannelName(lastMenuTarget);
 
     // Fallback for Shorts: try to get channel from "Don't recommend channel" menu item
     if (!channelName) {
@@ -372,36 +431,11 @@ function injectBlockMenuItem(listbox) {
     `;
     menuItem.innerHTML = `
         <span style="font-size: 16px;">🌿</span>
-        <span>${blockLabel}</span>
+        <span>${escapeAttr(blockLabel)}</span>
     `;
 
     const cardRef = lastMenuTarget; // Capture reference at injection time
-    menuItem.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-
-        if (channelName) {
-            blockChannelAndHide(channelName, cardRef);
-        } else if (shortsTitle) {
-            // No channel available — boost title keywords for auto-blocking
-            const keywords = extractKeywords(shortsTitle);
-            keywords.forEach(kw => {
-                blocklist.keywords[kw] = (blocklist.keywords[kw] || 0) + 5; // Strong weight boost
-            });
-            saveBlocklist();
-            console.log(`[Wallgarden] Blocked Short by title keywords: [${keywords.join(', ')}]`);
-        }
-
-        // Hide the source card
-        if (cardRef) {
-            hideVideo(cardRef, `Blocked: "${channelName || shortsTitle}"`);
-        }
-
-        // Close menu using YouTube's native Escape key mechanism
-        document.dispatchEvent(new KeyboardEvent('keydown', {
-            key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true
-        }));
-    });
+    menuItem_clickHandler(menuItem, channelName, shortsTitle, cardRef);
 
     // Find the inner listbox if we landed on the outer wrapper
     const innerList = listbox.querySelector('tp-yt-paper-listbox') || listbox;
@@ -417,20 +451,7 @@ function injectSheetBlockItem(listContainer) {
     if (!settings.enableSmartBlock || !lastMenuTarget) return;
 
     // Try all channel selectors across different card types
-    let channelName = '';
-
-    // Path A: Standard selectors (#channel-name, ytd-channel-name, handle links)
-    const channelEl = lastMenuTarget.querySelector(
-        '#channel-name .yt-simple-endpoint, #channel-name a, ' +
-        'ytd-channel-name .yt-simple-endpoint, ytd-channel-name a, ' +
-        'a[href^="/@"]'
-    );
-    if (channelEl) {
-        channelName = channelEl.textContent.trim();
-        if (!channelName && channelEl.getAttribute('href')) {
-            channelName = '@' + channelEl.getAttribute('href').replace('/@', '');
-        }
-    }
+    let channelName = readCardChannelName(lastMenuTarget);
 
     // Path B: Sidebar yt-lockup-view-model uses metadata spans (first span = channel name)
     if (!channelName) {
@@ -525,11 +546,7 @@ function blockChannelAndHide(channelName, sourceVideoEl) {
     // Hide all visible videos from this channel
     document.querySelectorAll('ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer').forEach(el => {
         if (el.style.display === 'none') return;
-        const ch = el.querySelector(
-            '#channel-name .yt-simple-endpoint, #channel-name a, ' +
-            'ytd-channel-name .yt-simple-endpoint, ytd-channel-name a, ' +
-            'a[href^="/@"]'
-        );
+        const ch = el.querySelector(WG_CARD_CHANNEL_SELECTOR);
         if (ch && ch.textContent.trim().toLowerCase() === channelLower) {
             hideVideo(el, `Blocked: "${channelName}"`);
         }
@@ -543,9 +560,7 @@ function injectInlineBlockIcon(videoEl, channelName) {
     if (videoEl.querySelector('.wg-inline-block')) return;
 
     // Find menu area — different on homepage (button[aria-label]) vs search (ytd-menu-renderer)
-    const menuRenderer = videoEl.querySelector(
-        'ytd-menu-renderer, #menu, button[aria-label="More actions"]'
-    )?.closest('ytd-menu-renderer, #menu') || videoEl.querySelector('button[aria-label="More actions"]')?.parentElement;
+    const menuRenderer = findCardMenuRenderer(videoEl);
     if (!menuRenderer) return;
 
     const btn = document.createElement('button');
@@ -568,16 +583,7 @@ function injectInlineBlockIcon(videoEl, channelName) {
     });
 
     // Smooth pop-in on video card hover
-    videoEl.addEventListener('mouseenter', () => {
-        btn.style.opacity = '1';
-        btn.style.transform = 'scale(1)';
-        btn.style.pointerEvents = 'auto';
-    });
-    videoEl.addEventListener('mouseleave', () => {
-        btn.style.opacity = '0';
-        btn.style.transform = 'scale(0.7)';
-        btn.style.pointerEvents = 'none';
-    });
+    attachCardHoverReveal(btn, videoEl);
 
     // Insert before the ⋮ menu button
     menuRenderer.style.display = 'flex';
@@ -621,6 +627,7 @@ function handleRejection(menuText, videoCard) {
     }
 
     // --- Log the rejection ---
+    blocklist.rejectionLog = Array.isArray(blocklist.rejectionLog) ? blocklist.rejectionLog : [];
     blocklist.rejectionLog.push({
         channel: channel.toLowerCase(),
         title,
@@ -659,28 +666,28 @@ function handleRejection(menuText, videoCard) {
     }
 }
 
+const TITLE_STOPWORDS = new Set([
+    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
+    'of', 'with', 'by', 'is', 'it', 'this', 'that', 'was', 'are', 'be',
+    'has', 'had', 'do', 'did', 'will', 'can', 'my', 'your', 'his', 'her',
+    'we', 'they', 'you', 'me', 'him', 'us', 'its', 'our', 'who', 'how',
+    'what', 'when', 'where', 'why', 'all', 'just', 'not', 'no', 'so',
+    'if', 'from', 'up', 'out', 'about', 'into', 'over', 'after', 'new',
+    'one', 'two', 'get', 'got', 'like', 'make', 'go', 'going', 'know',
+    'see', 'look', 'come', 'think', 'back', 'only', 'also', 'than',
+    'most', 'very', 'much', 'more', 'some', 'any', 'every', 'video',
+    'watch', 'episode', 'part', 'day', 'time', 'official', 'full'
+]);
+
 /**
  * Extract meaningful keywords from a title (skip stopwords and short words)
  */
 function extractKeywords(title) {
-    const stopwords = new Set([
-        'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
-        'of', 'with', 'by', 'is', 'it', 'this', 'that', 'was', 'are', 'be',
-        'has', 'had', 'do', 'did', 'will', 'can', 'my', 'your', 'his', 'her',
-        'we', 'they', 'you', 'me', 'him', 'us', 'its', 'our', 'who', 'how',
-        'what', 'when', 'where', 'why', 'all', 'just', 'not', 'no', 'so',
-        'if', 'from', 'up', 'out', 'about', 'into', 'over', 'after', 'new',
-        'one', 'two', 'get', 'got', 'like', 'make', 'go', 'going', 'know',
-        'see', 'look', 'come', 'think', 'back', 'only', 'also', 'than',
-        'most', 'very', 'much', 'more', 'some', 'any', 'every', 'video',
-        'watch', 'episode', 'part', 'day', 'time', 'official', 'full'
-    ]);
-
     return title
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, '') // strip punctuation
         .split(/\s+/)
-        .filter(w => w.length > 3 && !stopwords.has(w));
+        .filter(w => w.length > 3 && !TITLE_STOPWORDS.has(w));
 }
 
 function saveBlocklist() {
@@ -760,11 +767,8 @@ function applyBlockingCSS() {
         `);
     }
 
-    if (settings.blockPeopleAlsoWatched) {
-        rules.push(`
-            ytd-shelf-renderer:has(span:contains("People also watched"))
-        `);
-    }
+    // "People also watched" shelves are hidden by processShelves(): Chrome CSS
+    // has no :contains(), so text-matching shelves belong in the JS fallback.
 
     if (settings.blockAds) {
         rules.push(`
@@ -810,9 +814,9 @@ function applyBlockingCSS() {
     }
 
     if (settings.blockShortsRemix) {
+        // Text-based "Shorts remixing" shelves are handled by processShelves().
         rules.push(`
-            ytd-reel-shelf-renderer,
-            ytd-shelf-renderer:has(span:contains("Shorts remixing"))
+            ytd-reel-shelf-renderer
         `);
     }
 
@@ -1597,11 +1601,7 @@ function processVideos(videoElements) {
         const titleEl = videoEl.querySelector(
             '#video-title, h3 a, yt-formatted-string#video-title'
         );
-        const channelEl = videoEl.querySelector(
-            '#channel-name .yt-simple-endpoint, #channel-name a, ' +
-            'ytd-channel-name .yt-simple-endpoint, ytd-channel-name a, ' +
-            '.ytd-channel-name a, a[href^="/@"]'
-        );
+        const channelEl = videoEl.querySelector(WG_CARD_CHANNEL_SELECTOR);
 
         if (!titleEl || !channelEl) return;
 
@@ -1719,12 +1719,7 @@ function scrapeCardMetadata(cardEl) {
     );
     if (channelEl) {
         channelName = channelEl.textContent.trim();
-        const href = channelEl.getAttribute('href') || '';
-        if (href.startsWith('/channel/')) {
-            channelId = href.replace('/channel/', '');
-        } else if (href.startsWith('/@')) {
-            channelId = href.replace('/', '');
-        }
+        channelId = channelIdFromHref(channelEl.getAttribute('href'));
     }
 
     return { videoId, title, channelName, channelId };
@@ -1754,32 +1749,41 @@ function getActionContext(preferWatchPage = false) {
 // Drop duplicate sync events fired by YouTube's re-render churn (the same
 // like/save click can bubble through several times). Keyed by action + video +
 // playlist so a genuine second save to a different playlist still gets through.
+// Batch events carry their own item lists and are never deduped by timestamp.
 const _recentSync = new Map();
 const SYNC_DEDUP_MS = 1500;
+const BATCH_SYNC_ACTIONS = new Set(['FYP_AVOID_BATCH', 'LIKED_SYNC_BATCH']);
 
+/**
+ * Send one YouTube action to the background router (message type
+ * WALLGARDEN_SYNC). The background persists it to /sync/global and relays the
+ * same event as WG_EXT_SYNC to open dashboard tabs, where app.js
+ * handleExtensionSyncEvent() applies the local UI/state update.
+ */
 function sendSyncEvent(action, data = {}) {
+    const isBatch = BATCH_SYNC_ACTIONS.has(action);
     const videoId = data.videoId || getVideoIdFromUrl() || (action === 'BLOCK_CHANNEL' ? (data.channelName || '') : '');
-    if (!videoId && action !== 'FYP_AVOID_BATCH' && action !== 'LIKED_SYNC_BATCH') {
+    if (!videoId && !isBatch) {
         console.warn("[Wallgarden Sync] sendSyncEvent failed: no videoId (not on a watch page and no card context)");
         return;
     }
-    const dedupKey = (action === 'FYP_AVOID_BATCH' || action === 'LIKED_SYNC_BATCH')
-        ? `${action}:${Date.now()}`
-        : `${action}:${videoId}:${data.playlistId || data.playlistName || ''}`;
     const now = Date.now();
-    const last = _recentSync.get(dedupKey);
-    if (last && (now - last) < SYNC_DEDUP_MS) {
-        console.log(`[Wallgarden Sync] Skipping duplicate ${action} for ${videoId}`);
-        return;
-    }
-    _recentSync.set(dedupKey, now);
-    if (_recentSync.size > 100) {
-        // Prune stale entries so the map can't grow unbounded on long sessions
-        for (const [k, t] of _recentSync) {
-            if (now - t > SYNC_DEDUP_MS) _recentSync.delete(k);
+    if (!isBatch) {
+        const dedupKey = `${action}:${videoId}:${data.playlistId || data.playlistName || ''}`;
+        const last = _recentSync.get(dedupKey);
+        if (last && (now - last) < SYNC_DEDUP_MS) {
+            console.log(`[Wallgarden Sync] Skipping duplicate ${action} for ${videoId}`);
+            return;
+        }
+        _recentSync.set(dedupKey, now);
+        if (_recentSync.size > 100) {
+            // Prune stale entries so the map can't grow unbounded on long sessions
+            for (const [k, t] of _recentSync) {
+                if (now - t > SYNC_DEDUP_MS) _recentSync.delete(k);
+            }
         }
     }
-    console.log(`[Wallgarden Sync] sendSyncEvent: Sending ${action} for ${videoId || (data.items && data.items.length) || ''}`);
+    console.log(`[Wallgarden Sync] sendSyncEvent: Sending ${action} for ${videoId || (data.items && data.items.length) || (data.videos && data.videos.length) || ''}`);
     try {
         chrome.runtime.sendMessage({
             type: 'WALLGARDEN_SYNC',
@@ -1833,12 +1837,7 @@ function scrapeVideoMetadata() {
     );
     if (channelEl) {
         channelName = channelEl.textContent.trim();
-        const href = channelEl.getAttribute('href') || '';
-        if (href.startsWith('/channel/')) {
-            channelId = href.replace('/channel/', '');
-        } else if (href.startsWith('/@')) {
-            channelId = href.replace('/', '');
-        }
+        channelId = channelIdFromHref(channelEl.getAttribute('href'));
     }
     if (!channelName && surface === 'ytm') {
         channelName = document.querySelector('ytmusic-player-bar .byline a')?.textContent?.trim() || '';
@@ -1848,12 +1847,7 @@ function scrapeVideoMetadata() {
     let duration = 0;
     const progressEl = document.querySelector('.ytp-time-duration');
     if (progressEl) {
-        const parts = progressEl.textContent.trim().split(':').map(Number);
-        if (parts.length === 2) {
-            duration = parts[0] * 60 + parts[1];
-        } else if (parts.length === 3) {
-            duration = parts[0] * 3600 + parts[1] * 60 + parts[2];
-        }
+        duration = parseDurationText(progressEl.textContent);
     }
 
     // Extract view count if available
@@ -1996,36 +1990,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 function startSyncObservers() {
     // 1. Watch Progress (Video Element)
-    let videoObserverAdded = false;
+    // YouTube is an SPA and can replace the <video> element on navigation, so
+    // track the current element rather than latching a one-shot boolean.
+    let trackedVideoEl = null;
+    let watchedSynced = false;
+    const markWatched = () => {
+        if (watchedSynced) return;
+        sendSyncEvent('WATCHED');
+        watchedSynced = true;
+    };
     setInterval(() => {
         const videoEl = document.querySelector('video.html5-main-video');
-        if (videoEl && !videoObserverAdded) {
-            videoObserverAdded = true;
-            
-            // Watch completion (ended or > 90%)
-            let watchedSynced = false;
-            
-            videoEl.addEventListener('ended', () => {
-                if (!watchedSynced) {
-                    sendSyncEvent('WATCHED');
-                    watchedSynced = true;
-                }
-            });
-            
-            videoEl.addEventListener('timeupdate', () => {
-                if (!watchedSynced && videoEl.duration > 0) {
-                    if (videoEl.currentTime / videoEl.duration > 0.9) {
-                        sendSyncEvent('WATCHED');
-                        watchedSynced = true;
-                    }
-                }
-            });
-            
-            // Reset state on new video load
-            videoEl.addEventListener('loadeddata', () => {
-                watchedSynced = false;
-            });
-        }
+        if (!videoEl || videoEl === trackedVideoEl) return;
+        trackedVideoEl = videoEl;
+        watchedSynced = false;
+
+        // Watch completion (ended or > 90%)
+        videoEl.addEventListener('ended', markWatched);
+        videoEl.addEventListener('timeupdate', () => {
+            if (!watchedSynced && videoEl.duration > 0 &&
+                videoEl.currentTime / videoEl.duration > 0.9) {
+                markWatched();
+            }
+        });
+        // Reset state on new video load within the same element
+        videoEl.addEventListener('loadeddata', () => {
+            watchedSynced = false;
+        });
     }, 2000);
 
     // 2. DOM Observers for Clicks (Likes, Subscriptions, Playlists)
@@ -2170,7 +2161,20 @@ function startSyncObservers() {
 
 // ── FYP / Recommendation Feed Avoidance Tracker ──
 const _seenFypCards = new Map();
+// Terminal decisions (clicked or already flushed as avoided) survive pruning of
+// _seenFypCards: a card still mounted or revisited must not be re-tracked as
+// unclicked and re-sent as FYP_AVOID_BATCH. Capped FIFO to stay bounded.
+const _fypTerminalVideos = new Set();
+const FYP_TERMINAL_CAP = 2000;
 let _fypObserver = null;
+
+function rememberFypTerminal(videoId) {
+    if (!videoId || _fypTerminalVideos.has(videoId)) return;
+    _fypTerminalVideos.add(videoId);
+    if (_fypTerminalVideos.size > FYP_TERMINAL_CAP) {
+        _fypTerminalVideos.delete(_fypTerminalVideos.values().next().value);
+    }
+}
 
 function startFypAvoidanceTracker() {
     if (_fypObserver) {
@@ -2188,6 +2192,8 @@ function startFypAvoidanceTracker() {
                 if (!m) return;
                 const videoId = m[1];
 
+                if (_fypTerminalVideos.has(videoId)) return;
+
                 if (!_seenFypCards.has(videoId)) {
                     const titleEl = card.querySelector('#video-title, #title');
                     const channelEl = card.querySelector('#channel-name .yt-simple-endpoint, #channel-name a, #text.ytd-channel-name');
@@ -2204,6 +2210,7 @@ function startFypAvoidanceTracker() {
                     card.addEventListener('click', () => {
                         const rec = _seenFypCards.get(videoId);
                         if (rec) rec.clicked = true;
+                        rememberFypTerminal(videoId);
                     }, { once: true });
                 }
             }
@@ -2234,6 +2241,7 @@ function startFypAvoidanceTracker() {
         for (const [vid, info] of _seenFypCards.entries()) {
             if (!info.clicked && !info.sent && (now - info.seenAt) >= 15000) {
                 info.sent = true;
+                rememberFypTerminal(vid);
                 unclicked.push({
                     videoId: info.videoId,
                     title: info.title,
@@ -2245,6 +2253,13 @@ function startFypAvoidanceTracker() {
         if (unclicked.length > 0) {
             console.log(`[Wallgarden FYP] Flushing ${unclicked.length} unclicked suggestions to avoid:`, unclicked);
             sendSyncEvent('FYP_AVOID_BATCH', { items: unclicked });
+        }
+        // Prune old terminal records so the map stays bounded on long sessions.
+        const PRUNE_AFTER_MS = 10 * 60 * 1000;
+        for (const [videoId, info] of _seenFypCards) {
+            if ((info.sent || info.clicked) && (now - info.seenAt) >= PRUNE_AFTER_MS) {
+                _seenFypCards.delete(videoId);
+            }
         }
     };
 
@@ -2529,9 +2544,7 @@ function injectInlineSaveIcon(videoEl, meta) {
     if (videoEl.querySelector('.wg-inline-save')) return;
     if (!meta || !meta.videoId) return;
 
-    const menuRenderer = videoEl.querySelector(
-        'ytd-menu-renderer, #menu, button[aria-label="More actions"]'
-    )?.closest('ytd-menu-renderer, #menu') || videoEl.querySelector('button[aria-label="More actions"]')?.parentElement;
+    const menuRenderer = findCardMenuRenderer(videoEl);
     if (!menuRenderer) return;
 
     const btn = document.createElement('button');
@@ -2553,16 +2566,7 @@ function injectInlineSaveIcon(videoEl, meta) {
         btn.textContent = '🌿';
     });
 
-    videoEl.addEventListener('mouseenter', () => {
-        btn.style.opacity = '1';
-        btn.style.transform = 'scale(1)';
-        btn.style.pointerEvents = 'auto';
-    });
-    videoEl.addEventListener('mouseleave', () => {
-        btn.style.opacity = '0';
-        btn.style.transform = 'scale(0.7)';
-        btn.style.pointerEvents = 'none';
-    });
+    attachCardHoverReveal(btn, videoEl);
 
     menuRenderer.style.display = 'flex';
     menuRenderer.style.alignItems = 'center';

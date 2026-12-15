@@ -8,6 +8,7 @@ Runs with plain asserts so no pytest install is needed:
     pytest test_merge.py
 """
 
+import math
 import os
 import time
 
@@ -863,6 +864,161 @@ def test_merge_fields_keeps_gossip_fields_when_absent():
     assert merged["blocked_channels"] == blocked
     assert merged["channel_negatives"] == {}
     assert merged["channel_profiles"] == {}
+
+
+# ── malformed-input hardening (browser JSON is untrusted) ───────────────────
+
+def test_lww_tolerates_non_dict_incoming_and_garbage_timestamps():
+    assert _merge_lww_map({"A": {"r": 5, "t": 100}}, ["garbage"]) == {"A": {"r": 5, "t": 100}}
+    inc = {"A": {"r": -5, "t": "200"}, "B": {"r": 5, "t": True}}
+    out = _merge_lww_map({"A": {"r": 5, "t": 100}}, inc)
+    assert out["A"]["r"] == -5  # coerced "200" > 100
+    assert out["B"]["t"] is True  # malformed bool reads as epoch 0
+
+
+def test_watched_coerces_garbage_without_raising():
+    assert _merge_watched(None, ["garbage"]) == {}
+    assert _merge_watched({"A": 500}, {"A": "200", "B": "x"}) == {"A": 500, "B": 0}
+
+
+def test_playlists_tolerate_non_dict_incoming():
+    base = {"p1": {"name": "Fav", "t": 10, "videos": {}}}
+    assert _merge_playlists(base, "garbage") == base
+    merged = _merge_playlists(base, {"p1": {"name": "New", "t": "20", "videos": {}}})
+    assert merged["p1"]["name"] == "New"
+
+
+def test_signals_tolerate_garbage_timestamps_and_shapes():
+    assert _merge_topic_signals({}, ["not", "a", "dict"]) == {}
+    merged = _merge_topic_signals({}, {"k": {"t": "not-a-number", "c": {"cA": {"imp": 2}}, "f": {}}})
+    assert merged["k"]["t"] == 0
+    assert _total(merged, "k") == 2
+    # Garbage in a stored record must not crash the t comparison.
+    assert _merge_topic_signals({"x": "garbage"}, {"x": "also garbage"}) == {}
+    assert _merge_topic_signals(
+        {"k": {"t": "bad", "c": {"cA": "nope"}, "f": {}}},
+        {"k": {"t": 5, "c": {"cA": {"imp": 3}}, "f": {}}},
+    )["k"]["t"] == 5
+
+
+def test_profile_generated_at_coercion():
+    from main import _merge_profile
+
+    base = {"text": "old", "generatedAt": 100}
+    newer = {"text": "new", "generatedAt": "200"}
+    assert _merge_profile(base, newer)["text"] == "new"
+    assert _merge_profile(newer, base)["text"] == "new"
+
+
+def test_rank_brain_topics_handles_garbage_doc_and_normalized_signal_keys():
+    assert rank_brain_topics("not a dict")["totalActiveTopics"] == 0
+    doc = {
+        "ratings": "garbage",
+        "topicSignals": {
+            "  Kiln Firing  ": {"t": 100, "c": {"cA": {"imp": 2}}, "f": {}},
+            "bad": "not a dict",
+        },
+    }
+    res = rank_brain_topics(doc, deterministic=True)
+    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    assert by_topic["kiln firing"]["impressions"] == 2
+    assert "bad" not in by_topic
+
+
+def test_music_feed_normalizes_since_and_non_string_topics():
+    doc = {
+        "ratings": {
+            "song": {
+                "r": 5,
+                "t": 500,
+                "v": {
+                    "title": "Just a song",
+                    "channelName": "Uploader",
+                    "matchedTopics": [123],
+                },
+            },
+        },
+    }
+    feed = extract_music_likes_feed(doc, since="500")
+    assert feed["count"] == 0 and feed["cursor"] == 500
+    item = classify_music_video("song", doc["ratings"]["song"])
+    assert item["isMusic"] is False
+    assert item["reason"] != "non_music_marker"
+
+
+def test_ground_topics_tolerates_non_list_results_and_titles():
+    verdicts = ground_topics_algorithmically([
+        {"topic": "kiln firing", "results": {"title": "bad shape"}},
+        {"topic": "glaze chemistry", "titles": "not a list", "results": []},
+    ])
+    assert [v["verdict"] for v in verdicts] == ["DEAD", "DEAD"]
+
+
+def test_infinity_timestamps_do_not_crash_mergers():
+    # JSON accepts Infinity; int(float("inf")) raises OverflowError.
+    assert _merge_reset_at(float("inf"), 5) == 5
+    out = _merge_lww_map({"A": {"r": 5, "t": 100}}, {"A": {"r": -5, "t": float("inf")}})
+    assert out["A"]["r"] == 5, "non-finite timestamp coerces to epoch 0"
+
+
+def test_signals_drop_non_finite_counters_from_base_and_incoming():
+    merged = _merge_topic_signals({}, {
+        "k": {
+            "t": float("inf"),
+            "c": {"cA": {"imp": float("inf"), "play": 3}},
+            "f": {"x": float("inf"), "y": 2},
+        },
+    })
+    assert merged["k"]["t"] == 0
+    assert merged["k"]["c"]["cA"] == {"play": 3}
+    assert merged["k"]["f"] == {"y": 2}
+
+    stored = {
+        "k": {
+            "t": 1,
+            "c": {"cA": {"imp": float("inf"), "open": 1}},
+            "f": {"x": float("-inf"), "y": 2},
+        },
+    }
+    sanitized = _merge_topic_signals(stored, {})
+    assert sanitized["k"]["c"]["cA"] == {"open": 1}
+    assert sanitized["k"]["f"] == {"y": 2}
+
+    with_incoming = _merge_topic_signals(stored, {
+        "k": {"t": 2, "c": {"cB": {"imp": float("inf")}}, "f": {}},
+    })
+    assert with_incoming["k"]["c"] == {"cA": {"open": 1}}
+    assert with_incoming["k"]["f"] == {"y": 2}
+
+
+def test_ranking_with_infinite_signal_values_stays_finite():
+    doc = {
+        "ratings": {
+            "v": {
+                "r": 5,
+                "t": float("inf"),
+                "v": {"discoveryTopic": "kiln firing"},
+            },
+        },
+        "topicSignals": {
+            "kiln firing": {
+                "t": float("inf"),
+                "c": {"cA": {"imp": float("inf"), "play": float("inf")}},
+                "f": {"imp": float("inf")},
+            },
+        },
+    }
+    res = rank_brain_topics(doc, deterministic=True, now_ms=1_700_000_000_000)
+    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    assert "kiln firing" in by_topic
+    item = by_topic["kiln firing"]
+    assert item["impressions"] == 0
+    assert item["plays"] == 0
+    for key in ("score", "ppr", "posteriorMean", "likes"):
+        assert math.isfinite(item[key]), key
+    for seed in res["exploreFrontier"]:
+        for key in ("score", "ppr", "posteriorMean", "likes"):
+            assert math.isfinite(seed[key]), key
 
 
 def _run_all():

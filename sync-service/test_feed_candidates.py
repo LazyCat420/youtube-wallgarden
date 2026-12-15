@@ -111,6 +111,46 @@ def test_normalize_caps_tickers():
     assert len(doc["tickers"]) == 8
 
 
+def test_normalize_rejects_bool_and_non_finite_numbers():
+    doc = normalize_row({
+        "video_id": "v1",
+        "finance_trust": float("nan"),
+        "t": True,
+        "channel_score": 10 ** 400,
+        "channel_evidence": {"score": 10 ** 400, "titleCount": 2},
+    })
+    assert doc["finance_trust"] == 0.0
+    assert doc["t"] == 0
+    assert doc["channel_score"] is None
+    assert doc["channel_evidence"] == {"titleCount": 2.0}
+
+
+def test_record_candidates_counts_overflow_as_dropped():
+    import feed_candidates as fc
+
+    class _FakeCollection:
+        def __init__(self):
+            self.ops = []
+
+        def bulk_write(self, ops, ordered=False):
+            self.ops.extend(ops)
+
+    fake = _FakeCollection()
+    original = fc._get_collection
+    fc._get_collection = lambda: fake
+    try:
+        rows = [{"video_id": f"v{i}"} for i in range(fc.MAX_ROWS_PER_REQUEST + 2)]
+        out = fc.record_candidates(rows)
+    finally:
+        fc._get_collection = original
+    assert out == {
+        "received": fc.MAX_ROWS_PER_REQUEST + 2,
+        "stored": fc.MAX_ROWS_PER_REQUEST,
+        "dropped": 2,
+    }
+    assert len(fake.ops) == fc.MAX_ROWS_PER_REQUEST
+
+
 # ── aggregate_feed: the --days yield ───────────────────────────────────────
 
 def test_empty_window_is_zero_not_an_error():

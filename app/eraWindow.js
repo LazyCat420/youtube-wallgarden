@@ -27,8 +27,15 @@
         return year >= MIN_YEAR && year <= currentYear(nowMs) + MAX_YEAR_AHEAD;
     }
 
+    // Pure Gregorian month length (avoids Date.UTC's 0-99 -> 1900-1999 year
+    // mapping for compact stamps with tiny years).
+    function isLeapYear(year) {
+        return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    }
+
     function daysInMonth(year, month) {
-        return new Date(Date.UTC(year, month, 0)).getUTCDate();
+        if (month === 2) return isLeapYear(year) ? 29 : 28;
+        return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
     }
 
     // Returns YYYYMMDD or null. `bound` is "after" (start of period) or
@@ -97,6 +104,9 @@
         return isFinite(t) ? utcStamp(t) : null;
     }
 
+    // Removes every valid before:/after: token from `text` and returns
+    // { text, after, before } where bounds are inclusive YYYYMMDD stamps and
+    // the last token per bound wins. Invalid tokens are left in `text`.
     function parse(text, nowMs) {
         const input = typeof text === "string" ? text : (text == null ? "" : String(text));
         let after = null;
@@ -118,6 +128,9 @@
         };
     }
 
+    // Normalizes raw.after/raw.before to YYYYMMDD (accepting YYYYMMDD,
+    // YYYY-MM-DD, ISO instants via UTC date, epoch ms or seconds) and swaps
+    // an inverted after > before pair. Unparseable bounds become null.
     function rangeFrom(raw) {
         const src = raw && typeof raw === "object" ? raw : {};
         let after = normalizeStamp(src.after);
@@ -160,9 +173,7 @@
     function publishedStamp(value) {
         if (typeof value === "number") {
             if (!isFinite(value)) return null;
-            const d = new Date(value);
-            if (!isFinite(d.getTime())) return null;
-            return `${d.getUTCFullYear()}${PAD(d.getUTCMonth() + 1)}${PAD(d.getUTCDate())}`;
+            return utcStamp(value);
         }
         if (typeof value !== "string") return null;
         const s = value.trim();
@@ -172,14 +183,12 @@
             const y = Number(plain[1]);
             const mo = Number(plain[2]);
             const d = Number(plain[3]);
-            if (mo < 1 || mo > 12) return null;
-            if (d < 1 || d > daysInMonth(y, mo)) return null;
+            if (!validDate(y, mo, d)) return null;
             return `${plain[1]}${plain[2]}${plain[3]}`;
         }
         const t = Date.parse(s);
         if (!isFinite(t)) return null;
-        const d = new Date(t);
-        return `${d.getUTCFullYear()}${PAD(d.getUTCMonth() + 1)}${PAD(d.getUTCDate())}`;
+        return utcStamp(t);
     }
 
     function matches(publishedIso, range) {

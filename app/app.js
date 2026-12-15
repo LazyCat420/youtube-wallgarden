@@ -23,6 +23,66 @@ function icon(name, size = 14, extraClass = "") {
 }
 
 
+// ── Feed & topic architecture (map for future changes) ───────────────
+//
+// TOPIC MODEL
+//   A topic is a plain record in state.topics:
+//     { phrase, weight, origin, role?, bornRole?, cluster?, parent?, src?,
+//       addedAt?, earnedAt?, graduatedAt?, retiredAt/retiredUntil/retiredBy? }
+//   `phrase` is compared via normalizeTopic() (trim + lowercase). `origin`
+//   records provenance: "like-mined" (liked video mining), "hand" (user),
+//   "brainstorm"/"seed" (generated guesses), "engaged" (a generated topic
+//   that earned a play/like). `weight` scales selection; negatives are burns
+//   (see burnTopic / isBurned). Role is derived by topicRole()/baseTopicRole()
+//   into core / adjacent / explore; generated topics never enter core until
+//   evidence promotes them. Retired broad labels stay in the pool at adjacent
+//   weight and are probed on a cooldown (TOPIC_RETIRE, composeTopicQueue).
+//
+//   Related collections:
+//     state.likedTopics        A-tier mined topics, used by graph discovery.
+//     state.smartFeedTopicsQueue  fetch queue (string[]): composed -> shifted.
+//     state.minedVideos        videoId -> { topics, tiers, classes } replay log.
+//     state.topicSignals       topic -> per-client { imp, open, play } ledger,
+//                              merged with per-client max; read via
+//                              topicSignalTotal()/topicSignalTotals().
+//     state.feedMix.shown      emitted-card ledger (topic/channel/era/pos/play),
+//                              read by buildMixWindow/buildMixState/reporting.
+//     state.topicClusters      cached cluster index over topic phrases.
+//     state.topicPolicies      per-topic intent/include/exclude facets.
+//   Built-in topics: DEFAULT_TOPICS seeds three negative weights (gossip,
+//   drama, brainrot); BUILTIN_TOPIC_POLICIES presets facets for finance topics
+//   plus fish tanks/aquariums/synthesis/restoration. Everything else is user-
+//   or generation-derived at runtime.
+//
+// TOPIC GENERATION & CLEANUP
+//   applyMinedTopics() ingests liked-video extractions (tier A/B, primary vs
+//   side, near-duplicate collapse via findNearDuplicateTopic/mergeNearDuplicateTopic),
+//   mineLikedVideosIntoTopics() batches unmined likes, generateBrainstormTopics()
+//   and generateTopicsForSeeds() call the wallgarden backend, maybeRunExploreDrip()
+//   adds lateral seed children, and applyGroundingVerdict() demotes/burns slop.
+//   retireBroadTopics() sweeps broad unearned labels (broadTopicRule /
+//   isRetirableBroadTopic); recordTopicSignal() counts browsing and enqueues
+//   agent jobs when thresholds cross.
+//
+// FEED COMPOSITION & RANKING
+//   1. composeTopicQueue() builds a 60-slot slate by role quota
+//      (QUEUE_COMPOSE: core .60 / adjacent .25 / explore .15 with adaptive
+//      explore share), liked-cluster calibration, recency damping, cluster
+//      caps and periodic probes.
+//   2. fetchVideosForTopic() fetches four scraper forms (recent/broad/depth/
+//      proven) per queued topic; fetchLikedChannelUploads() adds liked-channel
+//      upload supply; music topics add artist/track queries.
+//   3. gateAndRankDiscoveryVideos() applies spam/channel/gossip/relevance,
+//      blocked/watched/disliked/facet gates, scoreDiscoveryVideo() +
+//      getScoreAndMatches(), rankScoreFor(), and late LLM classification
+//      (opt-in); survivors enter state.smartFeedSuggestionPool.
+//   4. fillSmartFeedPreloadBuffer() refills the pool; loadNextSmartFeedBatch()
+//      calls takeSlate() -> composeSlate(), which uses composeHardSlate() when
+//      the topic mixer is on (hard cluster/channel/topic gaps, era KL
+//      calibration, explore seat, relaxation ladder). Rendered cards are
+//      appended to state.smartFeedVideos and recorded in state.feedMix.shown
+//      via recordFeedShown(); play/like events stamp rows via markFeedEvent().
+//
 // Seeding Default Channels (if empty)
 const DEFAULT_CHANNELS = [
     { name: "Fireship", id: "UCsBjURrPoezykLs9EqgamOA" },
@@ -1408,6 +1468,23 @@ function normalizeTopic(phrase) {
     return (phrase || "").trim().toLowerCase();
 }
 
+// Scoring markers appended to video.matchedTopics (see getScoreAndMatches) are
+// diagnostics, not topic labels. Every consumer that treats matchedTopics as
+// topics filters them through isTopicMatchLabel().
+const AUDIT_MATCH_MARKERS = new Set([
+    "all-caps", "punctuation", "viral-spam", "vintage", "liked-channel",
+    "user-liked", "user-disliked"
+]);
+
+/** True when a matchedTopics entry is a real topic label, not an audit marker. */
+function isTopicMatchLabel(label) {
+    if (typeof label !== "string") return false;
+    const k = normalizeTopic(label);
+    if (!k) return false;
+    if (k.startsWith("disliked:")) return false;
+    return !AUDIT_MATCH_MARKERS.has(k);
+}
+
 /** The words that actually give a topic its identity. */
 function topicSignature(phrase) {
     return normalizeTopic(phrase)
@@ -1458,11 +1535,7 @@ function findNearDuplicateTopic(phrase, opts) {
         if (incomingCluster && t.cluster && incomingCluster !== t.cluster) return;
         const bTokens = nearDupSignature(t.phrase);
         if (!bTokens.length) return;
-        const b = new Set(bTokens);
-        let inter = 0;
-        a.forEach(w => { if (b.has(w)) inter += 1; });
-        const union = a.size + b.size - inter;
-        const score = union ? inter / union : 0;
+        const score = jaccardSimilarity(a, new Set(bTokens));
         if (score >= NEAR_DUP_JACCARD && score > bestScore) { best = t; bestScore = score; }
     });
     return best;
@@ -1554,7 +1627,7 @@ function collectPositiveAnchorTokens(excludePhrase) {
         if (v.title && v.title !== "Liked Video (Synced)") addWords(v.title);
         if (v.discoveryTopic) addWords(v.discoveryTopic);
         (v.matchedTopics || []).forEach(t => {
-            if (typeof t === "string" && !t.startsWith("disliked:")) addWords(t);
+            if (isTopicMatchLabel(t)) addWords(t);
         });
     });
     const likeCounts = typeof buildTopicLikeCounts === "function" ? buildTopicLikeCounts() : {};
@@ -1563,7 +1636,7 @@ function collectPositiveAnchorTokens(excludePhrase) {
         if (st.v.title && st.v.title !== "Liked Video (Synced)") addWords(st.v.title);
         if (st.v.discoveryTopic) addWords(st.v.discoveryTopic);
         (st.v.matchedTopics || []).forEach(t => {
-            if (typeof t === "string" && !t.startsWith("disliked:")) addWords(t);
+            if (isTopicMatchLabel(t)) addWords(t);
         });
         (((state.minedVideos || {})[id] || {}).topics || []).forEach(addWords);
     });
@@ -2741,13 +2814,15 @@ function isTopicRetired(t, now) {
     return until > (now || Date.now());
 }
 
-/** Impression and play totals for a topic from the signal ledger. */
+/**
+ * Impression and play totals for a topic from the signal ledger.
+ * Delegates to topicSignalTotal() so both readers normalize the phrase key and
+ * sum across clients identically.
+ */
 function topicSignalTotals(phrase) {
-    const rec = (state.topicSignals || {})[phrase];
-    const per = rec && rec.c ? Object.values(rec.c) : [];
     return {
-        imp: per.reduce((s, x) => s + ((x && x.imp) || 0), 0),
-        plays: per.reduce((s, x) => s + ((x && x.play) || 0), 0)
+        imp: topicSignalTotal(phrase, "imp"),
+        plays: topicSignalTotal(phrase, "play")
     };
 }
 
@@ -3073,7 +3148,9 @@ function earnedTopicPhrases(now) {
         if (!st || st.r !== 5 || !st.v) return;
         const own = normalizeTopic(st.v.discoveryTopic || "");
         if (own) earned.add(own);
-        (st.v.matchedTopics || []).forEach(t => { const k = normalizeTopic(t); if (k) earned.add(k); });
+        (st.v.matchedTopics || []).forEach(t => {
+            if (isTopicMatchLabel(t)) earned.add(normalizeTopic(t));
+        });
     });
     (state.likedTopics || []).forEach(t => { const k = normalizeTopic(t); if (k) earned.add(k); });
     (state.topics || []).forEach(t => {
@@ -3630,16 +3707,7 @@ function _wgVideoMeta(videoId) {
     const v = (typeof findVideoById === "function" && findVideoById(videoId)) ||
         (state.likedVideos || []).find(x => x && x.id === videoId);
     if (!v) return { id: videoId };
-    return {
-        id: v.id,
-        title: v.title,
-        channelName: v.channelName,
-        channelId: v.channelId,
-        published: v.published,
-        thumbnailUrl: v.thumbnailUrl || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
-        duration: v.duration || 0,
-        viewCount: v.viewCount || 0
-    };
+    return _wgSlim(v);
 }
 
 // Reconcile the timestamped ratingStates log against the plain videoRatings map
@@ -6801,7 +6869,7 @@ function createVideoCard(video) {
     const userRating = state.videoRatings && state.videoRatings[video.id];
     
     // Publish date removed as requested
-    const topMatchedTopic = video.matchedTopics ? video.matchedTopics.find(t => t !== "all-caps" && t !== "punctuation" && !t.startsWith("disliked:") && t !== "vintage" && t !== "viral-spam") : null;
+    const topMatchedTopic = video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null;
     const categoryText = topMatchedTopic ? capitalizePhrase(topMatchedTopic) : "";
     
     // Format meta/views/date if available
@@ -6872,7 +6940,7 @@ function createVideoCard(video) {
         showPlaylistModal(video);
     });
 
-    const videoTopicForRating = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(t => t !== "all-caps" && t !== "punctuation" && !t.startsWith("disliked:")) : null) || "";
+    const videoTopicForRating = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
 
     wireCardRatingButtons(card, video, videoTopicForRating);
 
@@ -7013,7 +7081,7 @@ function wireCardActionMenu(card, video, isSubscribed) {
         // Close any existing dropdown
         document.querySelectorAll(".card-action-dropdown").forEach(d => d.remove());
         
-        const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(t => t !== "all-caps" && t !== "punctuation" && !t.startsWith("disliked:")) : null) || "";
+        const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
         const dropdown = document.createElement("div");
         dropdown.className = "card-action-dropdown";
         
@@ -7997,7 +8065,7 @@ function playVideo(video) {
                 (ch.name && videoChannelName && ch.name.toLowerCase() === videoChannelName.toLowerCase())
             )
         );
-        const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(t => t !== "all-caps" && t !== "punctuation" && !t.startsWith("disliked:")) : null) || "";
+        const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
         const currentRating = state.videoRatings[video.id];
 
         // pubDateStr removed
@@ -10078,9 +10146,7 @@ function channelGossipParts(profile, ctx) {
     const durations = (profile.durations || []).filter(d => Number.isFinite(d));
     let formatMismatch = 0;
     if (durations.length) {
-        const sorted = durations.slice().sort((a, b) => a - b);
-        const mid = Math.floor(sorted.length / 2);
-        const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        const median = medianOf(durations);
         const longShare = durations.filter(d => d > 600).length / durations.length;
         formatMismatch = (median > 480 || longShare > 0.6) ? 1 : 0;
     }
@@ -11118,8 +11184,7 @@ function buildTopicLikeCounts(now) {
         const v = st.v || {};
         if (v.discoveryTopic) labels.add(normalizeTopic(v.discoveryTopic));
         (v.matchedTopics || []).forEach(t => {
-            // The audit markers are not topics — isTopicLabel() owns that list.
-            if (typeof t === "string" && !t.startsWith("disliked:")) labels.add(normalizeTopic(t));
+            if (isTopicMatchLabel(t)) labels.add(normalizeTopic(t));
         });
         ((state.minedVideos || {})[id] || {}).topics?.forEach(t => labels.add(normalizeTopic(t)));
         let weight = 1;
@@ -11466,7 +11531,9 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
             if (id === excludeId || !st || st.r !== 5) return;
             const labels = new Set();
-            ((st.v && st.v.matchedTopics) || []).forEach(t => labels.add(normalizeTopic(t)));
+            ((st.v && st.v.matchedTopics) || []).forEach(t => {
+                if (isTopicMatchLabel(t)) labels.add(normalizeTopic(t));
+            });
             (((state.minedVideos || {})[id] || {}).topics || []).forEach(t => labels.add(normalizeTopic(t)));
             if (labels.has(phrase)) n += 1;
         });
@@ -11539,7 +11606,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
                     ? Math.min(16, (LIKE_MINE_BASE_WEIGHT[tier] || LIKE_MINE_BASE_WEIGHT.B) + 2 * Math.min(3, likeCounts[phrase] || 0))
                     : 6;
                 existing.weight = Math.max(existing.weight || 0, dupWeight);
-                existing.origin = "like-mined";
+                if (!EARNED_ORIGINS.includes(existing.origin)) existing.origin = "like-mined";
                 if (primary) {
                     existing.role = "core";
                     existing.bornRole = "core";
@@ -11574,9 +11641,10 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         } else if (existing.weight > 0) {
             if (existing.weight < weight) existing.weight = weight;
             // A like just got mined into this topic: that is core evidence, and
-            // it stops being a guess. A side mention never demotes an existing
-            // core topic.
-            existing.origin = "like-mined";
+            // it stops being a guess. Preserve an already-earned origin (hand /
+            // engaged) rather than downgrading it; a side mention never demotes
+            // an existing core topic.
+            if (!EARNED_ORIGINS.includes(existing.origin)) existing.origin = "like-mined";
             if (primary && !promotedDup) promoteTopicRole(storedPhrase, "like mined");
         }
         // Place newly mined PRIMARY topics at the FRONT of smartFeedTopicsQueue
@@ -12900,9 +12968,9 @@ function buildRecentShownVideoIds(now) {
     let lastTopTopic = "";
     for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
-        if (!r || !r.id) continue;
+        if (!r) continue;
         const age = now - (r.t || 0);
-        if (age >= 0 && age <= SHOWN_VIDEO_SUPPRESS_MS && !r.play && !r.like) {
+        if (r.id && age >= 0 && age <= SHOWN_VIDEO_SUPPRESS_MS && !r.play && !r.like) {
             ids.add(r.id);
         }
         if (age >= 0 && age <= RECENT_SLATE_HORIZON_MS && r.topic) {

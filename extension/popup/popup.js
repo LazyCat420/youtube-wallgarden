@@ -18,9 +18,27 @@ const SETTING_KEYS = [
     'filterComments', 'commentAuditMode'
 ];
 
-const TEXT_KEYS = [];
-
 const WG_DASHBOARD_URL = "http://10.0.0.16:8007";
+const LIKED_PLAYLIST_URL = 'https://www.youtube.com/playlist?list=LL';
+
+/** Fresh blocklist shape shared by every read-modify-write path. */
+function defaultBlocklist() {
+    return { channels: [], keywords: {}, rejectionLog: [] };
+}
+
+/**
+ * Coerce a stored blocklist into the shape the popup renders, preserving any
+ * extra fields from newer content-script versions.
+ */
+function normalizeBlocklist(raw) {
+    const bl = (raw && typeof raw === 'object') ? { ...raw } : {};
+    bl.channels = Array.isArray(bl.channels) ? bl.channels : [];
+    bl.keywords = (bl.keywords && typeof bl.keywords === 'object' && !Array.isArray(bl.keywords))
+        ? bl.keywords
+        : {};
+    bl.rejectionLog = Array.isArray(bl.rejectionLog) ? bl.rejectionLog : [];
+    return bl;
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     const saveBtn = document.getElementById('saveBtn');
@@ -41,7 +59,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // where YouTube renders the liked rows); otherwise open it and let the
     // content script's on-load auto-scrape do the work.
     const syncMusicLikesBtn = document.getElementById('syncMusicLikesBtn');
-    const LIKED_PLAYLIST_URL = 'https://www.youtube.com/playlist?list=LL';
     syncMusicLikesBtn.addEventListener('click', () => {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
             const tab = tabs && tabs[0];
@@ -67,8 +84,9 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     function renderSyncStatus(data) {
-        const appStateData = data.wg_app_state || {};
-        const pending = data.wg_pending_sync || [];
+        const safeData = data || {};
+        const appStateData = safeData.wg_app_state || {};
+        const pending = safeData.wg_pending_sync || [];
         const playlists = appStateData.playlists || [];
         const savedCount = (appStateData.savedVideoIds || []).length;
 
@@ -83,6 +101,15 @@ document.addEventListener('DOMContentLoaded', () => {
             : '✓ All synced';
     }
 
+    // Keep the dashboard stats live while the popup stays open (the background
+    // worker drains wg_pending_sync as events land).
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+        if (changes.wg_app_state || changes.wg_pending_sync) {
+            chrome.storage.local.get(['wg_app_state', 'wg_pending_sync'], renderSyncStatus);
+        }
+    });
+
     chrome.storage.local.get(['wg_app_state', 'wg_pending_sync'], renderSyncStatus);
 
     // Manual add channel
@@ -90,7 +117,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const name = addChannelInput.value.trim();
         if (!name) return;
         chrome.storage.local.get('blocklist', (data) => {
-            const bl = data.blocklist || { channels: [], keywords: {}, rejectionLog: [] };
+            const bl = normalizeBlocklist(data.blocklist);
             const lower = name.toLowerCase();
             if (!bl.channels.includes(lower)) {
                 bl.channels.push(lower);
@@ -112,14 +139,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Load existing settings
-    chrome.storage.local.get([...SETTING_KEYS, ...TEXT_KEYS, 'blocklist'], (data) => {
+    chrome.storage.local.get([...SETTING_KEYS, 'blocklist'], (data) => {
         SETTING_KEYS.forEach(key => {
             const el = document.getElementById(key);
             if (el && data[key] !== undefined) el.checked = data[key];
-        });
-        TEXT_KEYS.forEach(key => {
-            const el = document.getElementById(key);
-            if (el && data[key] !== undefined) el.value = data[key];
         });
 
         // Render blocklist
@@ -136,10 +159,6 @@ document.addEventListener('DOMContentLoaded', () => {
         SETTING_KEYS.forEach(key => {
             const el = document.getElementById(key);
             if (el) payload[key] = el.checked;
-        });
-        TEXT_KEYS.forEach(key => {
-            const el = document.getElementById(key);
-            if (el) payload[key] = el.value.trim();
         });
 
         chrome.storage.local.set(payload, () => {
@@ -169,9 +188,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // Clear all blocklist data
     clearBtn.addEventListener('click', () => {
         if (confirm('Clear all blocked channels and learned keywords? This cannot be undone.')) {
-            const emptyBlocklist = { channels: [], keywords: {}, rejectionLog: [] };
-            chrome.storage.local.set({ blocklist: emptyBlocklist }, () => {
-                renderBlocklist(emptyBlocklist);
+            const empty = defaultBlocklist();
+            chrome.storage.local.set({ blocklist: empty }, () => {
+                renderBlocklist(empty);
                 saveStatus.textContent = '✓ Blocklist cleared!';
                 setTimeout(() => { saveStatus.textContent = ''; }, 2000);
             });
@@ -238,25 +257,22 @@ function renderBlocklist(blocklist) {
     const listEl = document.getElementById('blockedChannelsList');
     const statChannels = document.getElementById('statChannels');
     const statKeywords = document.getElementById('statKeywords');
-
-    if (!blocklist || !blocklist.channels) {
-        blocklist = { channels: [], keywords: {}, rejectionLog: [] };
-    }
+    const bl = normalizeBlocklist(blocklist);
 
     // Update stats
-    statChannels.textContent = `${blocklist.channels.length} channels blocked`;
-    const kwCount = Object.keys(blocklist.keywords || {}).length;
+    statChannels.textContent = `${bl.channels.length} channels blocked`;
+    const kwCount = Object.keys(bl.keywords).length;
     statKeywords.textContent = `${kwCount} keywords tracked`;
 
     // Render channel list
     listEl.innerHTML = '';
 
-    if (blocklist.channels.length === 0) {
+    if (bl.channels.length === 0) {
         listEl.innerHTML = '<div class="empty-state">No channels blocked yet. Use YouTube\'s "Don\'t recommend channel" to start learning.</div>';
         return;
     }
 
-    blocklist.channels.forEach(channel => {
+    bl.channels.forEach(channel => {
         const item = document.createElement('div');
         item.className = 'blocked-item';
 
@@ -282,7 +298,7 @@ function renderBlocklist(blocklist) {
  */
 function removeChannel(channelName) {
     chrome.storage.local.get('blocklist', (data) => {
-        const bl = data.blocklist || { channels: [], keywords: {}, rejectionLog: [] };
+        const bl = normalizeBlocklist(data.blocklist);
         bl.channels = bl.channels.filter(c => c !== channelName);
         chrome.storage.local.set({ blocklist: bl }, () => {
             renderBlocklist(bl);

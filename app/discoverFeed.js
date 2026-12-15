@@ -9,16 +9,46 @@
  *   - window.WGTaxonomy  (optional): category labels/default queries/subs
  *   - window.WGEraWindow (optional): rangeFrom(range), matches(published, range)
  *   - app.js globals     (optional): createVideoCard, playVideo, escapeHTML
+ *
+ * Data model
+ * ----------
+ * Categories/subs come from WGTaxonomy (app/taxonomy.js: 11 categories, 5
+ * subs each, 123 curated 2+ word queries) or DEFAULT_CATEGORIES when that
+ * module is unavailable. A user topic is `{ phrase, addedAt }`, stored per
+ * category in `state.customTopics[categoryId]` and persisted as JSON under
+ * localStorage key `wg_discover_topics_v1` (max 25 per category, case-
+ * insensitive dedupe). `resetState()` clears memory only, never storage.
+ *
+ * Query slate + fetch + cache + merge
+ * -----------------------------------
+ * loadCategory() builds a slate with slateFor(): sub queries, then category
+ * default queries, then custom topics (case-insensitively deduped). With a
+ * limit it reserves up to `limit - 1` slots for custom topics so a saved topic
+ * is still fetched on reload. At most MAX_FETCHES_PER_SLATE queries run in
+ * parallel; each POSTs a collect body to /scraper/collect, maps scraper rows
+ * to video objects (published as epoch ms, discoveryTopic = query), and the
+ * results are merged incrementally into the grid as they land.
+ *
+ * fetchVideosForQuery() coalesces identical in-flight bodies and keeps a
+ * session-only response cache keyed by JSON.stringify(body) (120 s TTL, max
+ * 200 entries, oldest evicted). Failed/aborted/timeout requests reject and
+ * are never cached. `state.cache[categoryId]` holds the deduped video slate
+ * for a category (default cap DEFAULT_MERGE_MAX). Every displayed video is
+ * checked against `activeRange` via eraMatches() when a range is set.
  */
 (function (root) {
     "use strict";
 
     var CACHE_TTL_MS = 120000;
     var CACHE_MAX_ENTRIES = 200;
-    var STAMP_RE = /^\d{8}$/;
+    var COMPACT_STAMP_RE = /^\d{8}$/;
     var MAX_TOPICS_PER_CATEGORY = 25;
     var MAX_FETCHES_PER_SLATE = 3;
     var DEFAULT_MERGE_MAX = 24;
+    var COLLECT_LIMIT = 12;
+    var FETCH_TIMEOUT_MS = 30000;
+    var SKELETON_COUNT = 3;
+    var DEFAULT_CATEGORY_ID = "music-videos";
     var TOPICS_STORAGE_KEY = "wg_discover_topics_v1";
 
     /* Category chrome when WGTaxonomy is missing or unhelpful. Keep the ids
@@ -262,7 +292,7 @@
 
     function createState() {
         return {
-            selectedCategory: "music-videos",
+            selectedCategory: DEFAULT_CATEGORY_ID,
             selectedSub: null,
             customTopics: {},
             cache: {}
@@ -286,7 +316,10 @@
     }
 
     /* Read `{ [categoryId]: [{phrase, addedAt}] }`; any corruption degrades to
-       an empty topic map rather than throwing. */
+       an empty topic map rather than throwing. Surviving entries are trimmed,
+       deduped case-insensitively per category and capped at
+       MAX_TOPICS_PER_CATEGORY so hand-edited/legacy storage cannot inflate
+       state or the chip list. */
     function loadTopics(storage) {
         if (!storage || typeof storage.getItem !== "function") return {};
         var raw;
@@ -308,9 +341,15 @@
             var list = parsed[categoryId];
             if (!Array.isArray(list)) return;
             var clean = [];
+            var seen = Object.create(null);
             list.forEach(function (item) {
+                if (clean.length >= MAX_TOPICS_PER_CATEGORY) return;
                 var topic = normalizeTopic(item);
-                if (topic) clean.push(topic);
+                if (!topic) return;
+                var key = topic.phrase.toLowerCase();
+                if (seen[key]) return;
+                seen[key] = 1;
+                clean.push(topic);
             });
             if (clean.length) out[categoryId] = clean;
         });
@@ -442,14 +481,14 @@
         var body = {
             source: "youtube",
             query: String(query == null ? "" : query),
-            limit: 12,
+            limit: COLLECT_LIMIT,
             days_back: 0,
             require_transcript: false,
             sort: "relevance"
         };
         if (!range) return body;
         // The scraper only understands YYYYMMDD, so every bound is normalized
-        // (WGEraWindow.rangeFrom when loaded, compactStamp otherwise) and a
+        // (WGEraWindow.rangeFrom when loaded, toCompactStamp otherwise) and a
         // bound that does not normalize is dropped rather than sent raw.
         var bounds = eraRangeBounds(range);
         var era = eraWindow();
@@ -459,12 +498,12 @@
         }
         if (!normalized || typeof normalized !== "object") {
             normalized = {
-                after: bounds.after === null ? null : compactStamp(bounds.after),
-                before: bounds.before === null ? null : compactStamp(bounds.before)
+                after: bounds.after === null ? null : toCompactStamp(bounds.after),
+                before: bounds.before === null ? null : toCompactStamp(bounds.before)
             };
         }
-        if (STAMP_RE.test(normalized.after)) body.published_after = normalized.after;
-        if (STAMP_RE.test(normalized.before)) body.published_before = normalized.before;
+        if (COMPACT_STAMP_RE.test(normalized.after)) body.published_after = normalized.after;
+        if (COMPACT_STAMP_RE.test(normalized.before)) body.published_before = normalized.before;
         return body;
     }
 
@@ -618,7 +657,7 @@
         if (!grid) return;
         var d = doc();
         if (!d) return;
-        for (var i = 0; i < 3; i += 1) {
+        for (var i = 0; i < SKELETON_COUNT; i += 1) {
             var bone = makeNode("div", "discover-skeleton");
             if (!bone) break;
             bone.setAttribute && bone.setAttribute("aria-hidden", "true");
@@ -726,7 +765,7 @@
         if (controller && typeof setTimeout === "function") {
             timer = setTimeout(function () {
                 try { controller.abort(); } catch (e) { /* already settled */ }
-            }, 30000);
+            }, FETCH_TIMEOUT_MS);
         }
         try {
             var options = {
@@ -789,13 +828,16 @@
         return promise;
     }
 
-    function compactStamp(value) {
-        if (typeof value === "string" && /^\d{8}$/.test(value)) return value;
+    function pad2(n) {
+        return n < 10 ? "0" + n : String(n);
+    }
+
+    function toCompactStamp(value) {
+        if (typeof value === "string" && COMPACT_STAMP_RE.test(value)) return value;
         var time = typeof value === "number" ? value : Date.parse(value);
         if (!isFinite(time)) return null;
         var date = new Date(time);
-        var pad = function (n) { return n < 10 ? "0" + n : String(n); };
-        return String(date.getUTCFullYear()) + pad(date.getUTCMonth() + 1) + pad(date.getUTCDate());
+        return String(date.getUTCFullYear()) + pad2(date.getUTCMonth() + 1) + pad2(date.getUTCDate());
     }
 
     function eraMatches(video, range) {
@@ -806,10 +848,10 @@
         }
         var bounds = eraRangeBounds(range);
         if (bounds.after === null && bounds.before === null) return true;
-        var stamp = compactStamp(video ? video.published : null);
+        var stamp = toCompactStamp(video ? video.published : null);
         if (!stamp) return true;
-        var after = compactStamp(bounds.after);
-        var before = compactStamp(bounds.before);
+        var after = toCompactStamp(bounds.after);
+        var before = toCompactStamp(bounds.before);
         if (after && stamp < after) return false;
         if (before && stamp > before) return false;
         return true;
@@ -823,14 +865,11 @@
         var host = elById("discover-cat-rail");
         if (!host) return;
         clearNode(host);
-        var d = doc();
-        if (!d) return;
         categoryList().forEach(function (category) {
             var tile = makeNode("button", "discover-cat-tile");
             if (!tile) return;
             tile.type = "button";
             if (category.id === state.selectedCategory) {
-                tile.classList && tile.classList.add("active");
                 tile.className = "discover-cat-tile active";
             }
             if (tile.setAttribute) tile.setAttribute("data-cat", category.id);
@@ -843,12 +882,10 @@
         var host = elById("discover-sub-chips");
         if (!host) return;
         clearNode(host);
-        var d = doc();
         var category = findCategory(state.selectedCategory);
         var subs = category && Array.isArray(category.subs) ? category.subs : [];
         if (!subs.length) { setHidden(host, true); return; }
         setHidden(host, false);
-        if (!d) return;
         var all = makeNode("button", "discover-chip");
         if (!all) return;
         all.type = "button";
@@ -871,8 +908,6 @@
         var host = elById("discover-custom-chips");
         if (!host) return;
         clearNode(host);
-        var d = doc();
-        if (!d) return;
         var list = state.customTopics && Array.isArray(state.customTopics[state.selectedCategory])
             ? state.customTopics[state.selectedCategory]
             : [];
@@ -935,8 +970,10 @@
        incrementally as each response lands (no full-grid rebuild). */
     function loadCategory(categoryId, subId, opts) {
         var options = opts || {};
+        var categoryChanged = Boolean(categoryId) && categoryId !== state.selectedCategory;
         if (categoryId) state.selectedCategory = categoryId;
         if (subId !== undefined) state.selectedSub = subId ? subId : null;
+        else if (categoryChanged) state.selectedSub = null;
         var catId = state.selectedCategory;
         var grid = elById("discover-grid");
         var seq = ++loadSeq;
@@ -974,7 +1011,7 @@
                     fresh.push(video);
                 });
                 if (fresh.length && grid) appendVideos(grid, fresh, false);
-                collected = dedupeVideos(collected, videos || []);
+                fresh.forEach(function (video) { collected.push(video); });
                 mergeIntoSlate(state, catId, videos || []);
                 return fresh;
             }).catch(function () {
@@ -1003,7 +1040,7 @@
         empty: "Type a topic first.",
         "too-short": "Topics need at least two characters.",
         duplicate: "That topic is already in this category.",
-        limit: "This category is full (25 topics).",
+        limit: "This category is full (" + MAX_TOPICS_PER_CATEGORY + " topics).",
         "no-category": "Pick a category first.",
         "no-state": "Discover is not ready yet."
     };

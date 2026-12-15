@@ -57,16 +57,22 @@ def _get_collection():
 
 
 def _as_int(value, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _as_float(value, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(out):
         return default
     return max(0.0, min(1.0, out))
 
@@ -77,7 +83,7 @@ def _as_score(value):
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(out):
         return None
@@ -106,8 +112,13 @@ def _clean_evidence(value) -> dict:
         if key == "exempt":
             if isinstance(item, bool):
                 out[key] = item
-        elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
-            out[key] = float(item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            try:
+                numeric = float(item)
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(numeric):
+                out[key] = numeric
     return out
 
 
@@ -161,7 +172,9 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
     """Upsert candidate rows into the Wallgarden feed ledger.
 
     Returns {"received", "stored", "dropped"} — instrumentation must never
-    break the feed, so malformed rows are dropped rather than raising.
+    break the feed, so malformed rows are dropped rather than raising. Rows
+    past `MAX_ROWS_PER_REQUEST` are also counted in `dropped`, keeping
+    `stored + dropped == received`.
     """
     from pymongo import UpdateOne
 
@@ -169,7 +182,7 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
         rows = []
     received_at = now or datetime.now(timezone.utc)
     ops: list[UpdateOne] = []
-    dropped = 0
+    dropped = max(0, len(rows) - MAX_ROWS_PER_REQUEST)
     for row in rows[:MAX_ROWS_PER_REQUEST]:
         doc = normalize_row(row, received_at=received_at)
         if doc is None:

@@ -2,6 +2,32 @@
 // subcategories and the concrete YouTube search phrases each sub stands for.
 // Classic script, no build step. Pure data plus pure lookups; no DOM access and
 // no top-level side effects, so node:vm can boot it bare (test/taxonomy.test.mjs).
+//
+// Representation (version 1):
+//   WG_TAXONOMY.categories -> [{ id, label, icon, blurb, queries, subs }]
+//   category.queries is a live getter over WGTaxonomy.categoryQueries(id):
+//     the deduped, declaration-ordered union of every sub's queries.
+//   category.subs -> [{ id, label, queries: [string, ...] }]
+// Each sub query is a concrete YouTube search phrase (>= 2 words; enforced by
+// WGTaxonomy.validate()). DiscoverFeed turns a query slate into /scraper/collect
+// requests and passes query text as video.discoveryTopic.
+//
+// Inventory at version 1 (11 categories, 55 subcategories, 123 queries; every
+// category has exactly 5 subs and every sub has 2-3 queries):
+//   music-videos  Music        (5 subs, 14 queries)
+//   sports        Sports       (5 subs, 10 queries)
+//   video-games   Video Games  (5 subs, 10 queries)
+//   science       Science      (5 subs, 13 queries)
+//   stock-market  Stock Market (5 subs, 12 queries)
+//   cannabis      Cannabis     (5 subs, 11 queries)
+//   film-and-tv   Film & TV    (5 subs, 10 queries)
+//   history       History      (5 subs, 10 queries)
+//   technology    Technology   (5 subs, 13 queries)
+//   food          Food         (5 subs, 10 queries)
+//   education     Education    (5 subs, 10 queries)
+// Sub ids are unique per category (e.g. "news" and "science" appear under
+// different categories); category ids are globally unique. To add a category
+// or topic, extend the array below and keep validate() green.
 
 var WG_TAXONOMY = {
   version: 1,
@@ -164,7 +190,9 @@ var WG_TAXONOMY = {
 };
 
 // Pure lookup/validation API over WG_TAXONOMY. Every method tolerates unknown
-// ids by returning an empty value rather than throwing.
+// ids by returning an empty value rather than throwing. Reads WG_TAXONOMY.data
+// only; callers must not mutate returned category/sub objects (queriesFor
+// returns a copy, categoryQueries/defaultSlate return fresh arrays).
 var WGTaxonomy = {
   data: WG_TAXONOMY,
 

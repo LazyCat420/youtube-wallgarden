@@ -7,6 +7,8 @@ re-pushes. Optional engagement-decay and view-attribution metadata
 with small helpers to stay low-complexity and omit absent keys on legacy rows.
 """
 
+import math
+
 
 def _as_epoch_ms(value):
     """Coerce a stored/pushed epoch to a non-negative int; garbage reads as 0."""
@@ -14,25 +16,52 @@ def _as_epoch_ms(value):
         return 0
     try:
         return max(0, int(value or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
+def _is_finite_number(value):
+    """True for finite int/float (bool excluded); huge ints stay valid."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and (not isinstance(value, float) or math.isfinite(value))
+    )
+
+
 def _merge_max_dict(base, incoming):
-    """Numeric high-water max per key, skipping non-numeric values."""
-    out = dict(base or {})
-    for key, val in (incoming or {}).items():
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            out[key] = max(out.get(key, 0) or 0, val)
+    """Numeric high-water max per key, skipping non-numeric/non-finite values."""
+    base = base if isinstance(base, dict) else {}
+    incoming = incoming if isinstance(incoming, dict) else {}
+    out = {
+        key: val
+        for key, val in base.items()
+        if not (isinstance(val, (int, float)) and not isinstance(val, bool) and not _is_finite_number(val))
+    }
+    for key, val in incoming.items():
+        if _is_finite_number(val):
+            cur = out.get(key)
+            if not _is_finite_number(cur):
+                cur = 0
+            out[key] = max(cur, val)
     return out
 
 
 def _merge_client_counters(cur_clients, rec_clients):
     """Merge per-client `{clientId: {kind: count}}` maps by per-key max."""
-    merged = dict(cur_clients or {})
-    for cid, per in (rec_clients or {}).items():
+    cur_clients = cur_clients if isinstance(cur_clients, dict) else {}
+    rec_clients = rec_clients if isinstance(rec_clients, dict) else {}
+    merged = {}
+    for cid, per in cur_clients.items():
         if isinstance(per, dict):
-            merged[cid] = _merge_max_dict(merged.get(cid), per)
+            clean = _merge_max_dict(per, {})
+            if clean:
+                merged[cid] = clean
+    for cid, per in rec_clients.items():
+        if isinstance(per, dict):
+            clean = _merge_max_dict(merged.get(cid), per)
+            if clean:
+                merged[cid] = clean
     return merged
 
 
@@ -78,22 +107,41 @@ def _merge_view_meta(cur, rec, entry):
 
 
 def _drop_pre_reset(records, reset_at):
-    """Drop stored topic signal entries stamped before `reset_at`."""
-    out = dict(records) if isinstance(records, dict) else {}
-    if not reset_at:
-        return out
+    """Drop malformed entries and stored entries stamped before `reset_at`."""
+    out = records if isinstance(records, dict) else {}
     return {
         topic: rec
         for topic, rec in out.items()
-        if isinstance(rec, dict) and _as_epoch_ms(rec.get("t")) >= reset_at
+        if isinstance(rec, dict)
+        and (not reset_at or _as_epoch_ms(rec.get("t")) >= reset_at)
+    }
+
+
+def _sanitize_signal_record(record):
+    """Copy a stored record, coercing t and dropping non-finite counters."""
+    return {
+        **record,
+        "t": _as_epoch_ms(record.get("t")),
+        "c": _merge_client_counters(record.get("c"), {}),
+        "f": _merge_max_dict(record.get("f"), {}),
     }
 
 
 def _merge_topic_signals(base, incoming, reset_at=0):
-    """Per-CLIENT high-water merge of topic interest counters and decay metadata."""
+    """Per-CLIENT high-water merge of topic interest counters and decay metadata.
+
+    `reset_at` is the document's monotonic topic-purge epoch: records stamped
+    before it are dropped from both base and incoming, so a stale browser
+    cannot resurrect purged counters. Incoming records are field-validated
+    because they originate in browser JSON.
+    """
     epoch = _as_epoch_ms(reset_at)
-    out = _drop_pre_reset(base, epoch)
-    for topic, rec in (incoming or {}).items():
+    out = {
+        topic: _sanitize_signal_record(rec)
+        for topic, rec in _drop_pre_reset(base, epoch).items()
+    }
+    incoming = incoming if isinstance(incoming, dict) else {}
+    for topic, rec in incoming.items():
         if not isinstance(rec, dict):
             continue
         if epoch and _as_epoch_ms(rec.get("t")) < epoch:
@@ -102,7 +150,7 @@ def _merge_topic_signals(base, incoming, reset_at=0):
         if not isinstance(cur, dict):
             cur = {"t": 0, "c": {}, "f": {}}
         entry = {
-            "t": max(cur.get("t", 0) or 0, rec.get("t", 0) or 0),
+            "t": max(_as_epoch_ms(cur.get("t")), _as_epoch_ms(rec.get("t"))),
             "c": _merge_client_counters(cur.get("c"), rec.get("c")),
             "f": _merge_max_dict(cur.get("f"), rec.get("f")),
         }

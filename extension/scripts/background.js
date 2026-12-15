@@ -13,6 +13,31 @@
 // Both 1 and 2 can run for the same event; that's safe because the server
 // merge is per-video last-write-wins — applying the same decision twice is a
 // no-op.
+//
+// End-to-end sync flow (extension <-> dashboard <-> server):
+//
+//   YouTube tab (content.js)
+//     --chrome.runtime.sendMessage{type:'WALLGARDEN_SYNC', data:event}-->
+//   background.js
+//     |-- queuePendingEvent(event): localStorage-equivalent chrome.storage
+//     |   key wg_pending_sync, so MV3 worker termination cannot lose it.
+//     |-- postEventToServer(event): PUT {apiBase}/sync/global
+//     |   { fields: buildSyncFields(event) } — durable for closed dashboards.
+//     +-- relayToOpenTabs(event): sendMessage{type:'WG_EXT_SYNC', data:event}
+//         to every dashboard tab, where wallgarden-bridge.js re-posts it as
+//         window.postMessage -> app.js handleExtensionSyncEvent() (live UI).
+//
+// Reverse channel (dashboard state for the on-page Save picker/badges):
+//
+//   app.js broadcastAppState() -> window.postMessage{type:'WG_APP_STATE'}
+//     -> wallgarden-bridge.js -> chrome.runtime.sendMessage{WG_APP_STATE}
+//     -> background cache -> chrome.storage.local.wg_app_state -> content.js
+//     appState (listener on chrome.storage.onChanged refreshes button badges).
+//
+// Server sync field shapes live in buildSyncFields(); the server merge is
+// per-video timestamped (ratings r=5/-5/0 with t, queue p=1/0, watched t,
+// avoided {t,reason}, blocked_channels keyed like app.js blockedChannelKey).
+// The event action names are shared with app.js handleExtensionSyncEvent().
 
 const WG_APP_URL_PREFIXES = [
     "http://10.0.0.16",
@@ -45,6 +70,17 @@ async function updateBadge() {
     chrome.action.setBadgeBackgroundColor({ color: "#2e7d46" });
 }
 
+// Serialize read-modify-write cycles on wg_pending_sync. Two sync messages can
+// arrive back-to-back; without this lock both read the same old list and the
+// second write silently drops the first event.
+let _pendingWriteChain = Promise.resolve();
+
+function withPendingLock(task) {
+    const run = _pendingWriteChain.then(task, task);
+    _pendingWriteChain = run.then(() => {}, () => {});
+    return run;
+}
+
 /**
  * Park an event in storage BEFORE we try to send it.
  *
@@ -55,12 +91,14 @@ async function updateBadge() {
  * the job. Superseding entries for the same video+action keeps the queue tight.
  */
 async function queuePendingEvent(event) {
-    const data = await chrome.storage.local.get([PENDING_KEY]);
-    const pending = (data[PENDING_KEY] || []).filter(
-        e => !(e.videoId && e.videoId === event.videoId && e.action === event.action)
-    );
-    pending.push(event);
-    await chrome.storage.local.set({ [PENDING_KEY]: pending.slice(-MAX_PENDING) });
+    return withPendingLock(async () => {
+        const data = await chrome.storage.local.get([PENDING_KEY]);
+        const pending = (data[PENDING_KEY] || []).filter(
+            e => !(e.videoId && e.videoId === event.videoId && e.action === event.action)
+        );
+        pending.push(event);
+        await chrome.storage.local.set({ [PENDING_KEY]: pending.slice(-MAX_PENDING) });
+    });
 }
 
 /** Minimal video metadata so the dashboard can render a synced item it has never seen. */
@@ -211,23 +249,37 @@ async function flushPendingToServer() {
             const pending = data[PENDING_KEY] || [];
             if (pending.length === 0) continue;
 
-            const remaining = [];
+            const delivered = new Set();
+            let failed = 0;
             for (const ev of pending) {
                 try {
                     await postEventToServer(ev);
+                    delivered.add(JSON.stringify(ev));
                 } catch (e) {
-                    remaining.push(ev);  // stays queued for the retry alarm
+                    failed++;  // stays queued for the retry alarm
                 }
             }
-            await chrome.storage.local.set({ [PENDING_KEY]: remaining });
+
+            // Re-read under the queue lock before writing: new events may have
+            // been queued while the network calls were in flight. Drop only the
+            // entries we actually delivered this pass.
+            const remaining = await withPendingLock(async () => {
+                const latest = (await chrome.storage.local.get([PENDING_KEY]))[PENDING_KEY] || [];
+                const keep = latest.filter(ev => !delivered.has(JSON.stringify(ev)));
+                await chrome.storage.local.set({ [PENDING_KEY]: keep });
+                return keep;
+            });
             updateBadge();
-            if (remaining.length < pending.length) {
-                console.log(`[Background] Synced ${pending.length - remaining.length} event(s) to server`);
+            const synced = pending.length - failed;
+            if (synced > 0) {
+                console.log(`[Background] Synced ${synced} event(s) to server`);
             }
-            if (remaining.length) {
+            if (failed > 0) {
                 console.warn(`[Background] ${remaining.length} event(s) still queued — will retry`);
                 break;  // server is down; wait for the alarm rather than spinning
             }
+            // If a concurrent queue write left fresh events behind, drain them.
+            if (remaining.length > 0) _flushAgain = true;
         } while (_flushAgain);
     } finally {
         _flushing = false;
@@ -257,6 +309,7 @@ updateBadge();
 flushPendingToServer();
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message !== 'object') return;
     if (message.type === 'WALLGARDEN_SYNC') {
         const event = { ...message.data, syncedAt: Date.now() };
         console.log("[Background] Sync event:", event);

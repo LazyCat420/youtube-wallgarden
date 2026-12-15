@@ -180,4 +180,28 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
     console.log("✅ rangeFrom accepts YYYYMMDD, dashed, ISO instants and epochs");
 }
 
+// 11. Gregorian leap-year rules (incl. low years) for month lengths/stamps.
+{
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "2000-02-29" }).after, "20000229", "2000 is divisible by 400");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "1900-02-29" }).after, null, "1900 is not a leap year");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "2100-02-29" }).after, null, "2100 is not a leap year");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "2024-02-29" }).after, "20240229");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "0000-02-29" }).after, "00000229",
+        "year 0 is divisible by 400; compact stamp is zero-padded to 8 digits");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "0001-02-29" }).after, null, "year 1 is not a leap year");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "0012-02-29" }).after, "00120229", "low leap year is zero-padded");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "0099-02-29" }).after, null, "year 99 is not a leap year");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "0400-02-29" }).after, "04000229");
+    assert.strictEqual(WGEraWindow.rangeFrom({ after: "0401-02-29" }).after, null);
+
+    // parse() keeps the >=1800 policy and uses the same leap/month-end rules.
+    assert.strictEqual(WGEraWindow.parse("before:0000", NOW).before, null, "years below 1800 stay rejected by tokens");
+    assert.strictEqual(WGEraWindow.parse("before:1800-02-29", NOW).before, null, "1800 is not a leap year");
+    assert.strictEqual(WGEraWindow.parse("before:1800-02", NOW).before, "18000228");
+    assert.strictEqual(WGEraWindow.parse("before:2000-02", NOW).before, "20000229");
+    assert.strictEqual(WGEraWindow.parse("before:1900-02", NOW).before, "19000228");
+    assert.strictEqual(WGEraWindow.parse("before:2024-02", NOW).before, "20240229");
+    console.log("✅ Gregorian leap-year/month-end rules and low-year compact stamps");
+}
+
 console.log("\nAll Era Window tests passed.");

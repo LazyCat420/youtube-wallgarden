@@ -1,15 +1,44 @@
 // ============================================================
-//  WALLGARDEN: Bridge Script (Extension -> App context)
+//  WALLGARDEN: Bridge Script (Extension <-> App page context)
 // ============================================================
+// Content scripts do not share window.message with the page. This script is
+// injected on dashboard origins (see manifest.json) and bridges both ways:
+//   background WG_EXT_SYNC  -> window.postMessage{WG_EXT_SYNC} -> app.js
+//                              handleExtensionSyncEvent()
+//   app.js broadcastAppState -> window.postMessage{WG_APP_STATE} -> background
+//                              WG_APP_STATE -> chrome.storage.local.wg_app_state
+//
+// On load it also asks the background worker for any events queued while the
+// dashboard was closed (WALLGARDEN_APP_READY) and replays them to the page.
 
-// Listen directly to incoming messages from background service worker
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+function isExtensionContextAlive() {
+    return typeof chrome !== 'undefined' &&
+        !!(chrome.runtime && chrome.runtime.id) &&
+        typeof chrome.runtime.sendMessage === 'function';
+}
+
+/** Send a message to the background worker, ignoring context-invalidated races. */
+function sendToBackground(message, onResponse) {
+    if (!isExtensionContextAlive()) return;
+    try {
+        chrome.runtime.sendMessage(message, (response) => {
+            if (chrome.runtime.lastError) return; // worker asleep or context invalidated
+            if (onResponse) onResponse(response);
+        });
+    } catch (e) {
+        // Context invalidated mid-call after an extension reload.
+    }
+}
+
+function postSyncToPage(eventData) {
+    window.postMessage({ type: 'WG_EXT_SYNC', data: eventData }, "*");
+}
+
+// Listen directly to incoming messages from background service worker.
+chrome.runtime.onMessage.addListener((message) => {
     if (message && message.type === 'WG_EXT_SYNC') {
         console.log("[Wallgarden Bridge] Forwarding sync event to page:", message.data);
-        window.postMessage({
-            type: 'WG_EXT_SYNC',
-            data: message.data
-        }, "*");
+        postSyncToPage(message.data);
     }
 });
 
@@ -18,41 +47,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // can be cached for the YouTube content script.
 window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || event.data.type !== 'WG_APP_STATE') return;
-    try {
-        if (typeof chrome !== 'undefined' && chrome.runtime?.id && typeof chrome.runtime.sendMessage === 'function') {
-            chrome.runtime.sendMessage({ type: 'WG_APP_STATE', data: event.data.data }, () => {
-                const err = typeof chrome !== 'undefined' && chrome.runtime?.lastError;
-                if (err) { /* Background worker asleep or context invalidated */ }
-            });
-        }
-    } catch (e) {
-        // Silently swallow context invalidation exceptions on extension reload
-    }
+    sendToBackground({ type: 'WG_APP_STATE', data: event.data.data });
 });
 
 // On app load, pull any sync events that were queued while the app was closed.
 // Wait past window load so the app's message listener (deferred script) exists.
-function flushPendingSyncEvents() {
-    try {
-        if (typeof chrome !== 'undefined' && chrome.runtime?.id && typeof chrome.runtime.sendMessage === 'function') {
-            chrome.runtime.sendMessage({ type: 'WALLGARDEN_APP_READY' }, (resp) => {
-                const err = typeof chrome !== 'undefined' && chrome.runtime?.lastError;
-                if (err) return;
-                const pending = (resp && resp.pending) || [];
-                if (pending.length === 0) return;
-                console.log(`[Wallgarden Bridge] Replaying ${pending.length} queued sync events`);
-                pending.forEach(ev => {
-                    window.postMessage({ type: 'WG_EXT_SYNC', data: ev }, "*");
-                });
-            });
-        }
-    } catch (e) {
-        // Silently swallow context invalidation exceptions on extension reload
-    }
+function replayPendingSyncEvents() {
+    sendToBackground({ type: 'WALLGARDEN_APP_READY' }, (resp) => {
+        const pending = (resp && resp.pending) || [];
+        if (pending.length === 0) return;
+        console.log(`[Wallgarden Bridge] Replaying ${pending.length} queued sync events`);
+        pending.forEach(postSyncToPage);
+    });
 }
 
 if (document.readyState === 'complete') {
-    setTimeout(flushPendingSyncEvents, 1500);
+    setTimeout(replayPendingSyncEvents, 1500);
 } else {
-    window.addEventListener('load', () => setTimeout(flushPendingSyncEvents, 1500));
+    window.addEventListener('load', () => setTimeout(replayPendingSyncEvents, 1500));
 }

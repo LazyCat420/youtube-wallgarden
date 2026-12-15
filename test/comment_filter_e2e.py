@@ -3,7 +3,7 @@
 Proves the parts the unit test can't: DOM scraping, CSS hiding, the audit bar,
 and the "Not spam" undo path.
 """
-import json, pathlib, sys
+import pathlib, sys
 from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

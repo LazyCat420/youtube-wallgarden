@@ -11,6 +11,51 @@ const TYPE_COLORS = {
     default: "#7E877C"         /* sage-gray */
 };
 
+// Fixed-offset type clustering regions (fractions of the canvas cluster space).
+const TYPE_CLUSTER_OFFSETS = {
+    "Topic":          { x: -0.2, y: -0.15 },   // Upper-left
+    "Channel":        { x:  0.25, y: -0.1 },   // Upper-right
+    "ContentPattern": { x:  0.0, y:  0.25 },   // Bottom center
+};
+const TYPE_CLUSTER_SPACING = 600;
+
+const NODE_SPRING_DURATION_MS = 600;
+const EDGE_ANIM_DURATION_MS = 400;
+
+function computeNodeActivation(weight) {
+    return weight > 0 ? Math.min(weight, 20) / 20 : 0;
+}
+
+function computeNodeRadius(weight, degreeCount) {
+    const activation = computeNodeActivation(weight);
+    return Math.max(5, 6 + (activation * 16) + Math.min(degreeCount, 10) * 0.8);
+}
+
+function buildDegreeMap(nodes, edges) {
+    const degreeMap = {};
+    nodes.forEach(node => { degreeMap[node.id] = 0; });
+    edges.forEach(edge => {
+        if (degreeMap[edge.source] !== undefined) degreeMap[edge.source]++;
+        if (degreeMap[edge.target] !== undefined) degreeMap[edge.target]++;
+    });
+    return degreeMap;
+}
+
+function createPhysicsNode(node, degreeCount, x, y, addedAt) {
+    const activation = computeNodeActivation(node.weight);
+    return {
+        ...node,
+        x,
+        y,
+        vx: 0,
+        vy: 0,
+        radius: computeNodeRadius(node.weight, degreeCount),
+        _degree: degreeCount,
+        activation,
+        _addedAt: addedAt
+    };
+}
+
 function drawRoundedRect(ctx, x, y, width, height, radius) {
     ctx.beginPath();
     ctx.moveTo(x + radius, y);
@@ -25,12 +70,7 @@ function initLayout(nodes, edges, width, height) {
     const centerX = width / 2;
     const centerY = height / 2;
 
-    const degreeMap = {};
-    nodes.forEach(node => { degreeMap[node.id] = 0; });
-    edges.forEach(edge => {
-        if (degreeMap[edge.source] !== undefined) degreeMap[edge.source]++;
-        if (degreeMap[edge.target] !== undefined) degreeMap[edge.target]++;
-    });
+    const degreeMap = buildDegreeMap(nodes, edges);
 
     const typeGroups = {};
     nodes.forEach(node => {
@@ -54,20 +94,13 @@ function initLayout(nodes, edges, width, height) {
         const groupCenterX = centerX + clusterRadius * Math.cos(angle);
         const groupCenterY = centerY + clusterRadius * Math.sin(angle);
         const degreeCount = degreeMap[node.id] || 0;
-        
-        let act = node.weight > 0 ? Math.min(node.weight, 20) / 20 : 0;
 
-        return {
-            ...node,
-            x: groupCenterX + (Math.random() - 0.5) * jitterAmount,
-            y: groupCenterY + (Math.random() - 0.5) * jitterAmount,
-            vx: 0,
-            vy: 0,
-            radius: Math.max(5, 6 + (act * 16) + Math.min(degreeCount, 10) * 0.8),
-            _degree: degreeCount,
-            activation: act,
-            _addedAt: node.createdAt || Date.now()
-        };
+        return createPhysicsNode(
+            node, degreeCount,
+            groupCenterX + (Math.random() - 0.5) * jitterAmount,
+            groupCenterY + (Math.random() - 0.5) * jitterAmount,
+            node.createdAt || Date.now()
+        );
     });
 }
 
@@ -111,11 +144,17 @@ function physicsTick(nodes, edges, nodeMapById, alpha) {
         typeCentroids[nodeType].y /= typeCounts[nodeType];
     }
 
+    // Repulsion + overlap resolving share one O(n²) pair sweep (the old code
+    // walked the same pairs twice). Positions only change after this loop.
     if (nodeCount <= 500) {
         for (let i = 0; i < nodeCount; i++) {
             for (let j = i + 1; j < nodeCount; j++) {
-                const deltaX = nodes[j].x - nodes[i].x;
-                const deltaY = nodes[j].y - nodes[i].y;
+                const nodeA = nodes[i];
+                const nodeB = nodes[j];
+
+                // Coulomb-like repulsion
+                const deltaX = nodeB.x - nodeA.x;
+                const deltaY = nodeB.y - nodeA.y;
                 let distanceSquared = deltaX * deltaX + deltaY * deltaY;
                 if (distanceSquared < 1) distanceSquared = 1;
                 const distance = Math.sqrt(distanceSquared);
@@ -123,25 +162,14 @@ function physicsTick(nodes, edges, nodeMapById, alpha) {
                 force = Math.min(force, 50);
                 const forceX = (deltaX / distance) * force;
                 const forceY = (deltaY / distance) * force;
-                nodes[i].vx -= forceX;
-                nodes[i].vy -= forceY;
-                nodes[j].vx += forceX;
-                nodes[j].vy += forceY;
-            }
-        }
-    }
+                nodeA.vx -= forceX;
+                nodeA.vy -= forceY;
+                nodeB.vx += forceX;
+                nodeB.vy += forceY;
 
-    if (nodeCount <= 500) {
-        for (let i = 0; i < nodeCount; i++) {
-            for (let j = i + 1; j < nodeCount; j++) {
-                const nodeA = nodes[i];
-                const nodeB = nodes[j];
-                const deltaX = nodeB.x - nodeA.x;
-                const deltaY = nodeB.y - nodeA.y;
-                const distanceSquared = deltaX * deltaX + deltaY * deltaY;
+                // Hard-sphere overlap push
                 const minDist = nodeA.radius + nodeB.radius + 15;
                 if (distanceSquared < minDist * minDist) {
-                    const distance = Math.sqrt(distanceSquared) || 1;
                     const overlap = minDist - distance;
                     const pushX = (deltaX / distance) * overlap * 0.4 * alpha;
                     const pushY = (deltaY / distance) * overlap * 0.4 * alpha;
@@ -198,19 +226,13 @@ function physicsTick(nodes, edges, nodeMapById, alpha) {
     });
 
     // ── Fixed-offset type clustering ──
-    // Gives each node type a gentle pull toward a fixed region of the canvas.
-    // This breaks the initial sunflower spiral symmetry so types separate visually.
-    const TYPE_CLUSTER_OFFSETS = {
-        "Topic":          { x: -0.2, y: -0.15 },   // Upper-left
-        "Channel":        { x:  0.25, y: -0.1 },    // Upper-right
-        "ContentPattern": { x:  0.0, y:  0.25 },    // Bottom center
-    };
+    // Pulls each node type toward its fixed region so types separate visually.
     nodes.forEach(node => {
         if (node._dragging) return;
         const offset = TYPE_CLUSTER_OFFSETS[node.type];
         if (!offset) return;
-        const targetX = centerOfMassX + offset.x * 600;
-        const targetY = centerOfMassY + offset.y * 600;
+        const targetX = centerOfMassX + offset.x * TYPE_CLUSTER_SPACING;
+        const targetY = centerOfMassY + offset.y * TYPE_CLUSTER_SPACING;
         node.vx += (targetX - node.x) * clusterOffsetGravity * alpha;
         node.vy += (targetY - node.y) * clusterOffsetGravity * alpha;
     });
@@ -284,6 +306,8 @@ class OntologyGraphCanvas {
     
     destroy() {
         if (this.animationFrameId !== null) cancelAnimationFrame(this.animationFrameId);
+        this.animationFrameId = null;
+        this.renderRequested = false;
         if (this.ro) this.ro.disconnect();
         this.canvas.removeEventListener('mousedown', this.handleMouseDown);
         this.canvas.removeEventListener('mousemove', this.handleMouseMove);
@@ -297,8 +321,11 @@ class OntologyGraphCanvas {
         this.canvas.width = this.container.clientWidth || 800;
         this.canvas.height = this.container.clientHeight || 600;
         if (this.nodes.length === 0) {
-            this.transform.offsetX = this.canvas.width / 2;
-            this.transform.offsetY = this.canvas.height / 2;
+            this.transform = {
+                scale: 1,
+                offsetX: this.canvas.width / 2,
+                offsetY: this.canvas.height / 2
+            };
         }
         this.requestRender();
     }
@@ -307,6 +334,24 @@ class OntologyGraphCanvas {
         const canvasWidth = this.canvas.width;
         const canvasHeight = this.canvas.height;
         
+        if (nodesData.length === 0) {
+            // Preserve a valid transform for the empty graph; without this the
+            // min/max recenter math produces NaN offsets and the next update
+            // never draws.
+            this.nodes = [];
+            this.edges = [];
+            this.nodeMapById = {};
+            const hadSelection = !!this.selectedNodeId;
+            this.selectedNodeId = null;
+            this.hoveredNodeId = null;
+            this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+            if (hadSelection && this.onNodeSelected) this.onNodeSelected(null);
+            this.transform = { scale: 1, offsetX: canvasWidth / 2, offsetY: canvasHeight / 2 };
+            this.alpha = 0;
+            this.requestRender();
+            return;
+        }
+
         const newLayoutNodes = initLayout(nodesData, edgesData, canvasWidth, canvasHeight);
         this.nodes = newLayoutNodes;
         this.edges = edgesData.map(e => ({
@@ -348,76 +393,79 @@ class OntologyGraphCanvas {
     }
     
     updateData(nodesData, edgesData) {
-        // Find new nodes
+        const incomingById = new Map(nodesData.map(n => [n.id, n]));
+        const incomingIds = new Set(incomingById.keys());
         const existingIds = new Set(this.nodes.map(n => n.id));
         const newNodes = nodesData.filter(n => !existingIds.has(n.id));
-        
-        const degreeMap = {};
-        nodesData.forEach(n => { degreeMap[n.id] = 0; });
-        edgesData.forEach(e => {
-            if (degreeMap[e.source] !== undefined) degreeMap[e.source]++;
-            if (degreeMap[e.target] !== undefined) degreeMap[e.target]++;
-        });
-        
+        const degreeMap = buildDegreeMap(nodesData, edgesData);
+        const defaultCenter = this.screenToWorld(this.canvas.width / 2, this.canvas.height / 2);
+
         newNodes.forEach(node => {
-            let startX = this.canvas.width / 2;
-            let startY = this.canvas.height / 2;
-            const connectedEdge = edgesData.find(e => e.source === node.id || e.target === node.id);
+            let startX = defaultCenter.x;
+            let startY = defaultCenter.y;
+            const connectedEdge = edgesData.find(e =>
+                (e.source === node.id && incomingIds.has(e.target)) ||
+                (e.target === node.id && incomingIds.has(e.source)));
             if (connectedEdge) {
                 const neighborId = connectedEdge.source === node.id ? connectedEdge.target : connectedEdge.source;
-                const neighborNode = this.nodes.find(en => en.id === neighborId);
+                const neighborNode = this.nodeMapById[neighborId];
                 if (neighborNode) {
                     startX = neighborNode.x + (Math.random() - 0.5) * 60;
                     startY = neighborNode.y + (Math.random() - 0.5) * 60;
                 }
             }
-            
-            const degreeCount = degreeMap[node.id] || 0;
-            let act = node.weight > 0 ? Math.min(node.weight, 20) / 20 : 0;
-            const physicsNode = {
-                ...node,
-                x: startX,
-                y: startY,
-                vx: 0,
-                vy: 0,
-                radius: Math.max(5, 6 + (act * 16) + Math.min(degreeCount, 10) * 0.8),
-                _degree: degreeCount,
-                activation: act,
-                _addedAt: Date.now()
-            };
+
+            const physicsNode = createPhysicsNode(
+                node, degreeMap[node.id] || 0, startX, startY, Date.now());
             this.nodes.push(physicsNode);
             this.nodeMapById[physicsNode.id] = physicsNode;
         });
-        
-        // Remove old nodes
-        const incomingIds = new Set(nodesData.map(n => n.id));
+
+        // Remove old nodes and clear stale interaction references
         this.nodes = this.nodes.filter(n => incomingIds.has(n.id));
-        
-        // Update existing nodes properties
-        this.nodes.forEach(pn => {
-            const incomingNode = nodesData.find(n => n.id === pn.id);
-            if (incomingNode) {
-                pn.weight = incomingNode.weight;
-                pn.activation = incomingNode.weight > 0 ? Math.min(incomingNode.weight, 20) / 20 : 0;
-                pn._degree = degreeMap[pn.id] || 0;
-                pn.radius = Math.max(5, 6 + (pn.activation * 16) + Math.min(pn._degree, 10) * 0.8);
-            }
+        if (this.selectedNodeId && !incomingIds.has(this.selectedNodeId)) {
+            this.selectedNodeId = null;
+            if (this.onNodeSelected) this.onNodeSelected(null);
+        }
+        if (this.hoveredNodeId && !incomingIds.has(this.hoveredNodeId)) {
+            this.hoveredNodeId = null;
+        }
+        if (this.dragState.nodeId && !incomingIds.has(this.dragState.nodeId)) {
+            this.dragState = { dragging: false, nodeId: null, isPan: false, panStartX: 0, panStartY: 0 };
+        }
+
+        // Update existing nodes without resetting physics position/velocity
+        this.nodes.forEach(physicsNode => {
+            const incomingNode = incomingById.get(physicsNode.id);
+            if (!incomingNode) return;
+            physicsNode.label = incomingNode.label;
+            physicsNode.type = incomingNode.type;
+            physicsNode.weight = incomingNode.weight;
+            physicsNode.hitCount = incomingNode.hitCount;
+            physicsNode.lastSeen = incomingNode.lastSeen;
+            physicsNode.activation = computeNodeActivation(incomingNode.weight);
+            physicsNode._degree = degreeMap[physicsNode.id] || 0;
+            physicsNode.radius = computeNodeRadius(physicsNode.weight, physicsNode._degree);
         });
-        
-        this.edges = edgesData.map(e => ({
-            ...e,
-            _addedAt: e.createdAt || Date.now()
-        }));
-        
+
+        const previousEdgeAddedAt = new Map(this.edges.map(e => [e.id, e._addedAt]));
+        this.edges = edgesData.map(e => {
+            const previous = previousEdgeAddedAt.get(e.id);
+            return {
+                ...e,
+                _addedAt: previous !== undefined ? previous : (e.createdAt || Date.now())
+            };
+        });
+
         this.nodeMapById = {};
         this.nodes.forEach(n => this.nodeMapById[n.id] = n);
-        
+
         if (newNodes.length > 0) {
             this.alpha = Math.max(this.alpha, 0.5);
         } else {
             this.alpha = Math.max(this.alpha, 0.1);
         }
-        
+
         this.requestRender();
     }
     
@@ -564,8 +612,7 @@ class OntologyGraphCanvas {
             }
         }
         
-        const edgeNow = Date.now();
-        const EDGE_ANIM_DURATION = 400;
+        const frameNow = Date.now();
         
         this.edges.forEach(edge => {
             const sourceNode = this.nodeMapById[edge.source];
@@ -588,9 +635,9 @@ class OntologyGraphCanvas {
             let edgeProgress = 1.0;
             let edgeAlpha = 1.0;
             if (edge._addedAt) {
-                const elapsed = edgeNow - edge._addedAt;
-                if (elapsed < EDGE_ANIM_DURATION) {
-                    edgeProgress = elapsed / EDGE_ANIM_DURATION;
+                const elapsed = frameNow - edge._addedAt;
+                if (elapsed < EDGE_ANIM_DURATION_MS) {
+                    edgeProgress = elapsed / EDGE_ANIM_DURATION_MS;
                     edgeAlpha = edgeProgress;
                 }
             }
@@ -622,8 +669,7 @@ class OntologyGraphCanvas {
             this.ctx.globalAlpha = 1.0;
         });
         
-        const now = Date.now();
-        const SPRING_DURATION = 600;
+        const now = frameNow;
         
         this.nodes.forEach(node => {
             const nodeType = node.type || 'default';
@@ -636,8 +682,8 @@ class OntologyGraphCanvas {
             let nodeAlpha = 1.0;
             if (node._addedAt) {
                 const elapsed = now - node._addedAt;
-                if (elapsed < SPRING_DURATION) {
-                    const progressRatio = elapsed / SPRING_DURATION;
+                if (elapsed < NODE_SPRING_DURATION_MS) {
+                    const progressRatio = elapsed / NODE_SPRING_DURATION_MS;
                     const springValue = 1 - Math.exp(-6 * progressRatio) * Math.cos(8 * progressRatio);
                     computedRadius = baseRadius * Math.max(0, springValue);
                     nodeAlpha = Math.min(1, progressRatio * 2);
@@ -729,8 +775,8 @@ class OntologyGraphCanvas {
         this.ctx.restore();
         
         // Schedule next frame only if needed
-        const hasAnimatingNodes = this.nodes.some(node => node._addedAt && (now - node._addedAt < 600));
-        const hasAnimatingEdges = this.edges.some(edge => edge._addedAt && (now - edge._addedAt < 400));
+        const hasAnimatingNodes = this.nodes.some(node => node._addedAt && (now - node._addedAt < NODE_SPRING_DURATION_MS));
+        const hasAnimatingEdges = this.edges.some(edge => edge._addedAt && (now - edge._addedAt < EDGE_ANIM_DURATION_MS));
         const hasPulseNodes = this.nodes.some(node => (node.activation || 0) > 0.5);
         const isInteracting = this.dragState.dragging || this.dragState.isPan;
         

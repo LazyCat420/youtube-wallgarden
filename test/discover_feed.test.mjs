@@ -246,6 +246,14 @@ assert.deepEqual(
     const throwing = { getItem: () => { throw new Error("denied"); } };
     eq(WG.loadTopics(throwing), {});
     eq(WG.loadTopics(null), {});
+
+    const messyList = [{ phrase: "Twin", addedAt: 1 }, { phrase: " twin ", addedAt: 2 }];
+    for (let i = 0; i < 30; i += 1) messyList.push({ phrase: "topic " + i, addedAt: i + 3 });
+    const messy = { getItem: () => JSON.stringify({ news: messyList }) };
+    const cleaned = WG.loadTopics(messy);
+    assert.equal(cleaned.news.length, 25, "stored topics are capped at the per-category limit");
+    assert.equal(cleaned.news[0].phrase, "Twin", "first spelling wins");
+    assert.equal(cleaned.news[1].phrase, "topic 0", "case-insensitive duplicate is dropped");
 }
 
 /* --- addCustomTopic fetches immediately and caches the mapped videos --- */
@@ -451,6 +459,42 @@ assert.deepEqual(
     WG.resetState();
     assert.equal(replacement.listenerCount("click"), 0);
     store.clear();
+}
+
+/* --- switching category clears a stale sub selection --- */
+{
+    WG.resetState();
+    fetchImpl = defaultFetch;
+    await WG.loadCategory("music-videos", "live-sessions");
+    assert.equal(WG.currentSub(), "live-sessions");
+    await WG.loadCategory("gaming");
+    assert.equal(WG.currentCategory(), "gaming");
+    assert.equal(WG.currentSub(), null, "sub id from the previous category is not kept");
+    await WG.loadCategory("gaming", "speedruns");
+    await WG.loadCategory("gaming");
+    assert.equal(WG.currentSub(), "speedruns", "same-category reload keeps the selected sub");
+    WG.resetState();
+}
+
+/* --- loadCategory resolves only the era-matched videos it displayed --- */
+{
+    WG.resetState();
+    fetchImpl = defaultFetch;
+    ctx.WGEraWindow = {
+        matches(published, range) {
+            const stamp = typeof published === "number"
+                ? new Date(published).toISOString().slice(0, 10).replace(/-/g, "")
+                : "";
+            if (!stamp) return false;
+            if (range && range.after && stamp < range.after) return false;
+            if (range && range.before && stamp > range.before) return false;
+            return true;
+        }
+    };
+    const displayed = await WG.setEraRange({ after: "20260115" });
+    eq(displayed.map((v) => v.id), ["v2"], "v1 is outside the era window and not in the result");
+    delete ctx.WGEraWindow;
+    WG.resetState();
 }
 
 /* --- accessors --- */

@@ -106,7 +106,6 @@ with sync_playwright() as p:
     check("collapsed header shows a count badge", badge.count() == 1)
     check("count badge reads 7/7", badge.inner_text() == "7/7", badge.inner_text() if badge.count() else "")
 
-    pg.screenshot(path="/tmp/claude-1000/-home-lazycat-github-projects-sun/d20a88b5-dd25-431b-a045-8d6b34d67bc1/scratchpad/popup.png")
     b.close()
 
 for ok, name, detail in results:

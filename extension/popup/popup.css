@@ -405,38 +405,6 @@ h1 {
     color: var(--danger-bright);
 }
 
-.input-group {
-    display: flex;
-    flex-direction: column;
-    margin-top: 8px;
-}
-
-.input-group label {
-    font-size: 10px;
-    font-weight: 600;
-    margin-bottom: 4px;
-    color: var(--text-tertiary);
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-}
-
-.input-group input[type="text"] {
-    background: var(--bg-base);
-    border: 1px solid var(--border);
-    color: var(--text-primary);
-    padding: 7px 8px;
-    border-radius: var(--radius);
-    font-size: 12px;
-    font-family: 'Consolas', 'Courier New', monospace;
-    transition: border-color 0.2s;
-}
-
-.input-group input[type="text"]:focus {
-    outline: none;
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px var(--accent-subtle);
-}
-
 button#saveBtn {
     background: var(--accent);
     color: var(--accent-contrast);

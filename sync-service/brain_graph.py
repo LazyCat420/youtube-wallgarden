@@ -17,6 +17,59 @@ Provides:
 3. Algorithmic Grounding (`ground_topics_algorithmically`):
    Replaces LLM `/wallgarden/judge-topics` with a deterministic < 5ms scorer over
    scraped YouTube result titles, channel diversity, views, and spam markers.
+
+Topic representation and ranking pipeline
+-----------------------------------------
+* A **topic** is a normalized phrase: lowercase, whitespace collapsed
+  (`normalize_phrase`). Its matching tokens are alphanumeric/hyphenated words
+  longer than 2 chars minus `STOPWORDS` (`tokenize_topic`).
+* Topic labels come from three server-visible sources:
+  - liked/disliked video metadata on `ratings[vid].v`: `discoveryTopic`,
+    `matchedTopics` (entries prefixed `disliked:` are ignored);
+  - LLM mined labels in `mined[vid].topics`;
+  - per-browser counters in `topicSignals[topic] = {t, c:{clientId:{imp,open,play}},
+    f:{...}, lastPlayAt?, lastEngagedAt?, impSinceEngage?, view?, viewAt?}`.
+  `resetAt` (epoch ms) voids any topicSignals record with `t < resetAt`; likes
+  and mined topics survive resets.
+* **Positive corpus** (`collect_positive_corpus`): labels from fresh likes
+  (weight = 0.5^(age/LIKE_HALF_LIFE_MS)), legacy likes count as weight 1; plus
+  signal topics with plays > 0 or opens >= 2 weighted `plays + 0.35*opens`, plus
+  explicit `extra_positive_phrases` (weight >= 1). Tokens from likes younger
+  than 0.25 weight are protected anchors; older likes still add topic weight but
+  do not protect tokens.
+* **Facet rejection** (`extract_discriminating_facets`): burning a phrase splits
+  it into protected tokens present in the positive corpus and unprotected tokens.
+  Every unprotected token is rejected if there is a protected anchor or it has
+  a curated `FACET_ASSOCIATION_GRAPH` cluster; aliases containing protected
+  tokens are spared. `is_rejected_by_facets` matches facets/aliases on word
+  boundaries; deleted facets are ignored.
+* **Association graph** (`rank_brain_topics`): nodes are non-rejected normalized
+  topics (likes, dislikes, signals, graph endpoints). Edges are:
+  - co-occurrence on a like: weight = decayed like weight for every pair of
+    labels mined on that video;
+  - token overlap: `0.35 / sqrt(len(members))` between each pair of topics
+    sharing a non-stopword token, only for tokens appearing in 2..25 topics.
+* **PPR**: restart probability alpha = 0.25 for 15 power iterations. The
+  personalization vector is normalized like seed weight (a like contributes
+  `2 * decayed_weight` per topic); with no seed weight it falls back to a
+  uniform distribution over all topics. Dangling nodes (no positive edges)
+  retain `(1-alpha)` of their mass rather than teleporting it.
+* **Ranking**: each topic's Beta-Bernoulli posterior is
+  `alpha = 1 + 2*likes + 1.2*plays + 0.5*opens`,
+  `beta = 1 + 0.15*unengaged_imp + 3*dislikes` where
+  `unengaged_imp = max(0, imp - play - open)`. `deterministic=True` uses the
+  posterior mean; otherwise a Thompson sample is drawn. The combined score is
+  `0.55 * sample + 0.45 * min(1, ppr * 15)` (rounding: score 4dp, ppr 5dp).
+  Roles: `core` when likes >= 0.5 or plays >= 2, `explore` when imp == 0,
+  otherwise `adjacent`. Topics with likes < 0.5, impressions >=
+  `FRONTIER_MAX_IMPRESSIONS` and zero plays/opens are hard-skipped.
+* **Explore frontier**: among ranked (non-skipped) topics, those with
+  `imp < FRONTIER_MAX_IMPRESSIONS`, positive PPR and likes < 0.5; ordered by
+  `(-ppr, impressions, topic)` and capped at `EXPLORE_FRONTIER_LIMIT` (15).
+  Recommendations are ordered by `(-score, topic)` and truncated to `n`.
+* **Signals merge** lives in `signal_merge._merge_topic_signals`: per-client
+  counters high-water max, `f` max, engagement metadata monotonic/LWW, never
+  summed, so repeated 1.5 s pushes are idempotent.
 """
 
 from __future__ import annotations
@@ -31,9 +84,24 @@ LIKE_HALF_LIFE_MS = 30 * 86400 * 1000
 
 # Frontier membership threshold: a topic with fewer impressions than this is
 # still "low impressions" (unproven) and stays eligible for exploration as
-# long as PPR carries it. Mirrors the client's OUTCOME_IGNORED_MIN_IMPRESSIONS
-# so the server retires a topic exactly when the client starts ignoring it.
+# long as PPR carries it. Also equals the client's
+# OUTCOME_IGNORED_MIN_IMPRESSIONS: at/above this impression count with no
+# plays/opens and weak likes, the server retires the topic exactly when the
+# client starts ignoring it.
 FRONTIER_MAX_IMPRESSIONS = 8
+EXPLORE_FRONTIER_LIMIT = 15
+PPR_RESTART_ALPHA = 0.25
+PPR_ITERATIONS = 15
+
+
+def _as_int(value, default: int = 0) -> int:
+    """Coerce browser/stored JSON to int, falling back to `default`."""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 STOPWORDS = {
     "the", "a", "an", "of", "and", "for", "in", "on", "to", "with", "at", "by",
@@ -78,7 +146,9 @@ SPAM_TITLE_RE = re.compile(
 
 
 def normalize_phrase(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    return re.sub(r"\s+", " ", text.strip().lower())
 
 
 def tokenize_topic(phrase: str) -> list[str]:
@@ -87,12 +157,60 @@ def tokenize_topic(phrase: str) -> list[str]:
     return tokens
 
 
+def _video_topic_labels(
+    rec: dict,
+    mined_entry: dict | None,
+    rejected_facets: dict | None = None,
+) -> list[str]:
+    """Return normalized, de-duplicated topic labels for one rated video.
+
+    Shared by corpus collection and ranking so both derive identical labels
+    from `ratings[vid].v` (`discoveryTopic`, `matchedTopics`) and
+    `mined[vid].topics`. `disliked:` matchedTopics are negative feedback, not
+    positive topic labels, so they are dropped here. Rejected facets are
+    filtered only when `rejected_facets` is supplied.
+    """
+    if not isinstance(rec, dict):
+        return []
+    v = rec.get("v") if isinstance(rec.get("v"), dict) else {}
+    raw_labels: list[str] = []
+    if isinstance(v.get("discoveryTopic"), str):
+        raw_labels.append(v["discoveryTopic"])
+    matched = v.get("matchedTopics")
+    if isinstance(matched, list):
+        raw_labels.extend(
+            mt for mt in matched if isinstance(mt, str) and not mt.startswith("disliked:")
+        )
+    if isinstance(mined_entry, dict):
+        mined_topics = mined_entry.get("topics")
+        if isinstance(mined_topics, list):
+            raw_labels.extend(mt for mt in mined_topics if isinstance(mt, str))
+
+    labels: list[str] = []
+    seen: set[str] = set()
+    for raw_label in raw_labels:
+        label = normalize_phrase(raw_label)
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        if rejected_facets and is_rejected_by_facets(label, rejected_facets):
+            continue
+        labels.append(label)
+    return labels
+
+
 def _decayed_like_weight(ts_ms: float | int | None, now_ms: float) -> float:
-    if not ts_ms or not isinstance(ts_ms, (int, float)):
+    if not ts_ms or not isinstance(ts_ms, (int, float)) or isinstance(ts_ms, bool):
+        return 1.0
+    if isinstance(ts_ms, float) and not math.isfinite(ts_ms):
         return 1.0
     if ts_ms <= 1e11:
         return 1.0
-    age_ms = max(0.0, now_ms - float(ts_ms))
+    try:
+        ts_float = float(ts_ms)
+    except OverflowError:
+        return 1.0
+    age_ms = max(0.0, now_ms - ts_float)
     return math.pow(0.5, age_ms / LIKE_HALF_LIFE_MS)
 
 
@@ -104,17 +222,36 @@ def _live_topic_signals(doc: dict | None) -> dict:
     feed ranking or the positive corpus. Ratings/mined are NOT filtered here —
     they carry the likes that survive a reset.
     """
-    signals = (doc or {}).get("topicSignals") or {}
+    if not isinstance(doc, dict):
+        return {}
+    signals = doc.get("topicSignals") or {}
     if not isinstance(signals, dict):
         return {}
-    reset_at = max(0, _as_int((doc or {}).get("resetAt"), 0))
+    reset_at = max(0, _as_int(doc.get("resetAt"), 0))
     if not reset_at:
-        return signals
+        return {
+            topic: rec for topic, rec in signals.items() if isinstance(rec, dict)
+        }
     return {
         topic: rec
         for topic, rec in signals.items()
         if isinstance(rec, dict) and _as_int(rec.get("t"), 0) >= reset_at
     }
+
+
+def _signal_counts(record: dict) -> tuple[int, int, int]:
+    """Return summed `(imp, play, open)` counters from one topicSignals record."""
+    if not isinstance(record, dict):
+        return 0, 0, 0
+    c_map = record.get("c") if isinstance(record.get("c"), dict) else {}
+    imp = play = opens = 0
+    for per_client in c_map.values():
+        if not isinstance(per_client, dict):
+            continue
+        imp += _as_int(per_client.get("imp"))
+        play += _as_int(per_client.get("play"))
+        opens += _as_int(per_client.get("open"))
+    return imp, play, opens
 
 
 def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None = None, now_ms: float | None = None) -> tuple[ dict[str, float], set[str] ]:
@@ -124,44 +261,37 @@ def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None 
     topic_weights: dict[str, float] = defaultdict(float)
     pos_tokens: set[str] = set()
 
-    ratings = (doc or {}).get("ratings") or {}
-    mined = (doc or {}).get("mined") or {}
+    doc = doc if isinstance(doc, dict) else {}
+    ratings = doc.get("ratings") if isinstance(doc.get("ratings"), dict) else {}
+    mined = doc.get("mined") if isinstance(doc.get("mined"), dict) else {}
     signals = _live_topic_signals(doc)
 
     for vid, rec in ratings.items():
         if not isinstance(rec, dict) or rec.get("r") != 5:
             continue
         w = _decayed_like_weight(rec.get("t"), now)
-        v = rec.get("v") or {}
-        labels = set()
-        if v.get("discoveryTopic"):
-            labels.add(normalize_phrase(v["discoveryTopic"]))
-        for mt in v.get("matchedTopics") or []:
-            if isinstance(mt, str) and not mt.startswith("disliked:"):
-                labels.add(normalize_phrase(mt))
-        for mt in (mined.get(vid) or {}).get("topics") or []:
-            if isinstance(mt, str):
-                labels.add(normalize_phrase(mt))
-        for lb in labels:
-            if lb:
-                topic_weights[lb] += w
-                if w >= 0.25:
-                    pos_tokens.update(tokenize_topic(lb))
+        v = rec.get("v") if isinstance(rec.get("v"), dict) else {}
+        labels = _video_topic_labels(rec, mined.get(vid))
+        for label in labels:
+            topic_weights[label] += w
+            if w >= 0.25:
+                pos_tokens.update(tokenize_topic(label))
         if w >= 0.25 and isinstance(v.get("title"), str) and v["title"] != "Liked Video (Synced)":
             pos_tokens.update(tokenize_topic(v["title"]))
 
     for topic, srec in signals.items():
-        if not isinstance(srec, dict):
-            continue
-        c_map = srec.get("c") or {}
-        plays = sum((per.get("play", 0) or 0) for per in c_map.values() if isinstance(per, dict))
-        opens = sum((per.get("open", 0) or 0) for per in c_map.values() if isinstance(per, dict))
+        _, plays, opens = _signal_counts(srec)
         if plays > 0 or opens >= 2:
             norm_t = normalize_phrase(topic)
-            topic_weights[norm_t] += plays * 1.0 + opens * 0.35
-            pos_tokens.update(tokenize_topic(norm_t))
+            if norm_t:
+                topic_weights[norm_t] += plays * 1.0 + opens * 0.35
+                pos_tokens.update(tokenize_topic(norm_t))
 
-    for p in extra_positive_phrases or []:
+    if isinstance(extra_positive_phrases, str):
+        extra_positive_phrases = [extra_positive_phrases]
+    elif not isinstance(extra_positive_phrases, (list, tuple)):
+        extra_positive_phrases = []
+    for p in extra_positive_phrases:
         norm_p = normalize_phrase(p)
         if norm_p:
             topic_weights[norm_p] = max(topic_weights[norm_p], 1.0)
@@ -236,9 +366,13 @@ def is_rejected_by_facets(text: str, rejected_facets: dict | None) -> str | None
     for facet, rec in rejected_facets.items():
         if not isinstance(rec, dict) or rec.get("deleted"):
             continue
-        aliases = rec.get("aliases") or [facet]
+        aliases = rec.get("aliases")
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        elif not isinstance(aliases, list) or not aliases:
+            aliases = [facet]
         for al in aliases:
-            al_norm = normalize_phrase(str(al))
+            al_norm = normalize_phrase(al)
             if not al_norm:
                 continue
             pattern = r"(?:^|[^a-z0-9])" + re.escape(al_norm) + r"(?:$|[^a-z0-9])"
@@ -249,14 +383,27 @@ def is_rejected_by_facets(text: str, rejected_facets: dict | None) -> str | None
 
 def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deterministic: bool = False) -> dict:
     """Build the co-like / signal association graph from `doc`, run Personalized
-    PageRank (PPR) with restart alpha=0.25, and combine with Beta-Bernoulli
-    Thompson sampling to rank candidate topics and surface an exploration frontier.
-    """
+    PageRank (PPR, restart alpha=0.25, 15 iterations), and combine with
+    Beta-Bernoulli Thompson sampling to rank candidate topics and surface an
+    exploration frontier. See the module docstring for the full pipeline."""
     now = now_ms if now_ms is not None else time.time() * 1000.0
-    ratings = (doc or {}).get("ratings") or {}
-    mined = (doc or {}).get("mined") or {}
-    signals = _live_topic_signals(doc)
-    rejected_facets = (doc or {}).get("rejectedFacets") or {}
+    doc = doc if isinstance(doc, dict) else {}
+    ratings = doc.get("ratings") if isinstance(doc.get("ratings"), dict) else {}
+    mined = doc.get("mined") if isinstance(doc.get("mined"), dict) else {}
+    rejected_facets = doc.get("rejectedFacets")
+    rejected_facets = rejected_facets if isinstance(rejected_facets, dict) else {}
+
+    # Signal topic keys are untrusted strings; normalize them once so graph
+    # nodes and counter lookups agree with like-derived topic labels.
+    raw_signals = _live_topic_signals(doc)
+    signals: dict[str, dict] = {}
+    for raw_topic, rec in raw_signals.items():
+        topic = normalize_phrase(raw_topic)
+        if not topic:
+            continue
+        existing = signals.get(topic)
+        if existing is None or _as_int(rec.get("t")) >= _as_int(existing.get("t")):
+            signals[topic] = rec
 
     adj: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     seed_weights: dict[str, float] = defaultdict(float)
@@ -266,24 +413,14 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     for vid, rec in ratings.items():
         if not isinstance(rec, dict):
             continue
-        r = rec.get("r", 0)
-        if r not in (5, -5):
+        rating = rec.get("r", 0)
+        if rating not in (5, -5):
             continue
-        v = rec.get("v") or {}
-        topics = []
-        if v.get("discoveryTopic"):
-            topics.append(normalize_phrase(v["discoveryTopic"]))
-        for mt in v.get("matchedTopics") or []:
-            if isinstance(mt, str) and not mt.startswith("disliked:"):
-                topics.append(normalize_phrase(mt))
-        for mt in (mined.get(vid) or {}).get("topics") or []:
-            if isinstance(mt, str):
-                topics.append(normalize_phrase(mt))
-        topics = [t for t in dict.fromkeys(topics) if t and not is_rejected_by_facets(t, rejected_facets)]
+        topics = _video_topic_labels(rec, mined.get(vid), rejected_facets)
         if not topics:
             continue
 
-        if r == 5:
+        if rating == 5:
             w = _decayed_like_weight(rec.get("t"), now)
             for t in topics:
                 topic_likes[t] += w
@@ -293,16 +430,17 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
                     a, b = topics[i], topics[j]
                     adj[a][b] += w
                     adj[b][a] += w
-        elif r == -5:
+        elif rating == -5:
             for t in topics:
                 topic_dislikes[t] += 1.0
 
-    all_topics = set(seed_weights.keys()) | set(signals.keys()) | set(adj.keys())
+    all_topics = set(seed_weights) | set(signals) | set(adj)
     all_topics = {
         normalize_phrase(t)
         for t in all_topics
         if t and not is_rejected_by_facets(t, rejected_facets)
     }
+    all_topics.discard("")
 
     # Add token-overlap edges between topics sharing distinctive tokens so
     # multi-hop Personalized PageRank bridges related niches.
@@ -310,7 +448,7 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     for t in all_topics:
         for tok in tokenize_topic(t):
             by_token[tok].append(t)
-    for tok, members in by_token.items():
+    for members in by_token.values():
         if 2 <= len(members) <= 25:
             edge_w = 0.35 / math.sqrt(len(members))
             for i in range(len(members)):
@@ -319,8 +457,8 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
                     adj[a][b] += edge_w
                     adj[b][a] += edge_w
 
-    # Personalized PageRank (15 power iterations, restart alpha = 0.25)
-    alpha = 0.25
+    # Personalized PageRank: p0 seeds from decayed like weight, falling back
+    # to uniform when nothing is liked. Dangling nodes keep (1-alpha) mass.
     total_seed = sum(max(0.0, v) for v in seed_weights.values())
     if total_seed <= 0 and all_topics:
         p0 = {t: 1.0 / len(all_topics) for t in all_topics}
@@ -328,18 +466,15 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
         p0 = {t: max(0.0, seed_weights.get(t, 0.0)) / max(1e-9, total_seed) for t in all_topics}
 
     ppr = dict(p0)
-    for _ in range(15):
-        nxt = {t: alpha * p0.get(t, 0.0) for t in all_topics}
+    for _ in range(PPR_ITERATIONS):
+        nxt = {t: PPR_RESTART_ALPHA * p0.get(t, 0.0) for t in all_topics}
         for u in all_topics:
             nbrs = adj.get(u)
-            if not nbrs:
-                nxt[u] += (1.0 - alpha) * ppr.get(u, 0.0)
-                continue
-            out_w = sum(w for nb, w in nbrs.items() if nb in all_topics and w > 0)
+            out_w = sum(w for nb, w in nbrs.items() if nb in all_topics and w > 0) if nbrs else 0
             if out_w <= 0:
-                nxt[u] += (1.0 - alpha) * ppr.get(u, 0.0)
+                nxt[u] += (1.0 - PPR_RESTART_ALPHA) * ppr.get(u, 0.0)
                 continue
-            share = (1.0 - alpha) * ppr.get(u, 0.0) / out_w
+            share = (1.0 - PPR_RESTART_ALPHA) * ppr.get(u, 0.0) / out_w
             for nb, w in nbrs.items():
                 if nb in all_topics and w > 0:
                     nxt[nb] = nxt.get(nb, 0.0) + share * w
@@ -350,16 +485,18 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     explore_frontier = []
 
     for t in sorted(all_topics):
-        srec = signals.get(t) if isinstance(signals.get(t), dict) else {}
-        c_map = (srec or {}).get("c") or {}
-        imp = sum((per.get("imp", 0) or 0) for per in c_map.values() if isinstance(per, dict))
-        play = sum((per.get("play", 0) or 0) for per in c_map.values() if isinstance(per, dict))
-        open_c = sum((per.get("open", 0) or 0) for per in c_map.values() if isinstance(per, dict))
+        srec = signals.get(t) or {}
+        imp, play, open_c = _signal_counts(srec)
         likes = topic_likes.get(t, 0.0)
         dislikes = topic_dislikes.get(t, 0.0)
 
-        # Skip topics that are IGNORED (8+ impressions, 0 plays/opens, decayed likes < 0.5)
-        if likes < 0.5 and imp >= 8 and play == 0 and open_c == 0:
+        # Hard-skip IGNORED topics: enough impressions, no engagement, weak likes.
+        if (
+            likes < 0.5
+            and imp >= FRONTIER_MAX_IMPRESSIONS
+            and play == 0
+            and open_c == 0
+        ):
             continue
 
         unengaged_imp = max(0, imp - play - open_c)
@@ -384,8 +521,8 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
         ranked.append(item)
         # Frontier = "low impressions AND high PPR" (plan §4.5), not `imp == 0`:
         # a topic shown a few times but never engaged is still unexplored. The
-        # hard-skip `continue` above (likes < 0.5, imp >= 8, 0 plays/opens)
-        # already ran, so dead topics can never reach the frontier.
+        # hard-skip `continue` above (likes < 0.5, imp >= FRONTIER_MAX_IMPRESSIONS,
+        # 0 plays/opens) already ran, so dead topics can never reach the frontier.
         if imp < FRONTIER_MAX_IMPRESSIONS and ppr_score > 0 and likes < 0.5:
             explore_frontier.append(item)
 
@@ -397,7 +534,7 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
 
     return {
         "recommendations": ranked[: max(1, n)],
-        "exploreFrontier": explore_frontier[:15],
+        "exploreFrontier": explore_frontier[:EXPLORE_FRONTIER_LIMIT],
         "rejectedFacets": rejected_facets,
         "totalActiveTopics": len(ranked),
     }
@@ -423,8 +560,14 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
             })
             continue
 
-        results = item.get("results") or []
-        titles = item.get("titles") or [r.get("title", "") for r in results if isinstance(r, dict)]
+        results = item.get("results")
+        if not isinstance(results, list):
+            results = []
+        raw_titles = item.get("titles")
+        if isinstance(raw_titles, list):
+            titles = raw_titles
+        else:
+            titles = [r.get("title", "") for r in results if isinstance(r, dict)]
         titles = [str(t) for t in titles if t]
         if not titles:
             verdicts.append({"topic": item["topic"], "verdict": "DEAD", "reason": "no search results"})
@@ -572,13 +715,6 @@ def normalize_artist_key(name: str) -> str:
     return key.strip()
 
 
-def _as_int(value, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = None) -> dict:
     """Decide whether one liked video belongs in the music player, and split it
     into artist / title.
@@ -613,21 +749,22 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
     if isinstance(mined_entry.get("topics"), list):
         topics.extend(mined_entry["topics"])
 
+    string_topics = [t for t in topics if isinstance(t, str)]
     is_topic_channel = (
         bool(v.get("isTopicChannel"))
         or channel_name.lower().endswith(" - topic")
         or bool(re.search(r"vevo$", channel_name, re.I))
     )
     has_non_music_marker = bool(WG_NON_MUSIC_PREFIX_RE.search(raw_title)) or (
-        bool(topics)
-        and all(bool(WG_NON_MUSIC_PREFIX_RE.search(t)) for t in topics if isinstance(t, str))
+        bool(string_topics)
+        and all(bool(WG_NON_MUSIC_PREFIX_RE.search(t)) for t in string_topics)
     )
     has_music_hint = bool(WG_MUSIC_TITLE_HINT_RE.search(raw_title))
     has_artist_dash_title = (
         (" - " in raw_title or " – " in raw_title or " — " in raw_title)
         and len(raw_title) < MUSIC_TITLE_MAX_ARTIST_DASH_LEN
     )
-    has_music_topic = any(WG_MUSIC_GENRE_RE.search(t) for t in topics if isinstance(t, str))
+    has_music_topic = any(WG_MUSIC_GENRE_RE.search(t) for t in string_topics)
     credits = v.get("musicCredits") if isinstance(v.get("musicCredits"), dict) else None
     is_ytm = (v.get("surface") == "ytm") or bool(credits)
 
@@ -728,23 +865,20 @@ def extract_music_likes_feed(doc: dict, since: int = 0, include_unliked: bool = 
     (rating <= 0) are included by default so a removed like disappears from the
     player too.
     """
-    doc = doc or {}
-    ratings = doc.get("ratings") or {}
-    mined = doc.get("mined") or {}
-    if not isinstance(ratings, dict):
-        ratings = {}
-    if not isinstance(mined, dict):
-        mined = {}
+    doc = doc if isinstance(doc, dict) else {}
+    ratings = doc.get("ratings") if isinstance(doc.get("ratings"), dict) else {}
+    mined = doc.get("mined") if isinstance(doc.get("mined"), dict) else {}
 
     items = []
-    cursor = _as_int(since, 0)
+    since_ms = _as_int(since, 0)
+    cursor = since_ms
     for vid, rec in ratings.items():
         if not isinstance(rec, dict):
             continue
         rated_at = _as_int(rec.get("t"), 0)
         if rated_at > cursor:
             cursor = rated_at
-        if rated_at <= since:
+        if rated_at <= since_ms:
             continue
         item = classify_music_video(vid, rec, mined.get(vid))
         if item["isMusic"] or (include_unliked and item["rating"] <= 0):

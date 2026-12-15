@@ -68,6 +68,45 @@ function bootHarness() {
   return { get, state };
 }
 
+function bootBackgroundHarness() {
+  const store = {};
+  const ctx = {
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    chrome: {
+      storage: {
+        local: {
+          get: async (keys) => {
+            if (keys == null) return { ...store };
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            list.forEach(k => { if (k in store) out[k] = store[k]; });
+            return out;
+          },
+          set: async (obj) => { Object.assign(store, obj); }
+        }
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      runtime: {
+        onStartup: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+        onMessage: { addListener: () => {} }
+      },
+      tabs: { query: () => {}, sendMessage: async () => {} }
+    }
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  const bgSrc = fs.readFileSync(new URL("../extension/scripts/background.js", import.meta.url), "utf8");
+  vm.runInContext(bgSrc, ctx);
+  return { get: (name) => vm.runInContext(name, ctx), store };
+}
+
 console.log("Running Music Feed & Anti-DJ Mix Filter Tests...\n");
 
 // 1. isDjMixOrCompilation rejects mixes, sets, and compilations
@@ -205,39 +244,6 @@ console.log("Running Music Feed & Anti-DJ Mix Filter Tests...\n");
 
 // 5. Extension background: music metadata survives slimVideo + LIKED_SYNC_BATCH
 {
-  const bgSrc = fs.readFileSync(new URL("../extension/scripts/background.js", import.meta.url), "utf8");
-
-  function bootBackgroundHarness() {
-    const ctx = {
-      console,
-      setTimeout: () => 0,
-      clearTimeout: () => {},
-      setInterval: () => 0,
-      clearInterval: () => {},
-      fetch: async () => ({ ok: true, json: async () => ({}) }),
-      chrome: {
-        storage: {
-          local: {
-            get: async () => ({}),
-            set: async () => {}
-          }
-        },
-        action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
-        alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
-        runtime: {
-          onStartup: { addListener: () => {} },
-          onInstalled: { addListener: () => {} },
-          onMessage: { addListener: () => {} }
-        },
-        tabs: { query: () => {}, sendMessage: async () => {} }
-      }
-    };
-    ctx.globalThis = ctx;
-    vm.createContext(ctx);
-    vm.runInContext(bgSrc, ctx);
-    return { get: (name) => vm.runInContext(name, ctx) };
-  }
-
   const { get } = bootBackgroundHarness();
   const slimVideo = get("slimVideo");
   const buildSyncFields = get("buildSyncFields");
@@ -309,6 +315,23 @@ console.log("Running Music Feed & Anti-DJ Mix Filter Tests...\n");
   assert.strictEqual(likeFields.ratings.abc12345678.v.isTopicChannel, true);
 
   console.log("✅ LIKED_SYNC_BATCH builds ratings and slimVideo preserves music metadata");
+}
+
+// 6. Background pending queue: concurrent writes must not clobber each other
+{
+  const { get, store } = bootBackgroundHarness();
+  const queuePendingEvent = get("queuePendingEvent");
+  await Promise.all([
+    queuePendingEvent({ videoId: "vidAAAAAAAA", action: "LIKE", syncedAt: 1 }),
+    queuePendingEvent({ videoId: "vidBBBBBBBB", action: "DISLIKE", syncedAt: 2 })
+  ]);
+  const pending = store.wg_pending_sync || [];
+  assert.deepStrictEqual(
+    Array.from(pending, e => e.videoId).sort(),
+    ["vidAAAAAAAA", "vidBBBBBBBB"],
+    "both concurrent events survive in wg_pending_sync"
+  );
+  console.log("✅ queuePendingEvent serializes concurrent storage writes");
 }
 
 console.log("\nAll Music Feed & Anti-DJ Mix Filter tests passed!");

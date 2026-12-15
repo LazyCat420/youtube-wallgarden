@@ -22,7 +22,7 @@ if (
     // Block ALL fetch interception in dev mode (else branch holds prod listeners)
 } else {
 
-const CACHE_NAME = 'wallgarden-v4';
+const CACHE_NAME = 'wallgarden-v5';
 const APP_SHELL = [
     '/',
     '/manifest.json',
@@ -62,31 +62,32 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
+    // Network-first with a write-through cache. The cache write is chained to
+    // event.waitUntil synchronously (calling waitUntil asynchronously throws),
+    // so the worker does not die before cache.put settles.
+    const networkFirst = (cacheKey, fallback) => {
+        let cacheWritePromise = Promise.resolve();
+        const handled = fetch(event.request).then((response) => {
+            if (response.ok) {
+                const copy = response.clone();
+                cacheWritePromise = caches.open(CACHE_NAME)
+                    .then((cache) => cache.put(cacheKey, copy))
+                    .catch(() => {});
+            }
+            return response;
+        });
+        event.waitUntil(handled.then(() => cacheWritePromise, () => {}));
+        event.respondWith(handled.catch(() => fallback()));
+    };
+
     if (event.request.mode === 'navigate') {
-        event.respondWith(
-            fetch(event.request)
-                .then((response) => {
-                    const copy = response.clone();
-                    caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
-                    return response;
-                })
-                .catch(() => caches.match('/'))
-        );
+        networkFirst('/', () => caches.match('/'));
         return;
     }
 
-    // Other assets: network-first, fall back to cache (then app shell)
-    event.respondWith(
-        fetch(event.request)
-            .then((response) => {
-                if (response.ok) {
-                    const copy = response.clone();
-                    caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-                }
-                return response;
-            })
-            .catch(() => caches.match(event.request).then((hit) => hit || caches.match('/')))
-    );
+    // Other assets: network-first, fall back to the exact cached asset. Never
+    // serve the HTML app shell in place of a missing JS/CSS/image request.
+    networkFirst(event.request, () => caches.match(event.request));
 });
 
 }
