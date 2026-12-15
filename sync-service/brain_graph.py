@@ -159,6 +159,12 @@ def tokenize_topic(phrase: str) -> list[str]:
     return tokens
 
 
+def _video_meta(rec: dict) -> dict:
+    """Return the video metadata dict `rec["v"]`, or `{}` when absent/malformed."""
+    meta = rec.get("v")
+    return meta if isinstance(meta, dict) else {}
+
+
 def _video_topic_labels(
     rec: dict,
     mined_entry: dict | None,
@@ -174,11 +180,11 @@ def _video_topic_labels(
     """
     if not isinstance(rec, dict):
         return []
-    v = rec.get("v") if isinstance(rec.get("v"), dict) else {}
+    video_meta = _video_meta(rec)
     raw_labels: list[str] = []
-    if isinstance(v.get("discoveryTopic"), str):
-        raw_labels.append(v["discoveryTopic"])
-    matched = v.get("matchedTopics")
+    if isinstance(video_meta.get("discoveryTopic"), str):
+        raw_labels.append(video_meta["discoveryTopic"])
+    matched = video_meta.get("matchedTopics")
     if isinstance(matched, list):
         raw_labels.extend(
             mt for mt in matched if isinstance(mt, str) and not mt.startswith("disliked:")
@@ -292,14 +298,14 @@ def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None 
         if not isinstance(rec, dict) or rec.get("r") != 5:
             continue
         w = _decayed_like_weight(rec.get("t"), now)
-        v = rec.get("v") if isinstance(rec.get("v"), dict) else {}
+        video_meta = _video_meta(rec)
         labels = _video_topic_labels(rec, mined.get(vid))
         for label in labels:
             topic_weights[label] += w
             if w >= 0.25:
                 pos_tokens.update(tokenize_topic(label))
-        if w >= 0.25 and isinstance(v.get("title"), str) and v["title"] != "Liked Video (Synced)":
-            pos_tokens.update(tokenize_topic(v["title"]))
+        if w >= 0.25 and isinstance(video_meta.get("title"), str) and video_meta["title"] != "Liked Video (Synced)":
+            pos_tokens.update(tokenize_topic(video_meta["title"]))
 
     for topic, srec in signals.items():
         _, plays, opens = _signal_counts(srec)
@@ -436,32 +442,32 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
 
         if rating == 5:
             w = _decayed_like_weight(rec.get("t"), now)
-            for t in topics:
-                topic_likes[t] += w
-                seed_weights[t] += w * 2.0
+            for topic in topics:
+                topic_likes[topic] += w
+                seed_weights[topic] += w * 2.0
             for i in range(len(topics)):
                 for j in range(i + 1, len(topics)):
                     a, b = topics[i], topics[j]
                     adj[a][b] += w
                     adj[b][a] += w
         elif rating == -5:
-            for t in topics:
-                topic_dislikes[t] += 1.0
+            for topic in topics:
+                topic_dislikes[topic] += 1.0
 
     all_topics = set(seed_weights) | set(signals) | set(adj)
     all_topics = {
-        normalize_phrase(t)
-        for t in all_topics
-        if t and not is_rejected_by_facets(t, rejected_facets)
+        normalize_phrase(topic)
+        for topic in all_topics
+        if topic and not is_rejected_by_facets(topic, rejected_facets)
     }
     all_topics.discard("")
 
     # Add token-overlap edges between topics sharing distinctive tokens so
     # multi-hop Personalized PageRank bridges related niches.
     by_token: dict[str, list[str]] = defaultdict(list)
-    for t in all_topics:
-        for tok in tokenize_topic(t):
-            by_token[tok].append(t)
+    for topic in all_topics:
+        for tok in tokenize_topic(topic):
+            by_token[tok].append(topic)
     for members in by_token.values():
         if 2 <= len(members) <= 25:
             edge_w = 0.35 / math.sqrt(len(members))
@@ -473,15 +479,15 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
 
     # Personalized PageRank: p0 seeds from decayed like weight, falling back
     # to uniform when nothing is liked. Dangling nodes keep (1-alpha) mass.
-    total_seed = sum(max(0.0, v) for v in seed_weights.values())
+    total_seed = sum(max(0.0, seed_w) for seed_w in seed_weights.values())
     if total_seed <= 0 and all_topics:
-        p0 = {t: 1.0 / len(all_topics) for t in all_topics}
+        p0 = {topic: 1.0 / len(all_topics) for topic in all_topics}
     else:
-        p0 = {t: max(0.0, seed_weights.get(t, 0.0)) / max(1e-9, total_seed) for t in all_topics}
+        p0 = {topic: max(0.0, seed_weights.get(topic, 0.0)) / max(1e-9, total_seed) for topic in all_topics}
 
     ppr = dict(p0)
     for _ in range(PPR_ITERATIONS):
-        nxt = {t: PPR_RESTART_ALPHA * p0.get(t, 0.0) for t in all_topics}
+        nxt = {topic: PPR_RESTART_ALPHA * p0.get(topic, 0.0) for topic in all_topics}
         for u in all_topics:
             nbrs = adj.get(u)
             out_w = sum(w for nb, w in nbrs.items() if nb in all_topics and w > 0) if nbrs else 0
@@ -498,11 +504,11 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     ranked = []
     explore_frontier = []
 
-    for t in sorted(all_topics):
-        srec = signals.get(t) or {}
+    for topic in sorted(all_topics):
+        srec = signals.get(topic) or {}
         imp, play, open_c = _signal_counts(srec)
-        likes = topic_likes.get(t, 0.0)
-        dislikes = topic_dislikes.get(t, 0.0)
+        likes = topic_likes.get(topic, 0.0)
+        dislikes = topic_dislikes.get(topic, 0.0)
 
         # Hard-skip IGNORED topics: enough impressions, no engagement, weak likes.
         if (
@@ -518,12 +524,12 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
         beta_post = 1.0 + 0.15 * unengaged_imp + 3.0 * dislikes
         mean_post = alpha_post / (alpha_post + beta_post)
         ts_draw = mean_post if deterministic else rng.betavariate(alpha_post, beta_post)
-        ppr_score = ppr.get(t, 0.0)
+        ppr_score = ppr.get(topic, 0.0)
 
         combined = 0.55 * ts_draw + 0.45 * min(1.0, ppr_score * 15.0)
         role = "core" if (likes >= 0.5 or play >= 2) else ("explore" if imp == 0 else "adjacent")
         item = {
-            "topic": t,
+            "topic": topic,
             "score": round(combined, 4),
             "ppr": round(ppr_score, 5),
             "posteriorMean": round(mean_post, 4),
@@ -540,11 +546,11 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
         if imp < FRONTIER_MAX_IMPRESSIONS and ppr_score > 0 and likes < 0.5:
             explore_frontier.append(item)
 
-    ranked.sort(key=lambda x: (-x["score"], x["topic"]))
+    ranked.sort(key=lambda row: (-row["score"], row["topic"]))
     # Highest PPR leads; ties break toward fewer impressions so a never-shown
     # topic stays ahead of an equally-ranked topic that was already shown,
     # then alphabetical for determinism.
-    explore_frontier.sort(key=lambda x: (-x["ppr"], x["impressions"], x["topic"]))
+    explore_frontier.sort(key=lambda row: (-row["ppr"], row["impressions"], row["topic"]))
 
     return {
         "recommendations": ranked[: max(1, n)],
@@ -614,21 +620,21 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
         token_matches = 0
         rejected_title_hits = 0
 
-        for t_str, r in title_pairs:
-            if SPAM_TITLE_RE.search(t_str):
+        for title, result_row in title_pairs:
+            if SPAM_TITLE_RE.search(title):
                 spam_hits += 1
-            if is_rejected_by_facets(t_str, rejected_facets):
+            if is_rejected_by_facets(title, rejected_facets):
                 rejected_title_hits += 1
-            t_tokens = set(tokenize_topic(t_str))
-            if not topic_tokens or (topic_tokens & t_tokens):
+            title_tokens = set(tokenize_topic(title))
+            if not topic_tokens or (topic_tokens & title_tokens):
                 token_matches += 1
-            if isinstance(r, dict):
-                if r.get("channel"):
-                    channels.add(str(r["channel"]).strip().lower())
-                if isinstance(r.get("views"), (int, float)):
-                    views_list.append(float(r["views"]))
-                if isinstance(r.get("year"), int):
-                    years_list.append(r["year"])
+            if isinstance(result_row, dict):
+                if result_row.get("channel"):
+                    channels.add(str(result_row["channel"]).strip().lower())
+                if isinstance(result_row.get("views"), (int, float)):
+                    views_list.append(float(result_row["views"]))
+                if isinstance(result_row.get("year"), int):
+                    years_list.append(result_row["year"])
 
         for ch in item.get("channels") or []:
             if ch:
@@ -761,29 +767,27 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
     except the definitive signals above.
     """
     rec = rec if isinstance(rec, dict) else {}
-    v = rec.get("v") or {}
-    if not isinstance(v, dict):
-        v = {}
+    video_meta = _video_meta(rec)
     mined_entry = mined_entry if isinstance(mined_entry, dict) else {}
 
     rating = _as_int(rec.get("r"), 0)
     rated_at = _as_int(rec.get("t"), 0)
 
-    raw_title = (v.get("title") or "").strip()
-    channel_name = (v.get("channelName") or "").strip()
-    duration = _as_int(v.get("duration"), 0)
+    raw_title = (video_meta.get("title") or "").strip()
+    channel_name = (video_meta.get("channelName") or "").strip()
+    duration = _as_int(video_meta.get("duration"), 0)
 
     topics: list = []
-    if isinstance(v.get("discoveryTopic"), str):
-        topics.append(v["discoveryTopic"])
-    if isinstance(v.get("matchedTopics"), list):
-        topics.extend(v["matchedTopics"])
+    if isinstance(video_meta.get("discoveryTopic"), str):
+        topics.append(video_meta["discoveryTopic"])
+    if isinstance(video_meta.get("matchedTopics"), list):
+        topics.extend(video_meta["matchedTopics"])
     if isinstance(mined_entry.get("topics"), list):
         topics.extend(mined_entry["topics"])
 
     string_topics = [t for t in topics if isinstance(t, str)]
     is_topic_channel = (
-        bool(v.get("isTopicChannel"))
+        bool(video_meta.get("isTopicChannel"))
         or channel_name.lower().endswith(" - topic")
         or bool(re.search(r"vevo$", channel_name, re.I))
     )
@@ -797,8 +801,8 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
         and len(raw_title) < MUSIC_TITLE_MAX_ARTIST_DASH_LEN
     )
     has_music_topic = any(WG_MUSIC_GENRE_RE.search(t) for t in string_topics)
-    credits = v.get("musicCredits") if isinstance(v.get("musicCredits"), dict) else None
-    is_ytm = (v.get("surface") == "ytm") or bool(credits)
+    credits = video_meta.get("musicCredits") if isinstance(video_meta.get("musicCredits"), dict) else None
+    is_ytm = (video_meta.get("surface") == "ytm") or bool(credits)
 
     # Check if the left side of "Artist - Title" matches the uploader channel
     left_matches_channel = False
@@ -880,11 +884,11 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
         "title": clean_title or raw_title,
         "rawTitle": raw_title,
         "channelName": channel_name,
-        "channelId": v.get("channelId") or "",
+        "channelId": video_meta.get("channelId") or "",
         "duration": duration,
         "isTopicChannel": is_topic_channel,
-        "thumbnailUrl": v.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-        "topics": [t for t in topics if isinstance(t, str)],
+        "thumbnailUrl": video_meta.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        "topics": string_topics,
         "reason": reason,
     }
 

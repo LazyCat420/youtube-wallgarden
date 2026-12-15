@@ -65,29 +65,31 @@ def _as_int(value, default: int = 0) -> int:
         return default
 
 
-def _as_float(value, default: float = 0.0) -> float:
+def _finite_float(value) -> float | None:
+    """Parse `value` as a finite float; None for bools, non-numbers and inf/nan."""
     if isinstance(value, bool):
-        return default
+        return None
     try:
-        out = float(value)
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _as_unit_float(value, default: float = 0.0) -> float:
+    """Finite float clamped to [0, 1]; invalid input yields `default`."""
+    number = _finite_float(value)
+    if number is None:
         return default
-    if not math.isfinite(out):
-        return default
-    return max(0.0, min(1.0, out))
+    return max(0.0, min(1.0, number))
 
 
 def _as_score(value):
     """Nullable channel score in [-0.5, 1.0]; absent/invalid stays None."""
-    if value is None or isinstance(value, bool):
+    number = _finite_float(value)
+    if number is None:
         return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(out):
-        return None
-    return max(-0.5, min(1.0, out))
+    return max(-0.5, min(1.0, number))
 
 
 def _clean_str(value, limit: int = 200) -> str:
@@ -106,34 +108,34 @@ def _clean_evidence(value) -> dict:
     """Keep only the bounded numeric/boolean channel-gate evidence fields."""
     if not isinstance(value, dict):
         return {}
-    out = {}
+    evidence = {}
     for key in _EVIDENCE_KEYS:
-        item = value.get(key)
+        field_value = value.get(key)
         if key == "exempt":
-            if isinstance(item, bool):
-                out[key] = item
-        elif isinstance(item, int) and not isinstance(item, bool):
+            if isinstance(field_value, bool):
+                evidence[key] = field_value
+        elif isinstance(field_value, int) and not isinstance(field_value, bool):
             # float(huge_int) raises OverflowError; treat that as non-finite.
-            if item.bit_length() <= 1023:
-                numeric = float(item)
+            if field_value.bit_length() <= 1023:
+                numeric = float(field_value)
                 if math.isfinite(numeric):
-                    out[key] = numeric
-        elif isinstance(item, float) and math.isfinite(item):
-            out[key] = item
-    return out
+                    evidence[key] = numeric
+        elif isinstance(field_value, float) and math.isfinite(field_value):
+            evidence[key] = field_value
+    return evidence
 
 
 def _clean_tickers(value) -> list[str]:
     if not isinstance(value, list):
         return []
-    out: list[str] = []
-    for item in value:
-        ticker = _clean_str(item, 8).upper()
-        if ticker and ticker.isalnum() and ticker not in out:
-            out.append(ticker)
-        if len(out) >= MAX_TICKERS:
+    tickers: list[str] = []
+    for raw_ticker in value:
+        ticker = _clean_str(raw_ticker, 8).upper()
+        if ticker and ticker.isalnum() and ticker not in tickers:
+            tickers.append(ticker)
+        if len(tickers) >= MAX_TICKERS:
             break
-    return out
+    return tickers
 
 
 def normalize_row(row, received_at: datetime | None = None) -> dict | None:
@@ -155,7 +157,7 @@ def normalize_row(row, received_at: datetime | None = None) -> dict | None:
         "channel_name": _clean_str(row.get("channel_name"), 120),
         "title": _clean_str(row.get("title"), 240),
         "finance": bool(row.get("finance")),
-        "finance_trust": _as_float(row.get("finance_trust")),
+        "finance_trust": _as_unit_float(row.get("finance_trust")),
         "accepted": bool(row.get("accepted")),
         "rejected": rejected,
         "scam_pattern": scam_pattern,
@@ -185,12 +187,12 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
     ops: list[UpdateOne] = []
     dropped = max(0, len(rows) - MAX_ROWS_PER_REQUEST)
     for row in rows[:MAX_ROWS_PER_REQUEST]:
-        doc = normalize_row(row, received_at=received_at)
-        if doc is None:
+        clean_row = normalize_row(row, received_at=received_at)
+        if clean_row is None:
             dropped += 1
             continue
-        key = {"video_id": doc["video_id"], "topic": doc["topic"], "form": doc["form"]}
-        ops.append(UpdateOne(key, {"$set": doc}, upsert=True))
+        upsert_key = {"video_id": clean_row["video_id"], "topic": clean_row["topic"], "form": clean_row["form"]}
+        ops.append(UpdateOne(upsert_key, {"$set": clean_row}, upsert=True))
     if ops:
         _get_collection().bulk_write(ops, ordered=False)
     return {"received": len(rows), "stored": len(ops), "dropped": dropped}
@@ -214,16 +216,16 @@ def aggregate_feed(rows, days: int, now_ms: int | None = None) -> dict:
     now_ms = _as_int(now_ms if now_ms is not None else time.time() * 1000)
     days = max(0, _as_int(days))
     since = now_ms - days * 86_400_000
-    window = [r for r in (rows or []) if isinstance(r, dict) and _as_int(r.get("t")) >= since]
+    window = [row for row in (rows or []) if isinstance(row, dict) and _as_int(row.get("t")) >= since]
 
-    finance_rows = [r for r in window if r.get("finance")]
-    accepted_finance = [r for r in finance_rows if r.get("accepted")]
+    finance_rows = [row for row in window if row.get("finance")]
+    accepted_finance = [row for row in finance_rows if row.get("accepted")]
     channels = {
-        (_clean_str(r.get("channel_id")) or _clean_str(r.get("channel_name")).lower())
-        for r in finance_rows
+        (_clean_str(row.get("channel_id")) or _clean_str(row.get("channel_name")).lower())
+        for row in finance_rows
     } - {""}
-    tickers = sorted({t for r in accepted_finance for t in _clean_tickers(r.get("tickers"))})
-    videos = {_clean_str(r.get("video_id")) for r in accepted_finance} - {""}
+    tickers = sorted({ticker for row in accepted_finance for ticker in _clean_tickers(row.get("tickers"))})
+    videos = {_clean_str(row.get("video_id")) for row in accepted_finance} - {""}
 
     total = len(window)
     return {
@@ -237,14 +239,14 @@ def aggregate_feed(rows, days: int, now_ms: int | None = None) -> dict:
         "distinct_tickers": len(tickers),
         "tickers": tickers,
         "scam_rejections": dict(
-            sorted(Counter(r["scam_pattern"] for r in window if r.get("scam_pattern")).items())
+            sorted(Counter(row["scam_pattern"] for row in window if row.get("scam_pattern")).items())
         ),
         "rejections": dict(
-            sorted(Counter(_clean_str(r.get("rejected")) for r in window if r.get("rejected")).items())
+            sorted(Counter(_clean_str(row.get("rejected")) for row in window if row.get("rejected")).items())
         ),
-        "forms": dict(sorted(Counter(_clean_str(r.get("form")) for r in window).items())),
+        "forms": dict(sorted(Counter(_clean_str(row.get("form")) for row in window).items())),
         "drip_modes": dict(
-            sorted(Counter(_clean_str(r.get("drip_mode")) for r in window).items())
+            sorted(Counter(_clean_str(row.get("drip_mode")) for row in window).items())
         ),
     }
 

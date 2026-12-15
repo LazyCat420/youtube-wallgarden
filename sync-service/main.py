@@ -88,20 +88,20 @@ def _notify_music_player_async(updated_at: int) -> None:
     restarting, and a failed ping must never fail the sync write itself (the
     player also polls on its own).
     """
-    def _post():
+    def _post_sync_ping():
         try:
-            req = urllib.request.Request(
+            ping_request = urllib.request.Request(
                 MUSIC_PLAYER_SYNC_URL,
                 data=json.dumps({"updatedAt": updated_at}).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            with urllib.request.urlopen(ping_request, timeout=3) as resp:
                 resp.read()
         except Exception:
             pass
 
-    threading.Thread(target=_post, daemon=True).start()
+    threading.Thread(target=_post_sync_ping, daemon=True).start()
 
 
 # Fields we sync. Anything not listed here stays browser-local by design
@@ -145,25 +145,25 @@ def _merge_lww_map(base, incoming):
     Used for `ratings`, `queue`, `mined`, `avoided`, `rejectedFacets` and
     `channel_negatives`. Timestamps are coerced through `_as_epoch_ms` before
     comparison so malformed browser values read as epoch 0 (never crash)."""
-    out = dict(base) if isinstance(base, dict) else {}  # tolerate legacy/garbage shapes
+    merged = dict(base) if isinstance(base, dict) else {}  # tolerate legacy/garbage shapes
     incoming = incoming if isinstance(incoming, dict) else {}
     for key, rec in incoming.items():
         if not isinstance(rec, dict):
             continue
-        cur = out.get(key)
-        if not isinstance(cur, dict) or _as_epoch_ms(rec.get("t")) >= _as_epoch_ms(cur.get("t")):
-            out[key] = rec
-    return out
+        existing = merged.get(key)
+        if not isinstance(existing, dict) or _as_epoch_ms(rec.get("t")) >= _as_epoch_ms(existing.get("t")):
+            merged[key] = rec
+    return merged
 
 
 def _merge_watched(base, incoming):
     """Union of {videoId: timestamp}, keeping the most recent watch time."""
     base = base if isinstance(base, dict) else {}
     incoming = incoming if isinstance(incoming, dict) else {}
-    out = dict(base)
+    merged = dict(base)
     for vid, ts in incoming.items():
-        out[vid] = max(_as_epoch_ms(out.get(vid)), _as_epoch_ms(ts))
-    return out
+        merged[vid] = max(_as_epoch_ms(merged.get(vid)), _as_epoch_ms(ts))
+    return merged
 
 
 def _merge_blocked_channels(base, incoming):
@@ -171,17 +171,7 @@ def _merge_blocked_channels(base, incoming):
     wins, so a `blocked:false` tombstone with a newer `t` overrides an older
     active block instead of resurrecting it. Garbage keys/records are skipped
     and a non-dict base is tolerated."""
-    out = dict(base) if isinstance(base, dict) else {}
-    incoming = incoming if isinstance(incoming, dict) else {}
-    for key, rec in incoming.items():
-        if not isinstance(rec, dict):
-            continue
-        t = _as_epoch_ms(rec.get("t"))
-        cur = out.get(key)
-        cur_t = _as_epoch_ms(cur.get("t")) if isinstance(cur, dict) else 0
-        if cur is None or t >= cur_t:
-            out[key] = rec
-    return out
+    return _merge_lww_map(base, incoming)
 
 
 def _merge_channel_profiles(base, incoming, now_ms=None):
@@ -195,12 +185,12 @@ def _merge_channel_profiles(base, incoming, now_ms=None):
     for key, rec in merged.items():
         if not isinstance(rec, dict):
             continue
-        t = rec.get("t")
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
+        updated_ms = rec.get("t")
+        if isinstance(updated_ms, bool) or not isinstance(updated_ms, (int, float)):
             continue
-        if now_ms - t > CHANNEL_PROFILE_TTL_MS:
+        if now_ms - updated_ms > CHANNEL_PROFILE_TTL_MS:
             continue
-        live.append((t, key, rec))
+        live.append((updated_ms, key, rec))
     live.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return {key: rec for _, key, rec in live[:CHANNEL_PROFILE_MAX]}
 
@@ -212,23 +202,23 @@ def _merge_playlists(base, incoming):
     playlist deletion (deleted=true) with a newer timestamp propagates."""
     base = base if isinstance(base, dict) else {}  # tolerate legacy/garbage shapes
     incoming = incoming if isinstance(incoming, dict) else {}
-    out = {pid: dict(pl) for pid, pl in base.items() if isinstance(pl, dict)}
-    for pid, pl in incoming.items():
-        if not isinstance(pl, dict):
+    merged_playlists = {pid: dict(pl) for pid, pl in base.items() if isinstance(pl, dict)}
+    for pid, incoming_pl in incoming.items():
+        if not isinstance(incoming_pl, dict):
             continue
-        cur = out.get(pid)
-        if not cur:
-            out[pid] = pl
+        existing_pl = merged_playlists.get(pid)
+        if not existing_pl:
+            merged_playlists[pid] = incoming_pl
             continue
-        merged = dict(cur)
-        if _as_epoch_ms(pl.get("t")) >= _as_epoch_ms(cur.get("t")):
-            merged["name"] = pl.get("name", cur.get("name"))
-            merged["deleted"] = pl.get("deleted", cur.get("deleted", False))
-            merged["createdAt"] = pl.get("createdAt", cur.get("createdAt"))
-            merged["t"] = pl.get("t", cur.get("t"))
-        merged["videos"] = _merge_lww_map(cur.get("videos"), pl.get("videos"))
-        out[pid] = merged
-    return out
+        merged_pl = dict(existing_pl)
+        if _as_epoch_ms(incoming_pl.get("t")) >= _as_epoch_ms(existing_pl.get("t")):
+            merged_pl["name"] = incoming_pl.get("name", existing_pl.get("name"))
+            merged_pl["deleted"] = incoming_pl.get("deleted", existing_pl.get("deleted", False))
+            merged_pl["createdAt"] = incoming_pl.get("createdAt", existing_pl.get("createdAt"))
+            merged_pl["t"] = incoming_pl.get("t", existing_pl.get("t"))
+        merged_pl["videos"] = _merge_lww_map(existing_pl.get("videos"), incoming_pl.get("videos"))
+        merged_playlists[pid] = merged_pl
+    return merged_playlists
 
 
 def _merge_profile(base, incoming):
@@ -295,9 +285,14 @@ def _merge_fields(existing, incoming):
     return merged
 
 
-def _project(doc):
+def _load_state_doc():
+    """Return the single global sync document, or `{}` when none exists yet."""
+    return _state.find_one({"_id": DOC_ID}) or {}
+
+
+def _syncable_fields(doc):
     """Return only the syncable fields present in a stored document."""
-    return {f: doc[f] for f in SYNC_FIELDS if f in doc}
+    return {field: doc[field] for field in SYNC_FIELDS if field in doc}
 
 
 @app.get("/health")
@@ -317,7 +312,7 @@ def get_brain_recommendations(n: int = 30):
     totalActiveTopics}` from `brain_graph.rank_brain_topics` (PPR over the
     like/signal association graph + Thompson-sampled Beta posteriors).
     """
-    doc = _state.find_one({"_id": DOC_ID}) or {}
+    doc = _load_state_doc()
     return rank_brain_topics(doc, n=n)
 
 
@@ -332,11 +327,11 @@ def get_brain_frontier_seeds(profile: str = "global"):
     only and, as elsewhere, ignored. Empty document (or one with no live
     signals) yields `{"seeds": []}`.
     """
-    doc = _state.find_one({"_id": DOC_ID}) or {}
+    doc = _load_state_doc()
     ranked = rank_brain_topics(doc)
     seeds = [
-        {"topic": s["topic"], "ppr": s["ppr"], "impressions": s["impressions"]}
-        for s in (ranked.get("exploreFrontier") or [])[:EXPLORE_FRONTIER_LIMIT]
+        {"topic": seed["topic"], "ppr": seed["ppr"], "impressions": seed["impressions"]}
+        for seed in (ranked.get("exploreFrontier") or [])[:EXPLORE_FRONTIER_LIMIT]
     ]
     return {
         "profile": doc.get("profile"),
@@ -347,7 +342,7 @@ def get_brain_frontier_seeds(profile: str = "global"):
 
 @app.post("/sync/brain/ground")
 def post_brain_ground(body: dict = Body(default={})):
-    doc = _state.find_one({"_id": DOC_ID}) or {}
+    doc = _load_state_doc()
     items = (body or {}).get("items")
     items = items if isinstance(items, list) else []
     rejected_facets = (body or {}).get("rejectedFacets") or doc.get("rejectedFacets")
@@ -366,7 +361,7 @@ def post_brain_reject_facet(body: dict = Body(default={})):
         if isinstance(raw_positive, list)
         else []
     )
-    doc = _state.find_one({"_id": DOC_ID}) or {}
+    doc = _load_state_doc()
     facet_result = extract_discriminating_facets(phrase, doc=doc, extra_positive_phrases=positive_phrases)
     if facet_result.get("rejectedFacets"):
         merged_facets = _merge_lww_map(doc.get("rejectedFacets") or {}, facet_result["rejectedFacets"])
@@ -401,8 +396,8 @@ def post_feed_candidates(body: dict = Body(default={})):
 # onto the same shared state.
 @app.get("/sync/{profile}")
 def get_state(profile: str = "global"):
-    doc = _state.find_one({"_id": DOC_ID}) or {}
-    return {"fields": _project(doc), "updatedAt": doc.get("updatedAt")}
+    doc = _load_state_doc()
+    return {"fields": _syncable_fields(doc), "updatedAt": doc.get("updatedAt")}
 
 
 # Music-player feed: only the ratings that classify as music, with the artist /
@@ -411,7 +406,7 @@ def get_state(profile: str = "global"):
 @app.get("/sync/music/likes")
 @app.get("/sync/{profile}/music/likes")
 def get_music_likes(profile: str = "global", since: int = 0, include_unliked: bool = True):
-    doc = _state.find_one({"_id": DOC_ID}) or {}
+    doc = _load_state_doc()
     return extract_music_likes_feed(doc, since=since, include_unliked=include_unliked)
 
 
@@ -420,7 +415,7 @@ def get_music_likes(profile: str = "global", since: int = 0, include_unliked: bo
 @app.api_route("/sync/{profile}", methods=["PUT", "POST"])
 def put_state(profile: str = "global", body: dict = Body(default={})):
     incoming = (body or {}).get("fields", {}) or {}
-    existing = _state.find_one({"_id": DOC_ID}) or {}
+    existing = _load_state_doc()
 
     merged = _merge_fields(existing, incoming)
     merged["updatedAt"] = datetime.now(timezone.utc).isoformat()
@@ -430,4 +425,4 @@ def put_state(profile: str = "global", body: dict = Body(default={})):
     if "ratings" in incoming and incoming["ratings"]:
         _notify_music_player_async(int(datetime.now(timezone.utc).timestamp() * 1000))
 
-    return {"fields": _project(merged), "updatedAt": merged["updatedAt"]}
+    return {"fields": _syncable_fields(merged), "updatedAt": merged["updatedAt"]}
