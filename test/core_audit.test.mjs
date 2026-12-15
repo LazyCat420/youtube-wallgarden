@@ -2,7 +2,7 @@
 //   (a) isTopicMatchLabel filters audit markers but keeps real labels
 //   (b) buildRecentShownVideoIds updates lastTopTopic for rows without ids
 //   (c) applyMinedTopics preserves hand/engaged origins
-//   (d) topicSignalTotals delegates to topicSignalTotal and normalizes keys
+//   (d) topicImpAndPlayTotals delegates to topicSignalTotal and normalizes keys
 import assert from "node:assert";
 import { boot, plain } from "./_boot.mjs";
 
@@ -117,7 +117,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (c) applyMinedTopics preserves hand/engaged origins");
 }
 
-// (d) topicSignalTotals normalizes the phrase key, sums across clients, and
+// (d) topicImpAndPlayTotals normalizes the phrase key, sums across clients, and
 // delegates to topicSignalTotal.
 {
   const { get, state, ctx } = boot();
@@ -132,7 +132,7 @@ console.log("Running Core Audit Tests...\n");
     },
     "malformed": { t: now },
   };
-  const totals = get("topicSignalTotals");
+  const totals = get("topicImpAndPlayTotals");
   assert.deepStrictEqual(
     plain(totals("  Kiln Building  ")),
     { imp: 5, plays: 5 },
@@ -141,7 +141,7 @@ console.log("Running Core Audit Tests...\n");
   assert.deepStrictEqual(plain(totals("missing topic")), { imp: 0, plays: 0 });
   assert.deepStrictEqual(plain(totals("malformed")), { imp: 0, plays: 0 });
 
-  // Pin delegation: topicSignalTotals must route both kinds through the
+  // Pin delegation: topicImpAndPlayTotals must route both kinds through the
   // shared per-kind reader.
   const orig = get("topicSignalTotal");
   const calls = [];
@@ -155,7 +155,7 @@ console.log("Running Core Audit Tests...\n");
   } finally {
     ctx.topicSignalTotal = orig;
   }
-  console.log("✅ (d) topicSignalTotals delegates, normalizes keys, sums across clients");
+  console.log("✅ (d) topicImpAndPlayTotals delegates, normalizes keys, sums across clients");
 }
 
 console.log("\ncore_audit: all invariant checks passed");

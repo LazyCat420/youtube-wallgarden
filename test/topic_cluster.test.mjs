@@ -84,10 +84,10 @@ console.log("Running Topic Cluster Tests...\n");
   console.log("✅ small family stays merged");
 }
 
-// 5. topicTitleSignature is stable under case/punctuation.
+// 5. videoTitleSignature is stable under case/punctuation.
 {
   const { get } = boot();
-  const s = get("topicTitleSignature");
+  const s = get("videoTitleSignature");
   assert.strictEqual(s("Hide Tanning- Traditional Methods!"), s("hide tanning traditional methods"));
   assert.notStrictEqual(s("Hide Tanning Methods"), s("Raku Firing Basics"));
   console.log("✅ title signature normalised");

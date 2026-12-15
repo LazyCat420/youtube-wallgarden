@@ -115,7 +115,7 @@ assert.ok(metrics.noveltyShare >= FLOORS.noveltyShare, `novelty share degraded: 
 // ── Mixer scenarios (plan/feed_topic_mixing.md §5.2) ─────────────────────
 // Stream-level metrics over the emitted sequence, across batch boundaries.
 const composeSlate = get("composeSlate");
-const sigOf = get("topicTitleSignature");
+const sigOf = get("videoTitleSignature");
 const MIX_FLOORS = { maxRunCluster: 1, minGap: 10, distinctClustersPer12: 6, gini: 0.5, relaxationRate: 0.01 };
 const clusterOf = p => { const m = /^(c\d+)/.exec(p); return m ? m[1] : "solo:" + p; };
 const eqEra = { recent: 0.25, mid: 0.25, classic: 0.25, vintage: 0.25 };

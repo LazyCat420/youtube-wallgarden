@@ -9,7 +9,7 @@ const { get } = boot();
 const composeSlate = get("composeSlate");
 const eq = { recent: 0.25, mid: 0.25, classic: 0.25, vintage: 0.25 };
 const clusterOf = p => { const m = /^(c\d+)/.exec(p); return m ? m[1] : "solo:" + p; };
-const sigOf = get("topicTitleSignature");
+const sigOf = get("videoTitleSignature");
 let seq = 0;
 const mk = (c, over = {}) => {
   const n = seq++;
@@ -313,7 +313,7 @@ console.log("Running Topic Mixer Tests...\n");
   for (let i = 0; i < 2; i++) addLike("cc" + i, "ChC", "balsa gliders");
   for (let i = 0; i < 2; i++) addLike("dd" + i, "ChD", "watch escapement");
   for (let i = 0; i < 12; i++) addLike("lo" + i, "SoloCh" + i, "leftover niche " + i);
-  const idx = b.get("buildClusterIndex")();
+  const idx = b.get("buildLikedClusterShareIndex")();
   assert.ok(idx.leftoverNames.size >= 1, "synthetic leftover bucket tagged");
   const pool = [];
   // 1 video in named raku kiln vs 20 videos in one leftover niche + 6 other clusters

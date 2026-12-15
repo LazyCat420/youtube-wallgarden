@@ -28,7 +28,7 @@ console.log("Running Mix State Tests...\n");
   assert.strictEqual(w[0].cluster, w[1].cluster, "synonym rows share a cluster");
   assert.notStrictEqual(w[0].cluster, w[2].cluster);
   assert.ok(w[0].pos < w[1].pos && w[1].pos < w[2].pos, "pos follows shown order");
-  assert.strictEqual(w[0].sig, get("topicTitleSignature")("Hide Tanning Basics"), "sig derived from cached title");
+  assert.strictEqual(w[0].sig, get("videoTitleSignature")("Hide Tanning Basics"), "sig derived from cached title");
   const ms = plain(get("buildMixState")(now));
   ["window", "deficits", "lastCluster", "lastChannel", "lastTopic", "relaxations"].forEach(k => assert.ok(k in ms, "mixState." + k));
   assert.strictEqual(ms.lastCluster, w[2].cluster);

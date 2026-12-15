@@ -44,7 +44,7 @@ function icon(name, size = 14, extraClass = "") {
 //     state.minedVideos        videoId -> { topics, tiers, classes } replay log.
 //     state.topicSignals       topic -> per-client { imp, open, play } ledger,
 //                              merged with per-client max; read via
-//                              topicSignalTotal()/topicSignalTotals().
+//                              topicSignalTotal()/topicImpAndPlayTotals().
 //     state.feedMix.shown      emitted-card ledger (topic/channel/era/pos/play),
 //                              read by buildMixWindow/buildMixState/reporting.
 //     state.topicClusters      cached cluster index over topic phrases.
@@ -106,9 +106,9 @@ async function fetchGoogleApiKey() {
     try {
         const resp = await fetch("/vault/secrets?keys=GOOGLE_API_KEY");
         if (resp.ok) {
-            const data = await resp.json();
-            if (data.GOOGLE_API_KEY) {
-                GOOGLE_API_KEY = data.GOOGLE_API_KEY;
+            const secrets = await resp.json();
+            if (secrets.GOOGLE_API_KEY) {
+                GOOGLE_API_KEY = secrets.GOOGLE_API_KEY;
                 debug("[Google API] Key fetched successfully.");
             }
         }
@@ -252,9 +252,6 @@ const DEBUG = false;
 // the console) to see the [Smart Feed]/[Learn]/[Performance] traces. Real
 // problems still go through console.error/console.warn, which are never gated.
 function debug(...args) { if (DEBUG || (typeof window !== "undefined" && window.WG_DEBUG)) console.log(...args); }
-
-// In-memory session cache for topic search discovery results
-let sessionDiscoverOffset = 0; // fallback counter for yt-dlp discover
 
 // Pagination state for Google API search
 let topicSearchPageTokens = {};
@@ -433,7 +430,7 @@ function sanitizeTopicProbeLog(raw) {
 function promoteTopicRole(phrase, why) {
     const key = normalizeTopic(phrase);
     if (!key) return false;
-    const t = (state.topics || []).find(x => normalizeTopic(x.phrase) === key);
+    const t = findStateTopic(key);
     if (!t || t.weight <= 0) return false;
     // Engagement promotes a generated topic out of the guess band: from here on
     // it is "engaged" evidence and keeps the core role the promotion assigns.
@@ -451,7 +448,7 @@ function promoteTopicRole(phrase, why) {
 }
 
 /** Like-share per liked cluster (Steck's p(cluster|user)) and topic -> cluster. */
-function buildClusterIndex() {
+function buildLikedClusterShareIndex() {
     const share = {};
     const topicToCluster = new Map();
     const leftoverNames = new Set();
@@ -474,7 +471,7 @@ function buildClusterIndex() {
     return { share, topicToCluster, clusters, leftoverNames };
 }
 
-function clusterOfTopic(t, idx) {
+function likedClusterOfTopic(t, idx) {
     if (t && t.cluster) return t.cluster;
     const k = normalizeTopic(t && t.phrase);
     return (idx && idx.topicToCluster.get(k)) || "other";
@@ -558,17 +555,19 @@ function stemToken(w) {
 
 /** Distinctive stemmed tokens of a topic label / title, filler removed. */
 function clusterTokens(phrase) {
+    return clusterWords(phrase).map(stemToken);
+}
+
+/** Unstemmed words of a phrase minus cluster filler, single letters and decade/year tokens. */
+function clusterWords(phrase) {
     return normalizeTopic(phrase)
         .split(/[^a-z0-9]+/)
-        .filter(w => w.length > 1 && !CLUSTER_STOPWORDS.has(w) && !/^\d{4}s?$/.test(w))
-        .map(stemToken);
+        .filter(w => w.length > 1 && !CLUSTER_STOPWORDS.has(w) && !/^\d{4}s?$/.test(w));
 }
 
 /** Subject-core stemmed tokens for clustering and stem cooldown (modifier filler stripped). */
 function subjectTokens(phrase) {
-    const base = normalizeTopic(phrase)
-        .split(/[^a-z0-9]+/)
-        .filter(w => w.length > 1 && !CLUSTER_STOPWORDS.has(w) && !/^\d{4}s?$/.test(w));
+    const base = clusterWords(phrase);
     const trimmed = base.filter(w => !CLUSTER_MODIFIER_STOPWORDS.has(w));
     return (trimmed.length ? trimmed : base).map(stemToken);
 }
@@ -578,7 +577,7 @@ function subjectTokens(phrase) {
  * release filler ("official", "full", "4k", "part N") removed. Two uploads
  * with the same signature are the same video in disguise.
  */
-function topicTitleSignature(title) {
+function videoTitleSignature(title) {
     let s = String(title || "").toLowerCase();
     s = s.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, " ");
     s = s.replace(/\[[^\]]*\]|\([^)]*\)/g, " ");
@@ -697,6 +696,24 @@ function averageLinkageSplit(members, simOf, threshold) {
     return groups.map(g => g.idxs.map(idx => sorted[idx]));
 }
 
+/** Value stored under `key`, creating it with `init()` on first access. */
+function mapGetOrInit(map, key, init) {
+    return map.get(key) || (map.set(key, init()), map.get(key));
+}
+
+/** Union-find root of `k` in `parent` (Map node -> parent), with path halving. */
+function unionFindRoot(parent, k) {
+    while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); }
+    return k;
+}
+
+/** Map root -> member keys (in `keys` order) for a union-find forest. */
+function unionFindGroups(keys, parent) {
+    const groups = new Map();
+    keys.forEach(k => mapGetOrInit(groups, unionFindRoot(parent, k), () => []).push(k));
+    return groups;
+}
+
 /**
  * Build the cluster map over every known phrase. Deterministic for a given
  * node set: ids are assigned by size (desc), then name (asc).
@@ -712,11 +729,10 @@ function buildTopicClusterIndex() {
     // Co-mining edges: every mined topic of one liked video is one subject.
     const coMined = new Map();
     Object.values(state.minedVideos || {}).forEach(m => {
-        const list = ((m && m.topics) || []).map(normalizeTopic).filter(k => tokens.has(k));
-        list.forEach(a => list.forEach(b => {
+        const minedTopicKeys = ((m && m.topics) || []).map(normalizeTopic).filter(k => tokens.has(k));
+        minedTopicKeys.forEach(a => minedTopicKeys.forEach(b => {
             if (a === b) return;
-            const set = coMined.get(a) || (coMined.set(a, new Set()), coMined.get(a));
-            set.add(b);
+            mapGetOrInit(coMined, a, () => new Set()).add(b);
         }));
     });
     const simOf = (a, b) => clusterSimilarity(tokens.get(a), tokens.get(b),
@@ -726,8 +742,7 @@ function buildTopicClusterIndex() {
     const edges = [];
     const byToken = new Map();
     keys.forEach(k => tokens.get(k).forEach(w => {
-        const list = byToken.get(w) || (byToken.set(w, []), byToken.get(w));
-        list.push(k);
+        mapGetOrInit(byToken, w, () => []).push(k);
     }));
     const seenPair = new Set();
     const consider = (a, b) => {
@@ -738,23 +753,17 @@ function buildTopicClusterIndex() {
         const s = simOf(a, b);
         if (s >= CLUSTER_JACCARD) edges.push([a, b]);
     };
-    byToken.forEach(list => {
-        for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) consider(list[i], list[j]);
+    byToken.forEach(topicsWithToken => {
+        for (let i = 0; i < topicsWithToken.length; i++) for (let j = i + 1; j < topicsWithToken.length; j++) consider(topicsWithToken[i], topicsWithToken[j]);
     });
-    coMined.forEach((set, a) => set.forEach(b => consider(a, b)));
+    coMined.forEach((peers, a) => peers.forEach(b => consider(a, b)));
 
     const parent = new Map(keys.map(k => [k, k]));
-    const find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
     edges.forEach(([a, b]) => {
-        const ra = find(a), rb = find(b);
+        const ra = unionFindRoot(parent, a), rb = unionFindRoot(parent, b);
         if (ra !== rb) parent.set(rb, ra);
     });
-    const comps = new Map();
-    keys.forEach(k => {
-        const r = find(k);
-        const list = comps.get(r) || (comps.set(r, []), comps.get(r));
-        list.push(k);
-    });
+    const comps = unionFindGroups(keys, parent);
 
     let groups = [];
     comps.forEach(members => {
@@ -771,22 +780,15 @@ function buildTopicClusterIndex() {
     const total = Math.max(1, keys.length);
     const oversized = new Set();
     const componentsAt = (members, threshold) => {
-        const par = new Map(members.map(k => [k, k]));
-        const f = k => { while (par.get(k) !== k) { par.set(k, par.get(par.get(k))); k = par.get(k); } return k; };
+        const subParent = new Map(members.map(k => [k, k]));
         for (let i = 0; i < members.length; i++) {
             for (let j = i + 1; j < members.length; j++) {
                 if (simOf(members[i], members[j]) < threshold) continue;
-                const ra = f(members[i]), rb = f(members[j]);
-                if (ra !== rb) par.set(rb, ra);
+                const ra = unionFindRoot(subParent, members[i]), rb = unionFindRoot(subParent, members[j]);
+                if (ra !== rb) subParent.set(rb, ra);
             }
         }
-        const out = new Map();
-        members.forEach(k => {
-            const r = f(k);
-            const list = out.get(r) || (out.set(r, []), out.get(r));
-            list.push(k);
-        });
-        return Array.from(out.values());
+        return Array.from(unionFindGroups(members, subParent).values());
     };
     const guarded = [];
     groups.forEach(g => {
@@ -1034,7 +1036,7 @@ function composeTopicQueue(topics, n) {
     // Core, calibrated across liked clusters by like share. Half the core band
     // is reserved for like/hand-earned topics so a brainstorm batch cannot
     // crowd out the evidence the feed is supposed to follow.
-    const idx = buildClusterIndex();
+    const idx = buildLikedClusterShareIndex();
     const clusterNames = Object.keys(idx.share).filter(k => idx.share[k] > 0);
     const coreLiked = byRole.core.filter(t => isLikeEarnedTopic(t, likeCounts));
     const coreOther = byRole.core.filter(t => !isLikeEarnedTopic(t, likeCounts));
@@ -1046,7 +1048,7 @@ function composeTopicQueue(topics, n) {
     if (clusterNames.length && calibQuota > 0) {
         const perCluster = largestRemainderSlots(calibQuota, idx.share);
         clusterNames.forEach(name => {
-            const pool = calibPool.filter(t => clusterOfTopic(t, idx) === name);
+            const pool = calibPool.filter(t => likedClusterOfTopic(t, idx) === name);
             takeAll("core", pick(pool, perCluster[name] || 0, taken));
         });
     }
@@ -1090,12 +1092,12 @@ function composeTopicQueue(topics, n) {
         : Math.max(Math.ceil(size * 0.1), Math.ceil(size / Math.max(nClusters, eligibleClusterCount)));
     const deferred = []; // { p, role } so short-supply re-adds keep their band
     ["core", "adjacent", "explore"].forEach(role => {
-        const list = picked[role];
-        for (let i = list.length - 1; i >= 0; i--) {
-            const cl = clusterKeyOf(list[i]);
+        const rolePicks = picked[role];
+        for (let i = rolePicks.length - 1; i >= 0; i--) {
+            const cl = clusterKeyOf(rolePicks[i]);
             if ((clusterCount[cl] || 0) > capQ) {
                 clusterCount[cl] -= 1;
-                deferred.push({ p: list.splice(i, 1)[0], role });
+                deferred.push({ p: rolePicks.splice(i, 1)[0], role });
             }
         }
     });
@@ -1104,11 +1106,11 @@ function composeTopicQueue(topics, n) {
     // so cluster-cap deferrals never drain adjacent/explore seats into core.
     const fillUnderCap = (role, want) => {
         if (want <= 0) return;
-        const list = byRole[role].filter(t => {
+        const underCapCandidates = byRole[role].filter(t => {
             const k = normalizeTopic(t.phrase);
             return !taken.has(k) && (clusterCount[clusterKeyOf(k)] || 0) < capQ;
         });
-        const ranked = pick(list, list.length, taken);
+        const ranked = pick(underCapCandidates, underCapCandidates.length, taken);
         const accepted = [];
         for (const p of ranked) {
             const cl = clusterKeyOf(p);
@@ -1140,34 +1142,31 @@ function composeTopicQueue(topics, n) {
     }
 
     // Interleave so explore is spread through the slate, not clumped at the end.
-    const out = [];
-    const lists = [picked.core, picked.adjacent, picked.explore];
-    const maxLen = Math.max(...lists.map(l => l.length));
-    for (let i = 0; i < maxLen; i++) lists.forEach(l => { if (i < l.length) out.push(l[i]); });
+    const queue = interleaveArrays(picked.core, picked.adjacent, picked.explore);
 
     // Windowed cluster + distinctive-stem spacing pass across the queue.
     // Skipped when the queue only spans two clusters so 2-cluster calibration
     // order stays intact.
     if (mixerOn && nClusters >= 3) {
         const localDf = {};
-        out.forEach(p => new Set(subjectTokens(p)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; }));
-        const stemsOf = new Map(out.map(p => [p, topicDistinctiveStems(p, localDf, out.length)]));
+        queue.forEach(p => new Set(subjectTokens(p)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; }));
+        const stemsOf = new Map(queue.map(p => [p, topicDistinctiveStems(p, localDf, queue.length)]));
         const targetGap = Math.min(MIX_MIN_GAP, Math.max(1, nClusters - 1));
         const fitsAt = (pos, phrase, gap, checkStems) => {
             const cl = clusterKeyOf(phrase);
             const st = checkStems ? (stemsOf.get(phrase) || []) : [];
             const start = Math.max(0, pos - gap);
             for (let k = start; k < pos; k++) {
-                if (clusterKeyOf(out[k]) === cl) return false;
+                if (clusterKeyOf(queue[k]) === cl) return false;
                 if (st.length) {
-                    const prevSt = stemsOf.get(out[k]) || [];
+                    const prevSt = stemsOf.get(queue[k]) || [];
                     if (st.some(w => prevSt.includes(w))) return false;
                 }
             }
             return true;
         };
-        for (let i = 1; i < out.length; i++) {
-            if (fitsAt(i, out[i], targetGap, true)) continue;
+        for (let i = 1; i < queue.length; i++) {
+            if (fitsAt(i, queue[i], targetGap, true)) continue;
             let swapIdx = -1;
             const steps = [
                 [targetGap, true],
@@ -1177,41 +1176,41 @@ function composeTopicQueue(topics, n) {
             ];
             for (const [g, cs] of steps) {
                 if (g < 1) continue;
-                for (let j = i + 1; j < out.length; j++) {
-                    if (fitsAt(i, out[j], g, cs)) { swapIdx = j; break; }
+                for (let j = i + 1; j < queue.length; j++) {
+                    if (fitsAt(i, queue[j], g, cs)) { swapIdx = j; break; }
                 }
                 if (swapIdx !== -1) break;
             }
             if (swapIdx !== -1) {
-                const tmp = out[i]; out[i] = out[swapIdx]; out[swapIdx] = tmp;
+                [queue[i], queue[swapIdx]] = [queue[swapIdx], queue[i]];
             } else {
                 // Tail collision (no j > i available): try moving the earlier
                 // colliding item k toward index 0 so both end up >= targetGap apart.
-                const clI = clusterKeyOf(out[i]);
-                const stI = stemsOf.get(out[i]) || [];
+                const clI = clusterKeyOf(queue[i]);
+                const stI = stemsOf.get(queue[i]) || [];
                 const fitsWindow = (pos, phrase, gap, checkStems, ignorePos) => {
                     const cl = clusterKeyOf(phrase);
                     const st = checkStems ? (stemsOf.get(phrase) || []) : [];
                     const lo = Math.max(0, pos - gap);
-                    const hi = Math.min(out.length - 1, pos + gap);
-                    for (let x = lo; x <= hi; x++) {
-                        if (x === pos || x === ignorePos) continue;
-                        if (clusterKeyOf(out[x]) === cl) return false;
+                    const hi = Math.min(queue.length - 1, pos + gap);
+                    for (let nearPos = lo; nearPos <= hi; nearPos++) {
+                        if (nearPos === pos || nearPos === ignorePos) continue;
+                        if (clusterKeyOf(queue[nearPos]) === cl) return false;
                         if (st.length) {
-                            const xSt = stemsOf.get(out[x]) || [];
-                            if (st.some(w => xSt.includes(w))) return false;
+                            const nearStems = stemsOf.get(queue[nearPos]) || [];
+                            if (st.some(w => nearStems.includes(w))) return false;
                         }
                     }
                     return true;
                 };
                 for (let k = Math.max(0, i - targetGap); k < i; k++) {
-                    const sameCl = clusterKeyOf(out[k]) === clI;
-                    const sameSt = stI.length && (stemsOf.get(out[k]) || []).some(w => stI.includes(w));
+                    const sameCl = clusterKeyOf(queue[k]) === clI;
+                    const sameSt = stI.length && (stemsOf.get(queue[k]) || []).some(w => stI.includes(w));
                     if (!sameCl && !sameSt) continue;
                     let moved = false;
                     for (let m = 0; m < Math.max(0, i - targetGap); m++) {
-                        if (fitsWindow(m, out[k], targetGap, true, k) && fitsWindow(k, out[m], targetGap, true, m)) {
-                            const tmp = out[k]; out[k] = out[m]; out[m] = tmp;
+                        if (fitsWindow(m, queue[k], targetGap, true, k) && fitsWindow(k, queue[m], targetGap, true, m)) {
+                            [queue[k], queue[m]] = [queue[m], queue[k]];
                             moved = true;
                             break;
                         }
@@ -1222,8 +1221,8 @@ function composeTopicQueue(topics, n) {
         }
     }
     let probed = 0;
-    if (probeDue && out.length) {
-        const exclude = new Set(out.map(p => normalizeTopic(p)));
+    if (probeDue && queue.length) {
+        const exclude = new Set(queue.map(p => normalizeTopic(p)));
         taken.forEach(p => exclude.add(normalizeTopic(p)));
         const probeT = pickProbeCandidate(topics, now, exclude);
         if (probeT) {
@@ -1231,14 +1230,14 @@ function composeTopicQueue(topics, n) {
             // A full slate gives up its last explore (else adjacent) seat; a
             // slate of core evidence only is never displaced.
             let placed = true;
-            if (out.length >= size) {
+            if (queue.length >= size) {
                 placed = false;
                 for (const role of ["explore", "adjacent"]) {
                     const band = new Set(picked[role]);
                     let at = -1;
-                    for (let i = out.length - 1; i >= 0; i--) if (band.has(out[i])) { at = i; break; }
+                    for (let i = queue.length - 1; i >= 0; i--) if (band.has(queue[i])) { at = i; break; }
                     if (at === -1) continue;
-                    const gone = out.splice(at, 1)[0];
+                    const gone = queue.splice(at, 1)[0];
                     picked[role].splice(picked[role].indexOf(gone), 1);
                     placed = true;
                     break;
@@ -1246,27 +1245,27 @@ function composeTopicQueue(topics, n) {
             }
             if (placed) {
                 const probe = probeT.phrase.toLowerCase();
-                out.unshift(probe);
+                queue.unshift(probe);
                 probed = 1;
                 recordTopicProbe(probe, now);
             }
         }
     }
-    debug(`[Topics] composed queue of ${out.length}: core ${picked.core.length}, adjacent ${picked.adjacent.length}, explore ${picked.explore.length}, probe ${probed} (explore share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? ", adapted" : ""}; cluster cap ${capQ})`);
-    return out;
+    debug(`[Topics] composed queue of ${queue.length}: core ${picked.core.length}, adjacent ${picked.adjacent.length}, explore ${picked.explore.length}, probe ${probed} (explore share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? ", adapted" : ""}; cluster cap ${capQ})`);
+    return queue;
 }
 
 /** Role + per-form fetch budget for a topic about to be fetched. */
 function topicFetchHint(phrase) {
     const key = normalizeTopic(phrase);
-    const t = (state.topics || []).find(x => normalizeTopic(x.phrase) === key);
+    const t = findStateTopic(key);
     const role = t ? topicRole(t, buildTopicLikeCounts()) : "adjacent";
     return { role, fetchBudget: QUEUE_COMPOSE.fetchBudget[role] || QUEUE_COMPOSE.fetchBudget.adjacent };
 }
 
 window.wgTopicMix = function () {
     const likeCounts = buildTopicLikeCounts();
-    const idx = buildClusterIndex();
+    const idx = buildLikedClusterShareIndex();
     const topics = (state.topics || []).filter(t => t.weight > 0);
     const shown = topics.filter(t => topicSignalTotal(normalizeTopic(t.phrase), "imp") > 0);
     const byRole = {};
@@ -1280,7 +1279,7 @@ window.wgTopicMix = function () {
     });
     Object.values(byRole).forEach(b => { b.engaged_pct = b.shown ? Math.round(100 * b.played / b.shown) : null; });
     const fetchedByCluster = {};
-    shown.forEach(t => { if (topicRole(t, likeCounts) === "core") { const c = clusterOfTopic(t, idx); fetchedByCluster[c] = (fetchedByCluster[c] || 0) + 1; } });
+    shown.forEach(t => { if (topicRole(t, likeCounts) === "core") { const c = likedClusterOfTopic(t, idx); fetchedByCluster[c] = (fetchedByCluster[c] || 0) + 1; } });
     const coreShown = Object.values(fetchedByCluster).reduce((a, b) => a + b, 0);
     const clusters = {};
     Object.keys(idx.share).forEach(c => { clusters[c] = { like_share_pct: Math.round(100 * idx.share[c]), core_fetched_pct: coreShown ? Math.round(100 * (fetchedByCluster[c] || 0) / coreShown) : null }; });
@@ -1359,7 +1358,7 @@ document.addEventListener("DOMContentLoaded", () => {
     pruneTopicPool();
     setupEventListeners();
     initSmartFeed();
-    fetchPrismModels();
+    fetchWallgardenModels();
     updateSubCount();
     renderSearchSuggestions();
     
@@ -1468,6 +1467,11 @@ function normalizeTopic(phrase) {
     return (phrase || "").trim().toLowerCase();
 }
 
+/** The state.topics entry whose normalized phrase equals `normalizedKey`. */
+function findStateTopic(normalizedKey) {
+    return (state.topics || []).find(t => normalizeTopic(t.phrase) === normalizedKey);
+}
+
 // Scoring markers appended to video.matchedTopics (see getScoreAndMatches) are
 // diagnostics, not topic labels. Every consumer that treats matchedTopics as
 // topics filters them through isTopicMatchLabel().
@@ -1486,7 +1490,7 @@ function isTopicMatchLabel(label) {
 }
 
 /** The words that actually give a topic its identity. */
-function topicSignature(phrase) {
+function topicKeyTokens(phrase) {
     return normalizeTopic(phrase)
         .split(/[^a-z0-9]+/)
         .filter(w => w.length > 2 && !TOPIC_STOPWORDS.has(w));
@@ -1776,7 +1780,7 @@ function getBurnedSignatures() {
             n: burned.length,
             builtAt: Date.now(),
             exact: new Set(active),
-            sigs: active.map(topicSignature).filter(s => s.length > 0),
+            sigs: active.map(topicKeyTokens).filter(s => s.length > 0),
         };
     }
     return _burnedSigCache;
@@ -1797,7 +1801,7 @@ function isBurned(phrase) {
     if (exact.has(normalized)) return true;
     if (isRejectedByFacet(normalized)) return true;
 
-    const sig = topicSignature(normalized);
+    const sig = topicKeyTokens(normalized);
     if (sig.length === 0) return false;
     const sigSet = new Set(sig);
     // The candidate must contain EVERY word of some burned topic's identity.
@@ -1864,13 +1868,13 @@ function burnTopic(phrase) {
     // 4. Demote the siblings that share its identity. This is the part that
     //    generalises: burning "hazard analysis" should also cost "hazard
     //    assessment" and "hazard protocols", not leave them at full weight.
-    const sig = topicSignature(normalized);
+    const sig = topicKeyTokens(normalized);
     const demoted = [];
     if (sig.length > 0) {
         (state.topics || []).forEach(t => {
             const tp = t.phrase.toLowerCase();
             if (tp === normalized) return;
-            const shared = topicSignature(tp).filter(w => sig.includes(w)).length;
+            const shared = topicKeyTokens(tp).filter(w => sig.includes(w)).length;
             // Needs to share the burned topic's whole identity, not one word.
             if (shared === sig.length && t.weight > 0) {
                 t.weight = Math.max(0, t.weight - 4);
@@ -2338,17 +2342,17 @@ function loadState() {
     // Migration helper
     function getStoredItem(key) {
         const prefixedKey = getProfileKey(key);
-        let val = localStorage.getItem(prefixedKey);
-        if (val === null && state.currentProfile === "default") {
+        let storedValue = localStorage.getItem(prefixedKey);
+        if (storedValue === null && state.currentProfile === "default") {
             // Check legacy un-prefixed key
             const legacyVal = localStorage.getItem(`wallgarden_${key}`);
             if (legacyVal !== null) {
                 debug(`[Profile Migration] Migrating legacy key wallgarden_${key} to ${prefixedKey}`);
                 localStorage.setItem(prefixedKey, legacyVal);
-                val = legacyVal;
+                storedValue = legacyVal;
             }
         }
-        return val;
+        return storedValue;
     }
 
     const rawChannels = getStoredItem("channels");
@@ -2819,7 +2823,7 @@ function isTopicRetired(t, now) {
  * Delegates to topicSignalTotal() so both readers normalize the phrase key and
  * sum across clients identically.
  */
-function topicSignalTotals(phrase) {
+function topicImpAndPlayTotals(phrase) {
     return {
         imp: topicSignalTotal(phrase, "imp"),
         plays: topicSignalTotal(phrase, "play")
@@ -3013,7 +3017,7 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
     topics.forEach(t => {
         if (!t) return;
         const phrase = normalizeTopic(t.phrase);
-        const { imp, plays } = topicSignalTotals(phrase);
+        const { imp, plays } = topicImpAndPlayTotals(phrase);
         const likes = likeCounts[phrase] || 0;
         let reason;
         const rule = broadTopicRule(phrase);
@@ -3078,9 +3082,6 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
     }
     return { dryRun: !!dryRun, before, after: topics.length, retired, deferred, wouldRetire, spared };
 }
-
-/** @deprecated use retireBroadTopics; kept so existing callers keep compiling. */
-function purgeBroadTopics(dryRun = false) { return retireBroadTopics({ dryRun }); }
 
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
@@ -3198,7 +3199,7 @@ function resetDiscoveryFeed(opts) {
         // Server-retired evidence: shown >= 8 times, never played, likes decayed
         // below a quarter. Keep the topic (it was earned) but demote it to the
         // adjacent band instead of re-promoting it to core weight >= 10.
-        const { imp, plays } = topicSignalTotals(k);
+        const { imp, plays } = topicImpAndPlayTotals(k);
         const retired = imp >= TOPIC_RETIRE.minImpressions && plays === 0 && likes < TOPIC_RETIRE.likeFloor;
         // Retain the stored role/weight where there is one: the reset is a
         // provenance clean-up, not a re-derivation that erases the ledger.
@@ -3337,6 +3338,12 @@ function countedFetch(url, opts) {
     return fetch(url, opts);
 }
 
+// Error for a non-OK backend response, carrying the first 200 chars of its body.
+async function backendStatusError(resp) {
+    const errBody = await resp.text().catch(() => "");
+    return new Error(`Backend returned ${resp.status}: ${errBody.substring(0, 200)}`);
+}
+
 window.wgCallStats = function () {
     const stats = state.llmCallStats || {};
     const total = Object.values(stats).reduce((a, r) => a + r.n, 0);
@@ -3434,7 +3441,7 @@ function recordTopicSignal(topic, kind, dedupeKey, view) {
     // spawned via /similar (t.parent) cannot spawn grandchildren until it has
     // earned at least 1 play or recent like.
     const canExpand = kind !== "imp" && (() => {
-        const entry = (state.topics || []).find(t => normalizeTopic(t.phrase) === phrase);
+        const entry = findStateTopic(phrase);
         if (entry && entry.parent) {
             const likes = (buildTopicLikeCounts()[phrase] || 0);
             const plays = topicSignalTotal(phrase, "play");
@@ -4284,14 +4291,14 @@ function schedulePushRemoteState() {
 async function pushRemoteState() {
     if (!WG_SYNC_ENABLED) return;
     try {
-        const res = await fetch(`/sync/${WG_SYNC_KEY}`, {
+        const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ fields: _wgSyncSnapshot() })
         });
-        if (res.ok) {
-            const data = await res.json();
-            _wgApplyRemoteFields(data.fields);  // pick up other browsers' merged changes
+        if (syncResponse.ok) {
+            const syncPayload = await syncResponse.json();
+            _wgApplyRemoteFields(syncPayload.fields);  // pick up other browsers' merged changes
         }
     } catch (e) {
         debug("[Sync] push failed:", e && e.message);
@@ -4301,10 +4308,10 @@ async function pushRemoteState() {
 async function pullRemoteState() {
     if (!WG_SYNC_ENABLED) return;
     try {
-        const res = await fetch(`/sync/${WG_SYNC_KEY}`);
-        if (res.ok) {
-            const data = await res.json();
-            _wgApplyRemoteFields(data.fields);
+        const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`);
+        if (syncResponse.ok) {
+            const syncPayload = await syncResponse.json();
+            _wgApplyRemoteFields(syncPayload.fields);
             // Upload our local-only decisions so the server has the full picture
             schedulePushRemoteState();
         }
@@ -5332,9 +5339,9 @@ async function resolveAndAddChannel(query) {
             if (!resp.ok) throw new Error("Could not reach YouTube to resolve handle");
             const text = await resp.text();
             
-            const match = text.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/);
-            if (match && match[1]) {
-                channelId = match[1];
+            const canonicalId = canonicalChannelIdFromHtml(text);
+            if (canonicalId) {
+                channelId = canonicalId;
                 const titleMatch = text.match(/<title>(.*?) - YouTube<\/title>/);
                 channelName = titleMatch ? titleMatch[1] : query;
             } else {
@@ -5364,6 +5371,54 @@ async function resolveAndAddChannel(query) {
     }
 }
 
+// Pull the ytInitialData JSON blob out of a YouTube HTML page by scanning its
+// <script> tags (search results). Returns null when no script carries a
+// parseable blob.
+function parseYtInitialDataFromScripts(htmlText) {
+    const doc = new DOMParser().parseFromString(htmlText, "text/html");
+    for (const script of doc.querySelectorAll("script")) {
+        if (!script.textContent.includes("ytInitialData")) continue;
+        const text = script.textContent;
+        const startIndex = text.indexOf("ytInitialData =");
+        if (startIndex === -1) continue;
+        const jsonStart = text.indexOf("{", startIndex);
+        if (jsonStart === -1) continue;
+        let jsonText = text.substring(jsonStart);
+        const endIndex = jsonText.lastIndexOf("}");
+        if (endIndex !== -1) {
+            jsonText = jsonText.substring(0, endIndex + 1);
+        }
+        try {
+            return JSON.parse(jsonText);
+        } catch (e) {
+            console.error("JSON parse error in ytInitialData", e);
+        }
+    }
+    return null;
+}
+
+// Regex variant for channel pages: the first `ytInitialData = {...};` match,
+// parsed (throws on malformed JSON); null when the page has none.
+function parseYtInitialDataByRegex(html) {
+    const match = html.match(/ytInitialData\s*=\s*({.+?});/);
+    return match ? JSON.parse(match[1]) : null;
+}
+
+const CANONICAL_CHANNEL_LINK_RE = /<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/;
+
+/** The UC… id from a channel page's canonical link, or null. */
+function canonicalChannelIdFromHtml(html) {
+    const match = html.match(CANONICAL_CHANNEL_LINK_RE);
+    return match && match[1] ? match[1] : null;
+}
+
+/** Resolve "@handle" to its UC… channel id via the proxy; "" when unresolved. */
+async function fetchChannelIdForHandle(handle) {
+    const resp = await fetch(`/youtube/@${handle.substring(1)}`);
+    if (!resp.ok) return "";
+    return canonicalChannelIdFromHtml(await resp.text()) || "";
+}
+
 // Scrape YouTube search results for channels using the Nginx proxy
 async function searchChannelsOnYouTube(query) {
     const url = `/youtube/results?search_query=${encodeURIComponent(query)}`;
@@ -5371,32 +5426,7 @@ async function searchChannelsOnYouTube(query) {
     if (!resp.ok) throw new Error("Search request failed.");
     const htmlText = await resp.text();
 
-    let ytData = null;
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(htmlText, "text/html");
-    const scripts = doc.querySelectorAll("script");
-    for (const script of scripts) {
-        if (script.textContent.includes("ytInitialData")) {
-            const text = script.textContent;
-            const startIndex = text.indexOf("ytInitialData =");
-            if (startIndex !== -1) {
-                const jsonStart = text.indexOf("{", startIndex);
-                if (jsonStart !== -1) {
-                    let jsonText = text.substring(jsonStart);
-                    const endIndex = jsonText.lastIndexOf("}");
-                    if (endIndex !== -1) {
-                        jsonText = jsonText.substring(0, endIndex + 1);
-                    }
-                    try {
-                        ytData = JSON.parse(jsonText);
-                        break;
-                    } catch (e) {
-                        console.error("JSON parse error in ytInitialData", e);
-                    }
-                }
-            }
-        }
-    }
+    const ytData = parseYtInitialDataFromScripts(htmlText);
 
     if (!ytData) {
         throw new Error("Could not parse search data from YouTube.");
@@ -5446,11 +5476,11 @@ async function searchChannelsOnYouTube(query) {
 // Render search results inline
 function renderFuzzySearchResults(channels) {
     const container = document.getElementById("search-results-container");
-    const list = document.getElementById("search-results-list");
-    list.innerHTML = "";
+    const resultsListEl = document.getElementById("search-results-list");
+    resultsListEl.innerHTML = "";
 
     if (channels.length === 0) {
-        list.innerHTML = `<div class="input-hint" style="padding: 1rem 0;">No matching channels found. Try typing a more specific name.</div>`;
+        resultsListEl.innerHTML = `<div class="input-hint" style="padding: 1rem 0;">No matching channels found. Try typing a more specific name.</div>`;
         container.classList.remove("hidden");
         return;
     }
@@ -5483,7 +5513,7 @@ function renderFuzzySearchResults(channels) {
             syncFeeds(); // Trigger sync for the new channel
         });
 
-        list.appendChild(row);
+        resultsListEl.appendChild(row);
     });
 
     container.classList.remove("hidden");
@@ -5620,26 +5650,19 @@ async function syncFeeds() {
                     const controller = new AbortController();
                     // Increased timeout to 120s to allow fetching all videos from the channel
                     const timeoutId = setTimeout(() => controller.abort(), 120000);
-                    const response = await fetch("/scraper/collect", {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json"
-                        },
-                        body: JSON.stringify({
-                            source: "youtube",
-                            channels: [channel.id],
-                            limit: 10,
-                            days_back: 0,
-                            require_transcript: false,
-                            sort: "date"
-                        }),
-                        signal: controller.signal
-                    });
+                    const response = await postScraperCollect({
+                        source: "youtube",
+                        channels: [channel.id],
+                        limit: 10,
+                        days_back: 0,
+                        require_transcript: false,
+                        sort: "date"
+                    }, controller.signal);
                     clearTimeout(timeoutId);
                     if (response.ok) {
-                        const data = await response.json();
-                        if (data && Array.isArray(data.items)) {
-                            data.items.forEach(item => {
+                        const collectResult = await response.json();
+                        if (collectResult && Array.isArray(collectResult.items)) {
+                            collectResult.items.forEach(item => {
                                 videos.push({
                                     id: item.video_id,
                                     title: item.title,
@@ -5650,8 +5673,8 @@ async function syncFeeds() {
                                 });
                             });
                             
-                            if (data.items.length > 0 && data.items[0].channel && channel.name.includes("...")) {
-                                channel.name = data.items[0].channel;
+                            if (collectResult.items.length > 0 && collectResult.items[0].channel && channel.name.includes("...")) {
+                                channel.name = collectResult.items[0].channel;
                             }
                             success = true;
                         }
@@ -5796,15 +5819,17 @@ function invalidateScoreCache() {
 // /youtube/results HTML fallback so those videos aren't signal-blind.
 function parseYtViewsText(text) {
     if (!text) return null;
-    const m = String(text).replace(/,/g, "").match(/([\d.]+)\s*([KMB])?/i);
+    return parseAbbreviatedCount(text);
+}
+
+// "1,234" / "52.3K" / "1.2M views" -> integer; null when no number is present.
+function parseAbbreviatedCount(text) {
+    const m = String(text).replace(/,/g, "").match(/([\d.]+)\s*([kmb])?/i);
     if (!m) return null;
-    let n = parseFloat(m[1]);
+    const n = parseFloat(m[1]);
     if (isNaN(n)) return null;
-    const suffix = (m[2] || "").toUpperCase();
-    if (suffix === "K") n *= 1e3;
-    else if (suffix === "M") n *= 1e6;
-    else if (suffix === "B") n *= 1e9;
-    return Math.round(n);
+    const multiplier = { k: 1e3, m: 1e6, b: 1e9 }[(m[2] || "").toLowerCase()] || 1;
+    return Math.round(n * multiplier);
 }
 
 function parseYtDurationText(text) {
@@ -6272,7 +6297,7 @@ function recordFeedShown(videos, mode) {
             // Stream mixer (§4.2): subject cluster, title signature and the
             // emitted position. Backfilled on load for legacy rows.
             cluster: topicClusterOf(topic),
-            sig: topicTitleSignature(v.title || topic),
+            sig: videoTitleSignature(v.title || topic),
             pos: nextPos++,
             channel: (v.channelName || "").toLowerCase(),
             // Channel-quality (B1) and the cross-slate channel cap (B3) join
@@ -6569,12 +6594,12 @@ function scoreDiscoveryVideo(video, ctx) {
 
     // watchability: duration fit minus clickbait styling & classification penalty
     let durFit = 0.6;
-    const d = video.duration;
-    if (typeof d === "number" && d > 0) {
-        if (d < 60) durFit = 0.15;          // Shorts
-        else if (d < 120) durFit = 0.5;
-        else if (d <= 30 * 60) durFit = 1.0;
-        else if (d <= 90 * 60) durFit = 0.7;
+    const durationSecs = video.duration;
+    if (typeof durationSecs === "number" && durationSecs > 0) {
+        if (durationSecs < 60) durFit = 0.15;          // Shorts
+        else if (durationSecs < 120) durFit = 0.5;
+        else if (durationSecs <= 30 * 60) durFit = 1.0;
+        else if (durationSecs <= 90 * 60) durFit = 0.7;
         else durFit = 0.4;
     }
     let penalty = classificationPenalty;
@@ -6711,16 +6736,7 @@ async function resolveAndInspectChannelByName(channelName) {
     try {
         let channelId = "";
         if (channelName.startsWith("@")) {
-            const cleanHandle = channelName.substring(1);
-            const resolveUrl = `/youtube/@${cleanHandle}`;
-            const resp = await fetch(resolveUrl);
-            if (resp.ok) {
-                const text = await resp.text();
-                const match = text.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/);
-                if (match && match[1]) {
-                    channelId = match[1];
-                }
-            }
+            channelId = await fetchChannelIdForHandle(channelName);
         }
         
         if (!channelId) {
@@ -6792,12 +6808,7 @@ async function fetchChannelFeedOnDemand(channelId, channelName) {
                 </div>
             `;
             document.getElementById("btn-inspect-error-back").addEventListener("click", () => {
-                if (state.lastViewBeforeInspect) {
-                    state.currentView = state.lastViewBeforeInspect;
-                    state.lastViewBeforeInspect = null;
-                } else {
-                    state.currentView = "subscriptions";
-                }
+                restoreViewBeforeInspect();
                 renderFeed();
             });
         }
@@ -7337,6 +7348,63 @@ function renderCard(video, targetContainer) {
     targetContainer.appendChild(card);
 }
 
+// Leave the channel-inspect view for the view it was opened from.
+function restoreViewBeforeInspect() {
+    if (state.lastViewBeforeInspect) {
+        state.currentView = state.lastViewBeforeInspect;
+        state.lastViewBeforeInspect = null;
+    } else {
+        state.currentView = "subscriptions";
+    }
+}
+
+// Unhide the feed's empty-state panel with a custom icon (null keeps the
+// current one), heading and body text.
+function showEmptyStateMessage(emptyState, iconName, heading, body) {
+    emptyState.classList.remove("hidden");
+    const emptyIcon = iconName ? emptyState.querySelector(".empty-icon") : null;
+    const emptyH3 = emptyState.querySelector("h3");
+    const emptyP = emptyState.querySelector("p");
+    if (emptyIcon) emptyIcon.innerHTML = icon(iconName, 48);
+    if (emptyH3) emptyH3.textContent = heading;
+    if (emptyP) emptyP.textContent = body;
+}
+
+// A cached subscription video with its topic score and matches attached.
+function withSubscriptionScore(v) {
+    const evaluation = getScoreAndMatches(v);
+    return {
+        ...v,
+        score: evaluation.score,
+        matchedTopics: evaluation.matches,
+        isDiscover: false
+    };
+}
+
+function dropBlockedAndLowScore(videos) {
+    return videos.filter(video => !isChannelBlocked(video.channelId, video.channelName) && video.score > -10);
+}
+
+function compareScoreDesc(a, b) {
+    return b.score - a.score;
+}
+
+// Videos scoring >= 5 rank ahead of the rest, then by score.
+function compareScoreTierThenScore(a, b) {
+    if (a.score >= 5 && b.score < 5) return -1;
+    if (b.score >= 5 && a.score < 5) return 1;
+    return b.score - a.score;
+}
+
+// Sort in place: newest first under the "date" sort setting, else `compareScore`.
+function sortVideosForFeed(videos, compareScore) {
+    if (state.settings.discoverySortOrder === "date") {
+        videos.sort((a, b) => (b.published || 0) - (a.published || 0));
+    } else {
+        videos.sort(compareScore);
+    }
+}
+
 // Load and Render Video Grid
 function renderFeed() {
     clearRenderTimeouts();
@@ -7448,13 +7516,8 @@ function renderFeed() {
         if (state.topics.filter(t => t.weight > 0).length === 0) {
             grid.innerHTML = "";
             // Show new profile CTA
-            emptyState.classList.remove("hidden");
-            const emptyIcon = emptyState.querySelector(".empty-icon");
-            const emptyH3 = emptyState.querySelector("h3");
-            const emptyP = emptyState.querySelector("p");
-            if (emptyIcon) emptyIcon.innerHTML = icon("sprout", 48);
-            if (emptyH3) emptyH3.textContent = "Welcome to your new profile!";
-            if (emptyP) emptyP.textContent = "Add your first topic in Settings (Topics & Filters) to start discovering videos.";
+            showEmptyStateMessage(emptyState, "sprout", "Welcome to your new profile!",
+                "Add your first topic in Settings (Topics & Filters) to start discovering videos.");
             return;
         }
 
@@ -7537,13 +7600,8 @@ function renderFeed() {
         if (shortsShelf) shortsShelf.classList.add("hidden");
         
         if (state.channels.length === 0) {
-            emptyState.classList.remove("hidden");
-            const emptyIcon = emptyState.querySelector(".empty-icon");
-            const emptyH3 = emptyState.querySelector("h3");
-            const emptyP = emptyState.querySelector("p");
-            if (emptyIcon) emptyIcon.innerHTML = icon("tv", 48);
-            if (emptyH3) emptyH3.textContent = "No subscriptions yet";
-            if (emptyP) emptyP.textContent = "Add channels via Settings or subscribe from video cards.";
+            showEmptyStateMessage(emptyState, "tv", "No subscriptions yet",
+                "Add channels via Settings or subscribe from video cards.");
             return;
         }
         
@@ -7635,12 +7693,7 @@ function renderFeed() {
         backBtn.className = "btn btn-secondary btn-sm";
         backBtn.innerHTML = "← Back";
         backBtn.addEventListener("click", () => {
-            if (state.lastViewBeforeInspect) {
-                state.currentView = state.lastViewBeforeInspect;
-                state.lastViewBeforeInspect = null;
-            } else {
-                state.currentView = "subscriptions";
-            }
+            restoreViewBeforeInspect();
             document.querySelectorAll(".nav-item").forEach(btn => {
                 if (btn.dataset.view === state.currentView) btn.classList.add("active");
                 else btn.classList.remove("active");
@@ -7700,12 +7753,7 @@ function renderFeed() {
                 recordChannelNegative(channelName, channelId, "block", []);
             }
             showToast(`Blocked ${channelName}`, "danger");
-            if (state.lastViewBeforeInspect) {
-                state.currentView = state.lastViewBeforeInspect;
-                state.lastViewBeforeInspect = null;
-            } else {
-                state.currentView = "subscriptions";
-            }
+            restoreViewBeforeInspect();
             renderFeed();
         });
         backRow.appendChild(headerActions);
@@ -7724,38 +7772,18 @@ function renderFeed() {
         }
         
         if (channelVideos.length === 0) {
-            emptyState.classList.remove("hidden");
-            const emptyH3 = emptyState.querySelector("h3");
-            const emptyP = emptyState.querySelector("p");
-            if (emptyH3) emptyH3.textContent = "No cached videos";
-            if (emptyP) emptyP.textContent = "Try syncing feeds to load videos for this channel.";
+            showEmptyStateMessage(emptyState, null, "No cached videos",
+                "Try syncing feeds to load videos for this channel.");
             return;
         }
         
-        let scored = channelVideos.map(v => {
-            const evaluation = getScoreAndMatches(v);
-            return {
-                ...v,
-                score: evaluation.score,
-                matchedTopics: evaluation.matches,
-                isDiscover: false
-            };
-        });
+        let scored = channelVideos.map(withSubscriptionScore);
         
         // Separate shorts
-        let shorts = [];
-        if (state.settings.muteShorts) {
-            scored = scored.filter(v => !isShortVideo(v));
-        } else {
-            shorts = scored.filter(isShortVideo);
-            scored = scored.filter(v => !isShortVideo(v));
-        }
+        const shorts = state.settings.muteShorts ? [] : scored.filter(isShortVideo);
+        scored = scored.filter(v => !isShortVideo(v));
         
-        if (state.settings.discoverySortOrder === "date") {
-            scored.sort((a, b) => (b.published || 0) - (a.published || 0));
-        } else {
-            scored.sort((a, b) => b.score - a.score);
-        }
+        sortVideosForFeed(scored, compareScoreDesc);
         
         if (shorts.length > 0) {
             shortsShelf.classList.remove("hidden");
@@ -7776,13 +7804,7 @@ function renderFeed() {
         let redditVideos = [];
         Object.values(state.cache.videos).forEach(channelVideos => {
             channelVideos.forEach(v => {
-                const evaluation = getScoreAndMatches(v);
-                const enriched = {
-                    ...v,
-                    score: evaluation.score,
-                    matchedTopics: evaluation.matches,
-                    isDiscover: false
-                };
+                const enriched = withSubscriptionScore(v);
                 if (v.channelId && v.channelId.startsWith("reddit:")) {
                     redditVideos.push(enriched);
                 } else {
@@ -7791,28 +7813,12 @@ function renderFeed() {
             });
         });
         
-        subVideos = subVideos.filter(video => {
-            const isBlockedChannel = isChannelBlocked(video.channelId, video.channelName);
-            return !isBlockedChannel && video.score > -10;
-        });
+        subVideos = dropBlockedAndLowScore(subVideos);
         
-        let subShorts = [];
-        if (state.settings.muteShorts) {
-            subVideos = subVideos.filter(v => !isShortVideo(v));
-        } else {
-            subShorts = subVideos.filter(isShortVideo);
-            subVideos = subVideos.filter(v => !isShortVideo(v));
-        }
+        const subShorts = state.settings.muteShorts ? [] : subVideos.filter(isShortVideo);
+        subVideos = subVideos.filter(v => !isShortVideo(v));
         
-        if (state.settings.discoverySortOrder === "date") {
-            subVideos.sort((a, b) => (b.published || 0) - (a.published || 0));
-        } else {
-            subVideos.sort((a, b) => {
-                if (a.score >= 5 && b.score < 5) return -1;
-                if (b.score >= 5 && a.score < 5) return 1;
-                return b.score - a.score;
-            });
-        }
+        sortVideosForFeed(subVideos, compareScoreTierThenScore);
         
         const initialSubVideos = subVideos.slice(0, 50);
         
@@ -7826,7 +7832,7 @@ function renderFeed() {
         if (redditVideos.length > 0 && redditShelf && redditGrid) {
             redditShelf.classList.remove("hidden");
             const redditFragment = document.createDocumentFragment();
-            redditVideos.sort((a, b) => b.score - a.score).slice(0, 15).forEach(vid => renderCard(vid, redditFragment));
+            redditVideos.sort(compareScoreDesc).slice(0, 15).forEach(vid => renderCard(vid, redditFragment));
             redditGrid.appendChild(redditFragment);
         }
         
@@ -7848,36 +7854,17 @@ function renderFeed() {
         
         let allVideos = [];
         Object.values(state.cache.videos).forEach(channelVideos => {
-            channelVideos.forEach(v => {
-                const evaluation = getScoreAndMatches(v);
-                allVideos.push({
-                    ...v,
-                    score: evaluation.score,
-                    matchedTopics: evaluation.matches,
-                    isDiscover: false
-                });
-            });
+            channelVideos.forEach(v => allVideos.push(withSubscriptionScore(v)));
         });
         
-        allVideos = allVideos.filter(video => {
-            const isBlockedChannel = isChannelBlocked(video.channelId, video.channelName);
-            return !isBlockedChannel && video.score > -10;
-        });
+        allVideos = dropBlockedAndLowScore(allVideos);
         
         allVideos = allVideos.filter(v => 
             (v.title && v.title.toLowerCase().includes(queryTerm)) || 
             (v.channelName && v.channelName.toLowerCase().includes(queryTerm))
         );
         
-        if (state.settings.discoverySortOrder === "date") {
-            allVideos.sort((a, b) => (b.published || 0) - (a.published || 0));
-        } else {
-            allVideos.sort((a, b) => {
-                if (a.score >= 5 && b.score < 5) return -1;
-                if (b.score >= 5 && a.score < 5) return 1;
-                return b.score - a.score;
-            });
-        }
+        sortVideosForFeed(allVideos, compareScoreTierThenScore);
         
         if (sessionTopicSearchCache[queryTerm] === undefined && !topicSearchLoading[queryTerm]) {
             fetchTopicSearchDiscovery(queryTerm);
@@ -7894,18 +7881,11 @@ function renderFeed() {
                 };
             });
             
-            discoverVideos = discoverVideos.filter(video => {
-                const isBlockedChannel = isChannelBlocked(video.channelId, video.channelName);
-                return !isBlockedChannel && video.score > -10;
-            });
+            discoverVideos = dropBlockedAndLowScore(discoverVideos);
             
             discoverVideos = discoverVideos.filter(dv => !allVideos.some(sv => sv.id === dv.id));
             
-            if (state.settings.discoverySortOrder === "date") {
-                discoverVideos.sort((a, b) => (b.published || 0) - (a.published || 0));
-            } else {
-                discoverVideos.sort((a, b) => b.score - a.score);
-            }
+            sortVideosForFeed(discoverVideos, compareScoreDesc);
         }
         
         let allShorts = [];
@@ -8571,13 +8551,13 @@ async function playViaStreamProxy(videoId, playerWrapper) {
             throw new Error(`Stream proxy returned ${response.status}: ${errText.substring(0, 200)}`);
         }
         
-        const data = await response.json();
+        const streamInfo = await response.json();
         
-        if (!data.url) {
+        if (!streamInfo.url) {
             throw new Error("No stream URL in response");
         }
         
-        debug(`[Stream Proxy] Got direct URL for ${videoId} (${data.width || "?"}x${data.height || "?"}, cached: ${data.cached})`);
+        debug(`[Stream Proxy] Got direct URL for ${videoId} (${streamInfo.width || "?"}x${streamInfo.height || "?"}, cached: ${streamInfo.cached})`);
         
         // Destroy any existing YT player
         if (window.ytPlayer) {
@@ -8588,7 +8568,7 @@ async function playViaStreamProxy(videoId, playerWrapper) {
         // Create native HTML5 video player
         playerWrapper.innerHTML = `
             <video id="yt-player-element"
-                   src="${data.url}"
+                   src="${streamInfo.url}"
                    autoplay
                    controls
                    playsinline
@@ -8858,19 +8838,19 @@ function renderQueueUI() {
     
     listEl.innerHTML = "";
     state.queue.forEach((v, index) => {
-        const item = document.createElement("div");
-        item.className = "queue-item";
-        item.style.display = "flex";
-        item.style.alignItems = "center";
-        item.style.gap = "0.5rem";
-        item.style.padding = "0.4rem";
-        item.style.borderRadius = "4px";
-        item.style.background = "var(--bg-elevated)";
-        item.style.border = "1px solid var(--border-subtle)";
-        item.style.cursor = "pointer";
-        item.style.position = "relative";
+        const queueItemEl = document.createElement("div");
+        queueItemEl.className = "queue-item";
+        queueItemEl.style.display = "flex";
+        queueItemEl.style.alignItems = "center";
+        queueItemEl.style.gap = "0.5rem";
+        queueItemEl.style.padding = "0.4rem";
+        queueItemEl.style.borderRadius = "4px";
+        queueItemEl.style.background = "var(--bg-elevated)";
+        queueItemEl.style.border = "1px solid var(--border-subtle)";
+        queueItemEl.style.cursor = "pointer";
+        queueItemEl.style.position = "relative";
         
-        item.innerHTML = `
+        queueItemEl.innerHTML = `
             <img src="https://i.ytimg.com/vi/${v.id}/default.jpg" style="width: 50px; aspect-ratio: 16/9; object-fit: cover; border-radius: 2px; flex-shrink: 0;" alt="${escapeHTML(v.title)}">
             <div style="flex: 1; min-width: 0;">
                 <div style="font-size: 0.75rem; font-weight: 500; color: var(--text-primary); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.3;">
@@ -8883,7 +8863,7 @@ function renderQueueUI() {
             <button class="btn-remove-queue" style="background: transparent; border: none; color: var(--text-muted); font-size: 0.85rem; cursor: pointer; padding: 0.2rem 0.4rem; display: flex; align-items: center; justify-content: center; flex-shrink: 0;" title="Remove from Queue">${icon("x", 12)}</button>
         `;
         
-        item.onclick = (e) => {
+        queueItemEl.onclick = (e) => {
             if (e.target.classList.contains("btn-remove-queue")) return;
             state.queue.splice(index, 1);
             saveQueue();
@@ -8891,7 +8871,7 @@ function renderQueueUI() {
             renderQueueUI();
         };
         
-        item.querySelector(".btn-remove-queue").onclick = (e) => {
+        queueItemEl.querySelector(".btn-remove-queue").onclick = (e) => {
             e.stopPropagation();
             state.queue.splice(index, 1);
             saveQueue();
@@ -8899,7 +8879,7 @@ function renderQueueUI() {
             showToast("Removed from Queue", "info");
         };
         
-        listEl.appendChild(item);
+        listEl.appendChild(queueItemEl);
     });
 }
 
@@ -9030,6 +9010,21 @@ function renderChannelsList() {
     document.getElementById("subscribed-count").textContent = state.channels.length;
 }
 
+// Escaped `text` with the first occurrence of query `q` (already lowercased)
+// wrapped in a highlight span.
+function highlightSearchMatchHtml(text, q) {
+    if (q) {
+        const idx = text.toLowerCase().indexOf(q);
+        if (idx !== -1) {
+            const before = escapeHTML(text.slice(0, idx));
+            const match = escapeHTML(text.slice(idx, idx + q.length));
+            const after = escapeHTML(text.slice(idx + q.length));
+            return `${before}<span class="topic-search-highlight">${match}</span>${after}`;
+        }
+    }
+    return escapeHTML(text);
+}
+
 function renderPreferencesLists(filterQuery) {
     const q = (filterQuery || "").trim().toLowerCase();
     
@@ -9051,16 +9046,7 @@ function renderPreferencesLists(filterQuery) {
             row.style.background = "var(--bg-elevated)";
             
             // Highlight matching text if searching
-            let displayText = escapeHTML(topic);
-            if (q) {
-                const idx = topic.toLowerCase().indexOf(q);
-                if (idx !== -1) {
-                    const before = escapeHTML(topic.slice(0, idx));
-                    const match = escapeHTML(topic.slice(idx, idx + q.length));
-                    const after = escapeHTML(topic.slice(idx + q.length));
-                    displayText = `${before}<span class="topic-search-highlight">${match}</span>${after}`;
-                }
-            }
+            const displayText = highlightSearchMatchHtml(topic, q);
             
             row.innerHTML = `
                 <span class="topic-phrase" style="font-size:0.85rem;">${displayText}</span>
@@ -9128,16 +9114,7 @@ function renderTopicsList(filterQuery) {
         const sign = topic.weight >= 0 ? "+" : "";
         
         // Highlight matching text if searching
-        let displayText = escapeHTML(topic.phrase);
-        if (q) {
-            const idx = topic.phrase.toLowerCase().indexOf(q);
-            if (idx !== -1) {
-                const before = escapeHTML(topic.phrase.slice(0, idx));
-                const match = escapeHTML(topic.phrase.slice(idx, idx + q.length));
-                const after = escapeHTML(topic.phrase.slice(idx + q.length));
-                displayText = `${before}<span class="topic-search-highlight">${match}</span>${after}`;
-            }
-        }
+        const displayText = highlightSearchMatchHtml(topic.phrase, q);
         
         row.innerHTML = `
             <span class="topic-phrase">${displayText}</span>
@@ -9516,25 +9493,18 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
             // "search shows 1-2 videos" bug. Same fix fetchVideosForTopic got.
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 30000);
-            const resp = await fetch("/scraper/collect", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify(Object.assign({
-                    source: "youtube",
-                    query: topicPhrase,
-                    limit: DISCOVER_BATCH_SIZE,
-                    offset: offset,
-                    days_back: 0,
-                    require_transcript: false,
-                    stream: true,
-                    sort: "relevance"
-                }, (state.searchEraRange && typeof WGEraWindow !== "undefined" && WGEraWindow && WGEraWindow.isActive(state.searchEraRange))
-                    ? WGEraWindow.applyToBody({}, state.searchEraRange)
-                    : {})),
-                signal: controller.signal
-            });
+            const resp = await postScraperCollect(Object.assign({
+                source: "youtube",
+                query: topicPhrase,
+                limit: DISCOVER_BATCH_SIZE,
+                offset: offset,
+                days_back: 0,
+                require_transcript: false,
+                stream: true,
+                sort: "relevance"
+            }, (state.searchEraRange && typeof WGEraWindow !== "undefined" && WGEraWindow && WGEraWindow.isActive(state.searchEraRange))
+                ? WGEraWindow.applyToBody({}, state.searchEraRange)
+                : {}), controller.signal);
             clearTimeout(timeoutId);
             if (DEBUG) debug(`[Search Debug] /scraper/collect response status: ${resp.status} (${resp.statusText})`);
             if (resp.ok) {
@@ -9567,20 +9537,20 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
                         if (line.trim()) {
                             try {
                                 if (DEBUG) debug(`[Search Debug] Parsing NDJSON line: ${line.substring(0, 120)}...`);
-                                const item = JSON.parse(line);
-                                if (item.error) {
-                                    console.warn("[Search Debug] Stream item contains error:", item.error);
+                                const streamItem = JSON.parse(line);
+                                if (streamItem.error) {
+                                    console.warn("[Search Debug] Stream item contains error:", streamItem.error);
                                     continue;
                                 }
                                 const video = {
-                                    id: item.video_id,
-                                    title: item.title,
-                                    channelName: item.channel,
+                                    id: streamItem.video_id,
+                                    title: streamItem.title,
+                                    channelName: streamItem.channel,
                                     // UC… id from the scraper (added 2026-08-22).
-                                    channelId: item.channel_id || "",
-                                    published: item.published_at ? Date.parse(item.published_at) : null,
-                                    duration: item.duration_secs,
-                                    viewCount: item.view_count,
+                                    channelId: streamItem.channel_id || "",
+                                    published: streamItem.published_at ? Date.parse(streamItem.published_at) : null,
+                                    duration: streamItem.duration_secs,
+                                    viewCount: streamItem.view_count,
                                     isDiscover: true
                                 };
 
@@ -9640,32 +9610,7 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
             if (!resp.ok) throw new Error("Search request failed.");
             const htmlText = await resp.text();
 
-            let ytData = null;
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(htmlText, "text/html");
-            const scripts = doc.querySelectorAll("script");
-            for (const script of scripts) {
-                if (script.textContent.includes("ytInitialData")) {
-                    const text = script.textContent;
-                    const startIndex = text.indexOf("ytInitialData =");
-                    if (startIndex !== -1) {
-                        const jsonStart = text.indexOf("{", startIndex);
-                        if (jsonStart !== -1) {
-                            let jsonText = text.substring(jsonStart);
-                            const endIndex = jsonText.lastIndexOf("}");
-                            if (endIndex !== -1) {
-                                jsonText = jsonText.substring(0, endIndex + 1);
-                            }
-                            try {
-                                ytData = JSON.parse(jsonText);
-                                break;
-                            } catch (e) {
-                                console.error("JSON parse error in ytInitialData", e);
-                            }
-                        }
-                    }
-                }
-            }
+            const ytData = parseYtInitialDataFromScripts(htmlText);
 
             if (!ytData) {
                 throw new Error("Could not parse search data.");
@@ -10046,8 +9991,8 @@ function buildChannelProfiles(videos) {
         cachedTitles.forEach((title, idx) => {
             if (p.titles.length >= 10 || !title || p.titles.includes(title)) return;
             p.titles.push(title);
-            const d = cachedDurations[idx];
-            p.durations.push(typeof d === "number" && Number.isFinite(d) ? d : null);
+            const cachedDuration = cachedDurations[idx];
+            p.durations.push(typeof cachedDuration === "number" && Number.isFinite(cachedDuration) ? cachedDuration : null);
         });
         if (p.subs === null && Number.isFinite(Number(cached.subs)) && cached.subs !== null) p.subs = Number(cached.subs);
         if (cached.verified === true) p.verified = true;
@@ -10318,6 +10263,16 @@ function musicSupplyQueriesForTopic(topic) {
     return Array.from(new Set(queries)).slice(0, 2);
 }
 
+// POST a yt-dlp collect request (search query or channel uploads) to scraper-service.
+function postScraperCollect(requestBody, signal) {
+    return fetch("/scraper/collect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+        signal
+    });
+}
+
 // Client-side scraper concurrency gate shared across Music Feed (priority 0)
 // and Discovery Feed preload (priority 1). Capped at 4 concurrent requests so
 // one 4-form topic fetch completes without self-deadlocking while preventing
@@ -10392,7 +10347,7 @@ async function hydrateMusicPlayerSeeds(force) {
 
             const cleanArtist = (raw) => {
                 if (!raw || typeof raw !== "string") return "";
-                const a = raw.replace(/\s*-\s*Topic$/i, "").trim().toLowerCase();
+                const a = artistKeyFromTopicChannel(raw);
                 if (!a || a.length < 2 || a.length > 45) return "";
                 if (a === "unknown" || a === "unknown artist" || a === "various artists" || a === "youtube curation") return "";
                 if (WG_NON_MUSIC_PREFIX_RE.test(a)) return "";
@@ -10487,7 +10442,7 @@ function getMusicSeeds() {
         const ch = (v.channelName || "").trim();
         const title = (v.title || "").trim();
         if (ch.endsWith(" - Topic")) {
-            const a = ch.replace(/\s*-\s*Topic$/i, "").trim().toLowerCase();
+            const a = artistKeyFromTopicChannel(ch);
             if (a && !blockedArtists.has(a) && !WG_NON_MUSIC_PREFIX_RE.test(a)) artists.add(a);
         } else if (title && WG_MUSIC_TITLE_HINT_RE.test(title)) {
             if (ch && !ch.toLowerCase().includes("records") && !ch.toLowerCase().includes("music") && !ch.toLowerCase().includes("youtube curation")) {
@@ -10525,13 +10480,13 @@ function getMusicSeeds() {
 
 function getMusicQueryList() {
     const { artists, genres, tracks } = getMusicSeeds();
-    const list = [];
+    const queries = [];
     const seen = new Set();
     const addQ = (q, artistHint) => {
         const key = String(q || "").trim().toLowerCase();
         if (!key || seen.has(key)) return;
         seen.add(key);
-        list.push(artistHint ? { query: q, artist: artistHint } : q);
+        queries.push(artistHint ? { query: q, artist: artistHint } : q);
     };
 
     // Interleave artist queries, favorite track queries, and genre queries so
@@ -10545,17 +10500,22 @@ function getMusicQueryList() {
     genres.forEach(g => {
         addQ(`${g} official audio`, "");
     });
-    if (list.length === 0) {
+    if (queries.length === 0) {
         ["synthwave official audio", "chillwave official audio", "ambient electronic official audio", "indie rock official audio", "electronic idm official audio", "downtempo official audio"].forEach(q => addQ(q, ""));
     }
-    return list.map(item => typeof item === "string" ? item : item.query);
+    return queries.map(item => typeof item === "string" ? item : item.query);
+}
+
+// "Artist - Topic" (YouTube's auto-generated artist channel) -> "artist".
+function artistKeyFromTopicChannel(channelName) {
+    return channelName.replace(/\s*-\s*Topic$/i, "").trim().toLowerCase();
 }
 
 function extractMusicArtistKey(video) {
     if (!video) return "unknown";
     const ch = (video.channelName || "").trim();
     if (ch.endsWith(" - Topic")) {
-        return ch.replace(/\s*-\s*Topic$/i, "").trim().toLowerCase();
+        return artistKeyFromTopicChannel(ch);
     }
     const title = (video.title || "").trim();
     const parts = title.split(/\s+-\s+/);
@@ -10587,23 +10547,18 @@ async function fetchMusicVideosForQuery(rawQuery) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 20000);
         try {
-            const resp = await fetch("/scraper/collect", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    source: "youtube",
-                    query,
-                    limit: 10,
-                    days_back: 0,
-                    require_transcript: false,
-                    sort: "relevance"
-                }),
-                signal: controller.signal
-            });
+            const resp = await postScraperCollect({
+                source: "youtube",
+                query,
+                limit: 10,
+                days_back: 0,
+                require_transcript: false,
+                sort: "relevance"
+            }, controller.signal);
             clearTimeout(timeoutId);
             if (!resp || !resp.ok) return [];
-            const data = await resp.json();
-            const items = (data && Array.isArray(data.items)) ? data.items : [];
+            const collectResult = await resp.json();
+            const items = (collectResult && Array.isArray(collectResult.items)) ? collectResult.items : [];
             return items.filter(item => item && item.video_id).map((item, idx) => ({
                 id: item.video_id,
                 title: item.title || "",
@@ -10888,58 +10843,6 @@ function handleTriggerIntersection() {
 // Initialize infinite scroll on load
 document.addEventListener("DOMContentLoaded", setupInfiniteScroll);
 
-// Robust JSON Parsing Utilities for LLM Responses
-function extractJsonFromText(text) {
-    if (!text) return null;
-    
-    // Try finding outer object { "topics": [...] } — use non-greedy match
-    const objectMatch = text.match(/\{\s*"topics"\s*:\s*\[[\s\S]*?\]\s*\}/);
-    if (objectMatch) {
-        try {
-            return JSON.parse(objectMatch[0]);
-        } catch (e) { /* fall through */ }
-    }
-    
-    // Try finding any JSON object { ... }
-    const anyObjMatch = text.match(/\{[\s\S]*?\}/);
-    if (anyObjMatch) {
-        try {
-            return JSON.parse(anyObjMatch[0]);
-        } catch (e) { /* fall through */ }
-    }
-    
-    // Try finding outer array [ ... ]
-    const arrayMatch = text.match(/\[\s*\{[\s\S]*?\}\s*\]/);
-    if (arrayMatch) {
-        try {
-            return JSON.parse(arrayMatch[0]);
-        } catch (e) { /* fall through */ }
-    }
-    
-    return null;
-}
-
-function parseLlmJsonResponse(content) {
-    if (!content) return null;
-    let clean = content.trim();
-    
-    // Remove markdown code blocks if present
-    if (clean.startsWith("```json")) clean = clean.substring(7);
-    else if (clean.startsWith("```")) clean = clean.substring(3);
-    if (clean.endsWith("```")) clean = clean.substring(0, clean.length - 3);
-    clean = clean.trim();
-    
-    try {
-        return JSON.parse(clean);
-    } catch (e) {
-        // Try extracting JSON substring
-        const parsed = extractJsonFromText(clean);
-        if (parsed) return parsed;
-        console.error("[JSON Parser] Failed all parsing attempts for content:", e);
-        return null;
-    }
-}
-
 // AI Topic Brainstorming Features — powered by lazy-tool-service backend
 
 async function fetchWallgardenModels() {
@@ -10950,8 +10853,8 @@ async function fetchWallgardenModels() {
         const resp = await fetch("/api/wallgarden/models");
         if (!resp.ok) throw new Error(`Server returned status ${resp.status}`);
         
-        const data = await resp.json();
-        const boxes = data.boxes || [];
+        const modelsPayload = await resp.json();
+        const boxes = modelsPayload.boxes || [];
         
         if (select) select.innerHTML = '';
         let firstModel = "";
@@ -10988,9 +10891,6 @@ async function fetchWallgardenModels() {
         }
     }
 }
-
-// Keep backward-compatible alias
-const fetchPrismModels = fetchWallgardenModels;
 
 // ── Jetson pin ───────────────────────────────────────────────
 // Every wallgarden LLM call runs on the Jetson (10.0.0.30:8000). Gold Spark is
@@ -11031,6 +10931,13 @@ function getRecentLikedVideos(limit) {
     return (state.likedVideos || []).slice(-limit).reverse();
 }
 
+// "Title (Channel)" for LLM prompts; bare title when the channel is unknown or
+// the synced-video placeholder.
+function videoLabelWithChannel(v) {
+    return v.channelName && v.channelName !== "YouTube Curation"
+        ? `${v.title} (${v.channelName})` : v.title;
+}
+
 // ── Taste profile ────────────────────────────────────────────
 // Regenerate the LLM taste profile when likes have moved enough: 5+ new
 // likes since the last profile, or the profile is older than a week.
@@ -11044,8 +10951,7 @@ async function refreshTasteProfile() {
     if (!stale) return;
 
     try {
-        const videos = likedAll.map(v => v.channelName && v.channelName !== "YouTube Curation"
-            ? `${v.title} (${v.channelName})` : v.title).filter(Boolean);
+        const videos = likedAll.map(videoLabelWithChannel).filter(Boolean);
         const interests = state.topics.filter(t => t.weight > 0)
             .sort((a, b) => b.weight - a.weight).slice(0, 20).map(t => t.phrase);
         const resp = await countedFetch("/api/wallgarden/taste-profile", {
@@ -11055,11 +10961,11 @@ async function refreshTasteProfile() {
             signal: AbortSignal.timeout(120000)
         });
         if (!resp.ok) throw new Error(`Backend returned ${resp.status}`);
-        const data = await resp.json();
-        if (data && data.profile) {
+        const tasteProfilePayload = await resp.json();
+        if (tasteProfilePayload && tasteProfilePayload.profile) {
             state.tasteProfile = {
-                text: data.profile,
-                clusters: data.clusters || [],
+                text: tasteProfilePayload.profile,
+                clusters: tasteProfilePayload.clusters || [],
                 generatedAt: Date.now(),
                 likeCount: likedAll.length
             };
@@ -11078,9 +10984,6 @@ async function refreshTasteProfile() {
 function buildLikedClusters() {
     const likedAll = getRecentLikedVideos(Infinity);
     if (likedAll.length < 4) return [];
-
-    const label = v => v.channelName && v.channelName !== "YouTube Curation"
-        ? `${v.title} (${v.channelName})` : v.title;
 
     // Union-find
     const parent = likedAll.map((_, i) => i);
@@ -11127,13 +11030,13 @@ function buildLikedClusters() {
             const name = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
             // size = the cluster's real like count (videos is sliced to 10), so
             // the backend and composeTopicQueue can allocate by like share.
-            clusters.push({ name, videos: members.slice(0, 10).map(label).filter(Boolean), size: members.length, ids: members.map(v => v.id) });
+            clusters.push({ name, videos: members.slice(0, 10).map(videoLabelWithChannel).filter(Boolean), size: members.length, ids: members.map(v => v.id) });
         } else {
             leftovers.push(...members);
         }
     });
     if (leftovers.length >= 2 && clusters.length < 6) {
-        clusters.push({ name: undefined, isLeftover: true, videos: leftovers.slice(0, 10).map(label).filter(Boolean), size: leftovers.length, ids: leftovers.map(v => v.id) });
+        clusters.push({ name: undefined, isLeftover: true, videos: leftovers.slice(0, 10).map(videoLabelWithChannel).filter(Boolean), size: leftovers.length, ids: leftovers.map(v => v.id) });
     }
     return clusters;
 }
@@ -11313,13 +11216,10 @@ function buildLlmContext() {
 
     // Strongest taste signals: actual videos the user liked or saved to the
     // watchlist (including ones synced from YouTube via the extension).
-    const formatVideoSignal = v => v.channelName && v.channelName !== "YouTube Curation"
-        ? `${v.title} (${v.channelName})`
-        : v.title;
     const likedVideos = getRecentLikedVideos(15)
-        .map(formatVideoSignal).filter(Boolean);
+        .map(videoLabelWithChannel).filter(Boolean);
     const watchlist = (state.queue || []).slice(-15)
-        .map(formatVideoSignal).filter(Boolean);
+        .map(videoLabelWithChannel).filter(Boolean);
 
     return {
         interests: combinedInterests,
@@ -11419,13 +11319,13 @@ window.wgPromptAB = function () {
 
 /** What the model is being told about outcomes right now. */
 window.wgOutcomes = function () {
-    const o = buildTopicOutcomes();
-    console.log("proven :", o.proven);
-    console.log("ignored:", o.ignored);
-    console.log("slop   :", o.slop);
-    console.log(`usable: ${hasUsableOutcomes(o)} (needs >= 3 items total)`);
-    console.log(`variant this request would use: ${statsPromptEnabled() && hasUsableOutcomes(o) ? "stats" : "flat"}`);
-    return o;
+    const outcomes = buildTopicOutcomes();
+    console.log("proven :", outcomes.proven);
+    console.log("ignored:", outcomes.ignored);
+    console.log("slop   :", outcomes.slop);
+    console.log(`usable: ${hasUsableOutcomes(outcomes)} (needs >= 3 items total)`);
+    console.log(`variant this request would use: ${statsPromptEnabled() && hasUsableOutcomes(outcomes) ? "stats" : "flat"}`);
+    return outcomes;
 };
 
 // ── Liked-video topic mining ─────────────────────────────────
@@ -11727,11 +11627,10 @@ async function mineLikedVideosIntoTopics() {
                 signal: AbortSignal.timeout(120000)
             });
             if (!resp.ok) {
-                const errBody = await resp.text().catch(() => "");
-                throw new Error(`Backend returned ${resp.status}: ${errBody.substring(0, 200)}`);
+                throw await backendStatusError(resp);
             }
-            const data = await resp.json();
-            (data.extractions || []).forEach(e => {
+            const extractPayload = await resp.json();
+            (extractPayload.extractions || []).forEach(e => {
                 if (e && e.id && Array.isArray(e.topics)) {
                     // Provenance is decided HERE, where the liked video's title
                     // is known; the class rides in the mined record so replay
@@ -11746,8 +11645,8 @@ async function mineLikedVideosIntoTopics() {
             });
             // Do not count strikes when the backend reports `failed: true` (LLM
             // timeout/overload) — that failure is infrastructure, not the video.
-            if (!data || !data.failed) {
-                const extractedIds = new Set((data.extractions || []).map(e => e && e.id));
+            if (!extractPayload || !extractPayload.failed) {
+                const extractedIds = new Set((extractPayload.extractions || []).map(e => e && e.id));
                 chunk.forEach(({ id, st }) => {
                     if (extractedIds.has(id)) {
                         if (st.v.extractionAttempts) { delete st.v.extractionAttempts; attemptsChanged = true; }
@@ -11895,23 +11794,22 @@ async function generateBrainstormTopics(append, numRequests = 1) {
         });
         
         if (!resp.ok) {
-            const errBody = await resp.text().catch(() => "");
-            throw new Error(`Backend returned ${resp.status}: ${errBody.substring(0, 200)}`);
+            throw await backendStatusError(resp);
         }
         
-        const data = await resp.json();
+        const brainstormPayload = await resp.json();
         // The backend grades each topic for domain-anchoring and hands back a
         // starting weight: specific topics ("raku reduction firing") outrank
         // broad ones ("chemical reactions"), and floating abstractions
         // ("hazard analysis") are dropped before they ever reach us. Older
         // backends only return `topics`, so fall back to the flat weight.
-        const rated = Array.isArray(data.rated) && data.rated.length
-            ? data.rated
-            : (data.topics || []).map(topic => ({ topic, weight: 5 }));
+        const rated = Array.isArray(brainstormPayload.rated) && brainstormPayload.rated.length
+            ? brainstormPayload.rated
+            : (brainstormPayload.topics || []).map(topic => ({ topic, weight: 5 }));
         // Generation arm, so wgTopicMix can compare v1 (no roles) / v2
         // (roles + fit) / v2-nofit (roles, anchoring only) on outcomes.
         const gen = rated.some(r => TOPIC_ROLES.includes(r.role))
-            ? (data.rateFit === false ? "v2-nofit" : "v2")
+            ? (brainstormPayload.rateFit === false ? "v2-nofit" : "v2")
             : "v1";
         let allAddedPhrases = [];
 
@@ -12058,20 +11956,19 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
         });
 
         if (!resp.ok) {
-            const errBody = await resp.text().catch(() => "");
-            throw new Error(`Backend returned ${resp.status}: ${errBody.substring(0, 200)}`);
+            throw await backendStatusError(resp);
         }
 
-        const data = await resp.json();
+        const similarPayload = await resp.json();
         const addedPhrases = [];
         // Newer backends rate /similar output too (weight = f(anchoring, fit));
         // a topic the rater dropped is absent from `rated` and is skipped.
-        const ratedMap = Array.isArray(data.rated) && data.rated.length
-            ? new Map(data.rated.map(r => [normalizeTopic(r.topic), r]))
+        const ratedMap = Array.isArray(similarPayload.rated) && similarPayload.rated.length
+            ? new Map(similarPayload.rated.map(r => [normalizeTopic(r.topic), r]))
             : null;
-        const gen = ratedMap ? (data.rateFit === false ? "v2-nofit" : "v2") : "v1";
+        const gen = ratedMap ? (similarPayload.rateFit === false ? "v2-nofit" : "v2") : "v1";
 
-        (data.topics || []).forEach(raw => {
+        (similarPayload.topics || []).forEach(raw => {
             const phrase = normalizeTopic(raw);
             if (!phrase) return;
             const r = ratedMap ? ratedMap.get(phrase) : null;
@@ -12230,14 +12127,14 @@ function getRandomDepthQualifier() {
 // Interleave arrays round-robin so dedupe treats the query FORMS evenly.
 // (This is not era diversity — era balance is composeSlate's job.)
 function interleaveArrays(...arrays) {
-    const result = [];
+    const interleaved = [];
     const maxLen = Math.max(...arrays.map(a => a.length));
     for (let i = 0; i < maxLen; i++) {
         for (const arr of arrays) {
-            if (i < arr.length) result.push(arr[i]);
+            if (i < arr.length) interleaved.push(arr[i]);
         }
     }
-    return result;
+    return interleaved;
 }
 
 /**
@@ -12296,9 +12193,9 @@ async function classifyCandidatesWithLLM(topic, candidates) {
             clearTimeout(timeoutId);
 
             if (resp.ok) {
-                const data = await resp.json();
-                if (data && Array.isArray(data.classifications)) {
-                    data.classifications.forEach(c => {
+                const classifyPayload = await resp.json();
+                if (classifyPayload && Array.isArray(classifyPayload.classifications)) {
+                    classifyPayload.classifications.forEach(c => {
                         state.candidateClassificationCache[c.id] = {
                             classification: c.classification,
                             reason: c.reason,
@@ -12382,7 +12279,7 @@ const SLATE_DEFAULTS = {
  */
 function composeHardSlate(cand, n, o) {
     const rng = typeof o.rng === "function" ? o.rng : Math.random;
-    const temp = (typeof o.temperature === "number" && o.temperature > 0) ? o.temperature : 0;
+    const temperature = (typeof o.temperature === "number" && o.temperature > 0) ? o.temperature : 0;
     const minGap = (typeof o.minGap === "number" && o.minGap > 0) ? o.minGap : MIX_MIN_GAP;
     const mixState = (o.mixState && typeof o.mixState === "object") ? o.mixState : buildMixState(Date.now());
     const window = Array.isArray(o.mixWindow) ? o.mixWindow : (mixState.window || []);
@@ -12405,7 +12302,7 @@ function composeHardSlate(cand, n, o) {
 
     cand.forEach(c => {
         c.cluster = o.clusterOf(c.topic);
-        c.sig = topicTitleSignature(c.v && c.v.title);
+        c.sig = videoTitleSignature(c.v && c.v.title);
         c.id = c.v && c.v.id;
         c.stems = stemsFor(c.topic);
     });
@@ -12418,12 +12315,12 @@ function composeHardSlate(cand, n, o) {
     const shares = {};
     const clusterTopics = new Map();
     cand.forEach(c => {
-        const set = clusterTopics.get(c.cluster) || (clusterTopics.set(c.cluster, new Set()), clusterTopics.get(c.cluster));
-        if (c.topic) set.add(c.topic);
+        const topicsInCluster = mapGetOrInit(clusterTopics, c.cluster, () => new Set());
+        if (c.topic) topicsInCluster.add(c.topic);
     });
     const namedValues = [];
     try {
-        const idx = buildClusterIndex();
+        const idx = buildLikedClusterShareIndex();
         const leftovers = (idx && idx.leftoverNames) ? idx.leftoverNames : new Set();
         if (idx && idx.topicToCluster && idx.topicToCluster.size) {
             clusterList.forEach(cl => {
@@ -12565,8 +12462,8 @@ function composeHardSlate(cand, n, o) {
             // Prefer clusters never seen in the trailing 60-card window over
             // already-shown ones that just cleared minGap; cancels out between
             // unseen clusters so Gumbel jitter still shuffles them freely.
-            const freshBoost = !fullClusterSeen.has(cl) ? (temp > 0 ? 2.0 : 0.05) : 0;
-            const jitter = temp > 0 ? temp * 1.5 * sampleGumbel() : 0;
+            const freshBoost = !fullClusterSeen.has(cl) ? (temperature > 0 ? 2.0 : 0.05) : 0;
+            const jitter = temperature > 0 ? temperature * 1.5 * sampleGumbel() : 0;
             const effDef = baseDef + freshBoost + jitter;
             for (const c of cand) {
                 if (c.cluster !== cl || !legal(c, pos, gap, allowAdjacent, opts)) continue;
@@ -12590,7 +12487,7 @@ function composeHardSlate(cand, n, o) {
             }
         });
         if (!passing.length) return null;
-        if (temp > 0 && passing.length === 1) {
+        if (temperature > 0 && passing.length === 1) {
             const nonAdj = clusterList.filter(cl =>
                 cand.some(c => c.cluster === cl && legal(c, pos, 1, false, noExtraOpts)));
             if (nonAdj.length >= 4) {
@@ -12626,7 +12523,7 @@ function composeHardSlate(cand, n, o) {
     if (!exploreClusters.length) exploreClusters = clusterList.filter(cl => !fullClusterSeen.has(cl));
     exploreClusters = exploreClusters.slice().sort((a, b) =>
         (fullClusterSeen.get(a) || 0) - (fullClusterSeen.get(b) || 0));
-    if (temp > 0 && exploreClusters.length > 1) {
+    if (temperature > 0 && exploreClusters.length > 1) {
         // Shuffle within equal-impression tiers so the explore seat doesn't
         // deterministically walk clusterList insertion order.
         for (let i = exploreClusters.length - 1; i > 0; i--) {
@@ -12634,7 +12531,7 @@ function composeHardSlate(cand, n, o) {
             let lo = i;
             while (lo > 0 && (fullClusterSeen.get(exploreClusters[lo - 1]) || 0) === seenI) lo--;
             const j = lo + Math.floor(rng() * (i - lo + 1));
-            const tmp = exploreClusters[i]; exploreClusters[i] = exploreClusters[j]; exploreClusters[j] = tmp;
+            [exploreClusters[i], exploreClusters[j]] = [exploreClusters[j], exploreClusters[i]];
         }
     }
     const exploreSlot = Math.min(n - 1, Math.floor(rng() * n));
@@ -12710,7 +12607,7 @@ function composeHardSlate(cand, n, o) {
     // Only active when temperature > 0 (live feed). Rejects any swap that
     // introduces a new adjacency, cluster/channel/topic/sig, or stem violation
     // relative to the initial trailing window and preceding batch slots.
-    if (temp > 0 && chosen.length > 1) {
+    if (temperature > 0 && chosen.length > 1) {
         const countViolations = (seq) => {
             const lc = new Map(initCluster), lch = new Map(initChannel),
                   lt = new Map(initTopic), lsg = new Map(initSig), lst = new Map(initStem);
@@ -12744,10 +12641,10 @@ function composeHardSlate(cand, n, o) {
         for (let i = chosen.length - 1; i > 0; i--) {
             const j = Math.floor(rng() * (i + 1));
             if (i === j) continue;
-            const tmp = chosen[i]; chosen[i] = chosen[j]; chosen[j] = tmp;
+            [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
             const nextV = countViolations(chosen);
             if (nextV.hard > baseV.hard || nextV.stemV > baseV.stemV || nextV.minClGap < minGapFloor) {
-                chosen[j] = chosen[i]; chosen[i] = tmp;
+                [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
             }
         }
     }
@@ -12765,27 +12662,27 @@ function composeHardSlate(cand, n, o) {
 
 function composeSlate(pool, n, ctx) {
     const items = Array.isArray(pool) ? pool : [];
-    const o = Object.assign({}, SLATE_DEFAULTS, ctx || {});
+    const opts = Object.assign({}, SLATE_DEFAULTS, ctx || {});
     const caps = Object.assign({}, SLATE_DEFAULTS.caps, (ctx && ctx.caps) || {});
-    const p = o.targetEra || ERA_TARGET_MIX;
+    const p = opts.targetEra || ERA_TARGET_MIX;
     const size = Math.min(Math.max(0, n | 0), items.length);
     const empty = { slate: [], breakdown: { era: {}, eraRaw: {}, topic: {}, channel: {}, target: p, kl: null } };
     if (size === 0) return empty;
 
-    const now = (typeof o.now === "number") ? o.now : Date.now();
-    const relFn = o.relevance || (v => (typeof v._rankScore === "number" ? v._rankScore : 0));
-    const eraOf = o.eraOf || (v => eraBucketOf(v.published, now));
-    const topicOf = o.topicOf || (v => normalizeTopic(v._topic || v.discoveryTopic || ""));
-    const channelOf = o.channelOf || (v => ((v.channelName || "").toLowerCase() || v.channelId || ""));
+    const now = (typeof opts.now === "number") ? opts.now : Date.now();
+    const relFn = opts.relevance || (v => (typeof v._rankScore === "number" ? v._rankScore : 0));
+    const eraOf = opts.eraOf || (v => eraBucketOf(v.published, now));
+    const topicOf = opts.topicOf || (v => normalizeTopic(v._topic || v.discoveryTopic || ""));
+    const channelOf = opts.channelOf || (v => ((v.channelName || "").toLowerCase() || v.channelId || ""));
     const scale = size / SLATE_DEFAULTS.perSlate;
     const capC = Number.isFinite(caps.channel) ? Math.max(1, Math.ceil(caps.channel * scale)) : Infinity;
     const capT = Number.isFinite(caps.topic) ? Math.max(1, Math.ceil(caps.topic * scale)) : Infinity;
-    const clusterOfFn = typeof o.clusterOf === "function" ? o.clusterOf : null;
+    const clusterOfFn = typeof opts.clusterOf === "function" ? opts.clusterOf : null;
     const capCl = (clusterOfFn && Number.isFinite(caps.cluster)) ? Math.max(1, Math.ceil(caps.cluster * scale)) : Infinity;
-    const temp = (typeof o.temperature === "number" && o.temperature > 0) ? o.temperature : 0;
-    const rng = typeof o.rng === "function" ? o.rng : Math.random;
-    const shownIds = (o.shownIds && typeof o.shownIds.has === "function") ? o.shownIds : null;
-    const lastTopTopic = o.lastTopTopic ? normalizeTopic(o.lastTopTopic) : "";
+    const temperature = (typeof opts.temperature === "number" && opts.temperature > 0) ? opts.temperature : 0;
+    const rng = typeof opts.rng === "function" ? opts.rng : Math.random;
+    const shownIds = (opts.shownIds && typeof opts.shownIds.has === "function") ? opts.shownIds : null;
+    const lastTopTopic = opts.lastTopTopic ? normalizeTopic(opts.lastTopTopic) : "";
 
     const cand = items.map((v, i) => {
         const raw = eraOf(v);
@@ -12795,7 +12692,7 @@ function composeSlate(pool, n, ctx) {
                  // "recent" and can never satisfy an older bucket's share.
                  era: raw === "unknown" ? "recent" : raw,
                  topic: topicOf(v), channel: channelOf(v),
-                 cluster: (clusterOfFn && (Number.isFinite(capCl) || o.hardMix === true))
+                 cluster: (clusterOfFn && (Number.isFinite(capCl) || opts.hardMix === true))
                      ? clusterOfFn(topicOf(v)) : "",
                  shownRecently: !!(shownIds && v && v.id && shownIds.has(v.id)) };
     });
@@ -12804,10 +12701,10 @@ function composeSlate(pool, n, ctx) {
     // Bounded normalization over a FIXED 10-rank-point span, not pool min-max.
     cand.forEach(c => {
         const baseRelN = Math.max(0, Math.min(1, (c.rel - lo) / 10));
-        if (temp > 0) {
+        if (temperature > 0) {
             const u = Math.min(1 - 1e-12, Math.max(1e-12, rng()));
             const gumbel = -Math.log(-Math.log(u));
-            c.relN = baseRelN + temp * gumbel;
+            c.relN = baseRelN + temperature * gumbel;
         } else {
             c.relN = baseRelN;
         }
@@ -12816,8 +12713,8 @@ function composeSlate(pool, n, ctx) {
     // ── Hard stream mixer (plan §4.3) ──
     // Runs only when the caller supplies clusterOf AND asks for hardMix; the
     // legacy greedy path below stays untouched for every other caller.
-    if (o.hardMix === true && clusterOfFn) {
-        const { chosen: hardChosen, relaxCounts } = composeHardSlate(cand, size, o);
+    if (opts.hardMix === true && clusterOfFn) {
+        const { chosen: hardChosen, relaxCounts } = composeHardSlate(cand, size, opts);
         const eraCount = {}, eraRaw = {}, topicOwn = {}, channelOwn = {}, clusterOwn = {};
         hardChosen.forEach(c => {
             eraCount[c.era] = (eraCount[c.era] || 0) + 1;
@@ -12842,7 +12739,7 @@ function composeSlate(pool, n, ctx) {
     const used = new Set();
     const cnt = { era: {}, topic: {}, channel: {}, cluster: {} };
     const own = { topic: {}, channel: {} };
-    const prior = (o.recent && typeof o.recent === "object") ? o.recent : {};
+    const prior = (opts.recent && typeof opts.recent === "object") ? opts.recent : {};
     ["topic", "channel"].forEach(k => {
         const src = prior[k] || {};
         Object.keys(src).forEach(key => { if (src[key] > 0) cnt[k][key] = src[key]; });
@@ -12851,7 +12748,7 @@ function composeSlate(pool, n, ctx) {
     // slates (the per-slate caps only ever bounded a single batch). Raw
     // feedMix.shown counts + this slate's own picks; relaxed — like every
     // other cap — only when nothing else remains, via overCapPenalty.
-    const recentChannels = (o.recentChannels && typeof o.recentChannels === "object") ? o.recentChannels : null;
+    const recentChannels = (opts.recentChannels && typeof opts.recentChannels === "object") ? opts.recentChannels : null;
     const CROSS_CHANNEL_CAP = 3;
     const overRecentChannel = (c) => !!(recentChannels &&
         ((recentChannels[c.channel] || 0) + (own.channel[c.channel] || 0)) >= CROSS_CHANNEL_CAP);
@@ -12860,7 +12757,7 @@ function composeSlate(pool, n, ctx) {
         const mixed = {};
         ERA_BUCKETS.forEach(b => {
             const q = ((cnt.era[b] || 0) + (b === era ? 1 : 0)) / total;
-            mixed[b] = (1 - o.beta) * q + o.beta * (p[b] || 0);
+            mixed[b] = (1 - opts.beta) * q + opts.beta * (p[b] || 0);
         });
         return -klDivergence(p, mixed);
     };
@@ -12891,20 +12788,20 @@ function composeSlate(pool, n, ctx) {
             if (strict && !underCaps(c)) continue;
             const repeat = (cnt.topic[c.topic] || 0) + (cnt.channel[c.channel] || 0);
             const topRepeatPen = (slotIdx === 0 && lastTopTopic && c.topic === lastTopTopic) ? 0.35 : 0;
-            const sc = (1 - o.lambda) * c.relN + o.lambda * calibWith(c.era)
-                - o.repeatPenalty * repeat - topRepeatPen - (strict ? 0 : o.overCapPenalty * overCapCount(c));
+            const sc = (1 - opts.lambda) * c.relN + opts.lambda * calibWith(c.era)
+                - opts.repeatPenalty * repeat - topRepeatPen - (strict ? 0 : opts.overCapPenalty * overCapCount(c));
             if (sc > bestS) { bestS = sc; best = c; }
         }
         return best;
     };
 
-    let exploreLeft = o.exploreSlots || 0;
+    let exploreLeft = opts.exploreSlots || 0;
     const explorePos = Math.floor(size / 2);
     for (let slot = 0; slot < size; slot++) {
-        if (exploreLeft > 0 && slot === explorePos && typeof o.isUnexploredTopic === "function") {
+        if (exploreLeft > 0 && slot === explorePos && typeof opts.isUnexploredTopic === "function") {
             let best = null, bestRel = -Infinity;
             for (const c of cand) {
-                if (used.has(c.i) || !underCaps(c) || !o.isUnexploredTopic(c.topic)) continue;
+                if (used.has(c.i) || !underCaps(c) || !opts.isUnexploredTopic(c.topic)) continue;
                 if (c.relN > bestRel) { bestRel = c.relN; best = c; }
             }
             if (best) { take(best); exploreLeft -= 1; continue; }
@@ -13022,7 +12919,7 @@ function buildMixWindow(now) {
         let sig = r.sig;
         if (!sig) {
             const cached = (r.id && state.cache && state.cache.videos) ? state.cache.videos[r.id] : null;
-            sig = topicTitleSignature((cached && cached.title) || topic);
+            sig = videoTitleSignature((cached && cached.title) || topic);
         }
         out.push({
             id: r.id, topic, cluster,
@@ -13062,20 +12959,19 @@ function trimPoolPerTopic(pool, cap) {
     (pool || []).forEach((v, idx) => {
         if (!v) return;
         const k = normalizeTopic(v._topic || v.discoveryTopic || "");
-        const list = byTopic.get(k) || (byTopic.set(k, []), byTopic.get(k));
-        list.push({ v, idx });
+        mapGetOrInit(byTopic, k, () => []).push({ v, idx });
     });
     const keepIdxs = new Set();
-    byTopic.forEach(list => {
-        if (list.length <= limit) {
-            list.forEach(x => keepIdxs.add(x.idx));
+    byTopic.forEach(topicEntries => {
+        if (topicEntries.length <= limit) {
+            topicEntries.forEach(entry => keepIdxs.add(entry.idx));
             return;
         }
-        list.slice()
+        topicEntries.slice()
             .sort((a, b) => ((typeof b.v._rankScore === "number" ? b.v._rankScore : -Infinity) -
                              (typeof a.v._rankScore === "number" ? a.v._rankScore : -Infinity)) || (a.idx - b.idx))
             .slice(0, limit)
-            .forEach(x => keepIdxs.add(x.idx));
+            .forEach(entry => keepIdxs.add(entry.idx));
     });
     return (pool || []).filter((_, idx) => keepIdxs.has(idx));
 }
@@ -13370,18 +13266,13 @@ async function fetchVideosForTopic(topic) {
                             require_transcript: false
                         };
                         if (how && how.sp) body.sp = how.sp; else body.sort = (how && how.sort) || "relevance";
-                        const resp = await fetch("/scraper/collect", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify(body),
-                            signal: controller.signal
-                        });
+                        const resp = await postScraperCollect(body, controller.signal);
                         clearTimeout(timeoutId);
                         if (resp.ok) {
-                            const data = await resp.json();
-                            if (data && Array.isArray(data.items)) {
-                                debug(`[Smart Feed Fetch] ${label} returned ${data.items.length} videos`);
-                                return data.items;
+                            const collectResult = await resp.json();
+                            if (collectResult && Array.isArray(collectResult.items)) {
+                                debug(`[Smart Feed Fetch] ${label} returned ${collectResult.items.length} videos`);
+                                return collectResult.items;
                             }
                         }
                     } catch (err) {
@@ -13500,32 +13391,7 @@ async function fetchVideosForTopic(topic) {
             clearTimeout(timeoutId);
             if (resp.ok) {
                 const htmlText = await resp.text();
-                const parser = new DOMParser();
-                const doc = parser.parseFromString(htmlText, "text/html");
-                const scripts = doc.querySelectorAll("script");
-                let ytData = null;
-                for (const script of scripts) {
-                    if (script.textContent.includes("ytInitialData")) {
-                        const text = script.textContent;
-                        const startIndex = text.indexOf("ytInitialData =");
-                        if (startIndex !== -1) {
-                            const jsonStart = text.indexOf("{", startIndex);
-                            if (jsonStart !== -1) {
-                                let jsonText = text.substring(jsonStart);
-                                const endIndex = jsonText.lastIndexOf("}");
-                                if (endIndex !== -1) {
-                                    jsonText = jsonText.substring(0, endIndex + 1);
-                                }
-                                try {
-                                    ytData = JSON.parse(jsonText);
-                                    break;
-                                } catch (e) {
-                                    console.error("JSON parse error in ytInitialData", e);
-                                }
-                            }
-                        }
-                    }
-                }
+                const ytData = parseYtInitialDataFromScripts(htmlText);
                 
                 if (ytData) {
                     const contents = ytData.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
@@ -13958,27 +13824,22 @@ async function fetchLikedChannelUploads() {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 30000);
                     try {
-                        const resp = await fetch("/scraper/collect", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                                source: "youtube",
-                                channels: [c.channelId],
-                                // Option B: finance-trusted channels get 8
-                                // uploads, every other channel keeps 6.
-                                limit: c.financeTrust > 0 ? FINANCE_SUPPLY_MAX_UPLOADS : LIKED_CHANNEL_SUPPLY_MAX_UPLOADS,
-                                days_back: 0,
-                                require_transcript: false,
-                                sort: "date"
-                            }),
-                            signal: controller.signal
-                        });
+                        const resp = await postScraperCollect({
+                            source: "youtube",
+                            channels: [c.channelId],
+                            // Option B: finance-trusted channels get 8
+                            // uploads, every other channel keeps 6.
+                            limit: c.financeTrust > 0 ? FINANCE_SUPPLY_MAX_UPLOADS : LIKED_CHANNEL_SUPPLY_MAX_UPLOADS,
+                            days_back: 0,
+                            require_transcript: false,
+                            sort: "date"
+                        }, controller.signal);
                         clearTimeout(timeoutId);
                         if (resp.ok) {
-                            const data = await resp.json();
-                            if (data && Array.isArray(data.items)) {
-                                debug(`[Liked-Channel Supply] ${c.channelName}: ${data.items.length} uploads`);
-                                return data.items;
+                            const collectResult = await resp.json();
+                            if (collectResult && Array.isArray(collectResult.items)) {
+                                debug(`[Liked-Channel Supply] ${c.channelName}: ${collectResult.items.length} uploads`);
+                                return collectResult.items;
                             }
                         }
                     } catch (err) {
@@ -14093,12 +13954,8 @@ let _channelStatsLastRunAt = 0;
 
 function parseCountText(text) {
     if (typeof text !== "string") return null;
-    const m = text.replace(/,/g, "").match(/([\d.]+)\s*([kmb])?/i);
-    if (!m) return null;
-    const n = parseFloat(m[1]);
-    if (!Number.isFinite(n) || n < 0) return null;
-    const mult = { k: 1e3, m: 1e6, b: 1e9 }[(m[2] || "").toLowerCase()] || 1;
-    return Math.round(n * mult);
+    const count = parseAbbreviatedCount(text);
+    return Number.isFinite(count) ? count : null;
 }
 
 function extractCountTextValue(node) {
@@ -14118,13 +13975,13 @@ function collectChannelStatFields(data) {
         const node = stack.pop();
         if (!node || typeof node !== "object") continue;
         for (const key in node) {
-            const val = node[key];
-            if (key === "subscriberCountText" && out.subs === null) out.subs = parseCountText(extractCountTextValue(val));
-            else if (key === "videoCountText" && out.videoCount === null) out.videoCount = parseCountText(extractCountTextValue(val));
+            const fieldValue = node[key];
+            if (key === "subscriberCountText" && out.subs === null) out.subs = parseCountText(extractCountTextValue(fieldValue));
+            else if (key === "videoCountText" && out.videoCount === null) out.videoCount = parseCountText(extractCountTextValue(fieldValue));
             else if (VERIFIED_RE.test(key)) out.verified = true;
-            else if (key === "verifiedBadge" && val) out.verified = true;
-            else if (typeof val === "string" && VERIFIED_RE.test(val)) out.verified = true;
-            if (val && typeof val === "object") stack.push(val);
+            else if (key === "verifiedBadge" && fieldValue) out.verified = true;
+            else if (typeof fieldValue === "string" && VERIFIED_RE.test(fieldValue)) out.verified = true;
+            if (fieldValue && typeof fieldValue === "object") stack.push(fieldValue);
         }
     }
     return out;
@@ -14138,9 +13995,9 @@ async function fetchOneChannelStats(channelId) {
         clearTimeout(timeoutId);
         if (!resp || !resp.ok) return null;
         const html = await resp.text();
-        const match = html.match(/ytInitialData\s*=\s*({.+?});/);
-        if (!match) return null;
-        const fields = collectChannelStatFields(JSON.parse(match[1]));
+        const ytData = parseYtInitialDataByRegex(html);
+        if (!ytData) return null;
+        const fields = collectChannelStatFields(ytData);
         return { subs: fields.subs, videoCount: fields.videoCount, verified: fields.verified };
     } catch (err) {
         clearTimeout(timeoutId);
@@ -14300,7 +14157,7 @@ function groundTopicItemLocally(item) {
     if (titles.length === 0) {
         return { topic: item.topic, verdict: "DEAD", reason: "no results" };
     }
-    const topicTokens = topicSignature(topic);
+    const topicTokens = topicKeyTokens(topic);
     const channels = new Set((item.channels || []).map(c => String(c || "").toLowerCase()).filter(Boolean));
     const views = [];
     const years = [];
@@ -14311,7 +14168,7 @@ function groundTopicItemLocally(item) {
         if (WG_CLICKBAIT_RE.test(tStr) || WG_NOVELTY_RE.test(tStr) || isRejectedByFacet(tStr)) {
             spamHits += 1;
         }
-        const tSig = new Set(topicSignature(tStr));
+        const tSig = new Set(topicKeyTokens(tStr));
         if (topicTokens.length === 0 || topicTokens.some(w => tSig.has(w))) {
             tokenMatches += 1;
         }
@@ -14353,7 +14210,7 @@ async function groundNextQueuedTopics() {
             const norm = normalizeTopic(t);
             if (!norm || state.groundingVerdicts[norm]) return false;
             if (likedSet.has(norm)) return false;
-            const entry = (state.topics || []).find(x => normalizeTopic(x.phrase) === norm);
+            const entry = findStateTopic(norm);
             if (entry && entry.role === "core") return false;
             return true;
         })
@@ -14370,22 +14227,17 @@ async function groundNextQueuedTopics() {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 15000);
                     try {
-                        const resp = await fetch("/scraper/collect", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                                source: "youtube",
-                                query: topic,
-                                limit: 8,
-                                days_back: 0,
-                                require_transcript: false,
-                                sort: "relevance"
-                            }),
-                            signal: controller.signal
-                        });
+                        const resp = await postScraperCollect({
+                            source: "youtube",
+                            query: topic,
+                            limit: 8,
+                            days_back: 0,
+                            require_transcript: false,
+                            sort: "relevance"
+                        }, controller.signal);
                         clearTimeout(timeoutId);
-                        const data = resp.ok ? await resp.json() : null;
-                        return (data && Array.isArray(data.items)) ? data.items : [];
+                        const collectResult = resp.ok ? await resp.json() : null;
+                        return (collectResult && Array.isArray(collectResult.items)) ? collectResult.items : [];
                     } catch (e) {
                         clearTimeout(timeoutId);
                         throw e;
@@ -14423,8 +14275,8 @@ async function groundNextQueuedTopics() {
                     signal: AbortSignal.timeout(5000)
                 });
                 if (resp && resp.ok) {
-                    const data = await resp.json();
-                    if (data && Array.isArray(data.verdicts)) verdicts = data.verdicts;
+                    const groundPayload = await resp.json();
+                    if (groundPayload && Array.isArray(groundPayload.verdicts)) verdicts = groundPayload.verdicts;
                 }
             } catch (e) {
                 // Fall back to deterministic in-browser scorer
@@ -14483,15 +14335,6 @@ function _preloadTopicOnce(topic) {
     });
     _preloadTopicCache.set(key, { at: now, promise });
     return promise;
-}
-
-// Fisher-Yates shuffle for unbiased randomization
-function shuffleArray(arr) {
-    for (let i = arr.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-    }
-    return arr;
 }
 
 async function fillSmartFeedPreloadBuffer() {
@@ -14912,21 +14755,11 @@ async function loadNextSmartFeedBatch() {
         // Re-check: if the user is still near the bottom after rendering,
         // schedule another batch immediately. This self-feeds until content
         // fills the viewport, then stops naturally.
-        requestAnimationFrame(() => {
-            const feedSection = document.querySelector(".feed-section");
-            if (feedSection && state.currentView === "smart-feed" && !state.smartFeedLoading) {
-                const distFromBottom = feedSection.scrollHeight - feedSection.scrollTop - feedSection.clientHeight;
-                if (distFromBottom < 1200) {
-                    debug(`[Smart Feed Batch] Still near bottom (${distFromBottom}px), loading another batch...`);
-                    loadNextSmartFeedBatch();
-                }
-            }
-        });
+        loadAnotherSmartFeedBatchIfNearBottom(true);
         return;
     }
     
     // Fallback if buffer is empty
-    let skeletonsAdded = false;
     let scrollLoader = null;
     if (state.smartFeedVideos.length === 0) {
         if (suggestionsGrid.querySelectorAll(".skeleton-card").length === 0) {
@@ -14945,7 +14778,6 @@ async function loadNextSmartFeedBatch() {
                 fragment.appendChild(skeleton);
             }
             suggestionsGrid.appendChild(fragment);
-            skeletonsAdded = true;
         }
     } else {
         const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;
@@ -14978,10 +14810,7 @@ async function loadNextSmartFeedBatch() {
     
     const topic = state.smartFeedTopicsQueue.shift();
     if (!topic) {
-        suggestionsGrid.querySelectorAll(".skeleton-card").forEach(el => el.remove());
-        if (scrollLoader) scrollLoader.remove();
-        const existingLoader = document.getElementById("smart-feed-scroll-loader");
-        if (existingLoader) existingLoader.remove();
+        removeSmartFeedLoadingPlaceholders(suggestionsGrid, scrollLoader);
         state.smartFeedLoading = false;
         return;
     }
@@ -15043,10 +14872,7 @@ async function loadNextSmartFeedBatch() {
     } catch (err) {
         console.error(`[Smart Feed] Fallback fetch failed for "${topic}":`, err);
     } finally {
-        suggestionsGrid.querySelectorAll(".skeleton-card").forEach(el => el.remove());
-        if (scrollLoader) scrollLoader.remove();
-        const existingLoader = document.getElementById("smart-feed-scroll-loader");
-        if (existingLoader) existingLoader.remove();
+        removeSmartFeedLoadingPlaceholders(suggestionsGrid, scrollLoader);
         
         state.smartFeedLoading = false;
         updateStatusText("Ready");
@@ -15054,16 +14880,30 @@ async function loadNextSmartFeedBatch() {
         fillSmartFeedPreloadBuffer();
         
         // Re-check: if user is still near the bottom, load another batch
-        requestAnimationFrame(() => {
-            const feedSection = document.querySelector(".feed-section");
-            if (feedSection && state.currentView === "smart-feed" && !state.smartFeedLoading) {
-                const distFromBottom = feedSection.scrollHeight - feedSection.scrollTop - feedSection.clientHeight;
-                if (distFromBottom < 1200) {
-                    loadNextSmartFeedBatch();
-                }
-            }
-        });
+        loadAnotherSmartFeedBatchIfNearBottom(false);
     }
+}
+
+// Next frame: keep loading Smart Feed batches while the user is still within
+// 1200px of the bottom, so content fills the viewport.
+function loadAnotherSmartFeedBatchIfNearBottom(logRecheck) {
+    requestAnimationFrame(() => {
+        const feedSection = document.querySelector(".feed-section");
+        if (feedSection && state.currentView === "smart-feed" && !state.smartFeedLoading) {
+            const distFromBottom = feedSection.scrollHeight - feedSection.scrollTop - feedSection.clientHeight;
+            if (distFromBottom < 1200) {
+                if (logRecheck) debug(`[Smart Feed Batch] Still near bottom (${distFromBottom}px), loading another batch...`);
+                loadNextSmartFeedBatch();
+            }
+        }
+    });
+}
+
+function removeSmartFeedLoadingPlaceholders(suggestionsGrid, scrollLoader) {
+    suggestionsGrid.querySelectorAll(".skeleton-card").forEach(el => el.remove());
+    if (scrollLoader) scrollLoader.remove();
+    const existingLoader = document.getElementById("smart-feed-scroll-loader");
+    if (existingLoader) existingLoader.remove();
 }
 
 // Replenish Smart Feed with diverse suggestions from pool when topics are removed
@@ -15332,38 +15172,42 @@ function initDiscoverChannels() {
     generateDiscoverChannels(false);
 }
 
+// Walk a ytInitialData tree and collect every channel reference ({id, name,
+// handle}) it carries, skipping `excludeChannelId` (the page's own channel).
+function collectChannelRefsDeep(ytData, excludeChannelId) {
+    const channels = [];
+    function findChannelsRecursive(obj) {
+        if (!obj || typeof obj !== "object") return;
+        if (obj.channelId && (obj.title || obj.displayName)) {
+            const name = obj.title?.simpleText || obj.title?.runs?.[0]?.text || obj.displayName?.runs?.[0]?.text || "";
+            const handle = obj.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || "";
+            if (obj.channelId !== excludeChannelId) {
+                channels.push({
+                    id: obj.channelId,
+                    name: name,
+                    handle: handle.startsWith("/@") ? handle.replace("/", "") : ""
+                });
+            }
+        }
+        for (const key in obj) {
+            if (obj.hasOwnProperty(key)) {
+                findChannelsRecursive(obj[key]);
+            }
+        }
+    }
+    findChannelsRecursive(ytData);
+    return channels;
+}
+
 async function scrapeFeaturedChannels(channelId) {
     try {
         const resp = await fetch(`/youtube/channel/${channelId}`);
         if (!resp.ok) return [];
         const html = await resp.text();
         
-        const match = html.match(/ytInitialData\s*=\s*({.+?});/);
-        if (!match) return [];
-        const data = JSON.parse(match[1]);
-        
-        const channels = [];
-        function findChannelsRecursive(obj) {
-            if (!obj || typeof obj !== "object") return;
-            if (obj.channelId && (obj.title || obj.displayName)) {
-                const name = obj.title?.simpleText || obj.title?.runs?.[0]?.text || obj.displayName?.runs?.[0]?.text || "";
-                const handle = obj.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || "";
-                if (obj.channelId !== channelId) {
-                    channels.push({
-                        id: obj.channelId,
-                        name: name,
-                        handle: handle.startsWith("/@") ? handle.replace("/", "") : ""
-                    });
-                }
-            }
-            for (const key in obj) {
-                if (obj.hasOwnProperty(key)) {
-                    findChannelsRecursive(obj[key]);
-                }
-            }
-        }
-        findChannelsRecursive(data);
-        return channels;
+        const ytData = parseYtInitialDataByRegex(html);
+        if (!ytData) return [];
+        return collectChannelRefsDeep(ytData, channelId);
     } catch (e) {
         console.warn("Featured channels scraping error:", e);
         return [];
@@ -15377,30 +15221,9 @@ async function searchTopicsForChannels(topic) {
         if (!resp.ok) return [];
         const html = await resp.text();
         
-        const match = html.match(/ytInitialData\s*=\s*({.+?});/);
-        if (!match) return [];
-        const data = JSON.parse(match[1]);
-        
-        const channels = [];
-        function findChannelsRecursive(obj) {
-            if (!obj || typeof obj !== "object") return;
-            if (obj.channelId && (obj.title || obj.displayName)) {
-                const name = obj.title?.simpleText || obj.title?.runs?.[0]?.text || obj.displayName?.runs?.[0]?.text || "";
-                const handle = obj.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || "";
-                channels.push({
-                    id: obj.channelId,
-                    name: name,
-                    handle: handle.startsWith("/@") ? handle.replace("/", "") : ""
-                });
-            }
-            for (const key in obj) {
-                if (obj.hasOwnProperty(key)) {
-                    findChannelsRecursive(obj[key]);
-                }
-            }
-        }
-        findChannelsRecursive(data);
-        return channels;
+        const ytData = parseYtInitialDataByRegex(html);
+        if (!ytData) return [];
+        return collectChannelRefsDeep(ytData, null);
     } catch (e) {
         console.warn("Topic channel search error:", e);
         return [];
@@ -15459,10 +15282,7 @@ async function generateDiscoverChannels(force = false) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     channels: state.channels.slice(0, 15).map(c => c.name),
-                    likedVideos: getRecentLikedVideos(15).map(v =>
-                        v.channelName && v.channelName !== "YouTube Curation"
-                            ? `${v.title} (${v.channelName})` : v.title
-                    ).filter(Boolean),
+                    likedVideos: getRecentLikedVideos(15).map(videoLabelWithChannel).filter(Boolean),
                     interests: state.topics.filter(t => t.weight > 0)
                         .sort((a, b) => b.weight - a.weight).slice(0, 15).map(t => t.phrase),
                     model,
@@ -15471,9 +15291,9 @@ async function generateDiscoverChannels(force = false) {
             });
             
             if (resp.ok) {
-                const data = await resp.json();
-                if (Array.isArray(data.channels)) {
-                    data.channels.forEach(ch => {
+                const recommendPayload = await resp.json();
+                if (Array.isArray(recommendPayload.channels)) {
+                    recommendPayload.channels.forEach(ch => {
                         if (ch.name) {
                             addRecommendation({
                                 name: ch.name,
@@ -15637,15 +15457,7 @@ function renderDiscoverChannelsView() {
                 if (!channelId) {
                     const nameToResolve = rec.handle || rec.name;
                     if (nameToResolve.startsWith("@")) {
-                        const cleanHandle = nameToResolve.substring(1);
-                        const resp = await fetch(`/youtube/@${cleanHandle}`);
-                        if (resp.ok) {
-                            const text = await resp.text();
-                            const match = text.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/);
-                            if (match && match[1]) {
-                                channelId = match[1];
-                            }
-                        }
+                        channelId = await fetchChannelIdForHandle(nameToResolve);
                     }
                     if (!channelId) {
                         const searchResults = await searchChannelsOnYouTube(rec.name);
@@ -15717,9 +15529,9 @@ async function fetchWeather() {
         
         const widget = document.getElementById("weather-widget");
         if (widget) {
-            const temp = Math.round(weatherData.current_weather.temperature);
+            const temperatureC = Math.round(weatherData.current_weather.temperature);
             widget.innerHTML = `<div style="font-size: 0.85rem; color: var(--text-muted); padding: 0.5rem 1rem; border-top: 1px solid var(--card-border); border-bottom: 1px solid var(--card-border); margin: 0.5rem 0;">
-                🌤️ ${cityDisplay}: ${temp}°C
+                🌤️ ${cityDisplay}: ${temperatureC}°C
             </div>`;
         }
     } catch (e) {
@@ -15745,12 +15557,12 @@ function newsDescriptionText(raw) {
     // Plain text for display; the result is still escaped on render. A
     // DOMParser document is inert (no script, no image loads) and decodes
     // entities such as &amp; and &nbsp; that innerHTML used to decode.
-    const str = String(raw ?? "");
+    const rawText = String(raw ?? "");
     let text;
     if (typeof DOMParser !== "undefined") {
-        text = new DOMParser().parseFromString(str, "text/html").body?.textContent ?? "";
+        text = new DOMParser().parseFromString(rawText, "text/html").body?.textContent ?? "";
     } else {
-        text = str.replace(/<[^>]*>?/g, '');
+        text = rawText.replace(/<[^>]*>?/g, '');
     }
     return text.substring(0, 200) + "...";
 }
@@ -15803,11 +15615,11 @@ async function renderNewsFeed() {
     try {
         for (const source of newsSources) {
             // Using allorigins to bypass CORS for public RSS feeds
-            const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(source.url)}`);
-            if (!res.ok) continue;
-            const data = await res.json();
+            const rssProxyResponse = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(source.url)}`);
+            if (!rssProxyResponse.ok) continue;
+            const rssProxyPayload = await rssProxyResponse.json();
             const parser = new DOMParser();
-            const xmlDoc = parser.parseFromString(data.contents, "text/xml");
+            const xmlDoc = parser.parseFromString(rssProxyPayload.contents, "text/xml");
             
             const items = xmlDoc.querySelectorAll("item");
             items.forEach(item => {
@@ -16204,16 +16016,8 @@ window.addEventListener('focus', () => {
 
 function showReconciliationPrompt(videoId) {
     // Look up the video from cache if possible
-    let videoTitle = "the video";
-    if (state.cache && state.cache.videos) {
-        for (const channelId in state.cache.videos) {
-            const v = state.cache.videos[channelId].find(vid => vid.id === videoId);
-            if (v) {
-                videoTitle = `"${v.title}"`;
-                break;
-            }
-        }
-    }
+    const cachedVideo = findCachedVideo(videoId);
+    const videoTitle = cachedVideo ? `"${cachedVideo.title}"` : "the video";
 
     // Only show if the inline player is still open for THIS video
     const inlinePlayer = document.getElementById("inline-player");
@@ -16241,9 +16045,7 @@ function showReconciliationPrompt(videoId) {
     `;
 
     banner.querySelector(".btn-mark-watched").onclick = () => {
-        if (!state.watchedHistory) state.watchedHistory = {};
-        state.watchedHistory[videoId] = Date.now();
-        localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+        markVideoWatched(videoId);
         showToast("Marked as watched in Wallgarden", "success");
         banner.remove();
     };
@@ -16259,17 +16061,30 @@ function showReconciliationPrompt(videoId) {
     }
 }
 
-// ── Extension Sync Listener (Phase 4) ─────────────
-function findVideoById(videoId) {
-    if (!videoId) return null;
-    
-    // 1. Search in cache
+function markVideoWatched(videoId) {
+    if (!state.watchedHistory) state.watchedHistory = {};
+    state.watchedHistory[videoId] = Date.now();
+    localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+}
+
+/** The subscription-cache copy of a video, or null. */
+function findCachedVideo(videoId) {
     if (state.cache && state.cache.videos) {
         for (const channelId in state.cache.videos) {
             const v = state.cache.videos[channelId].find(vid => vid.id === videoId);
             if (v) return v;
         }
     }
+    return null;
+}
+
+// ── Extension Sync Listener (Phase 4) ─────────────
+function findVideoById(videoId) {
+    if (!videoId) return null;
+    
+    // 1. Search in cache
+    const cachedVideo = findCachedVideo(videoId);
+    if (cachedVideo) return cachedVideo;
     
     // 2. Search in smartFeedVideos
     if (state.smartFeedVideos) {
@@ -16301,6 +16116,49 @@ function findVideoById(videoId) {
     }
     
     return null;
+}
+
+// Placeholder video for a synced action on a video this browser has never seen.
+function syncedVideoStub(payload, defaultTitle, description) {
+    return {
+        id: payload.videoId,
+        title: payload.title || defaultTitle,
+        channelName: payload.channelName || "YouTube Curation",
+        channelId: payload.channelId || "",
+        published: Date.now(),
+        thumbnailUrl: `https://i.ytimg.com/vi/${payload.videoId}/hqdefault.jpg`,
+        description,
+        duration: payload.duration || 0,
+        viewCount: payload.viewCount || 0
+    };
+}
+
+function recordPositiveGraphRating(video) {
+    if (state.ontologyGraph) {
+        graphProcessRating(state.ontologyGraph, {
+            ...video,
+            matchedTopics: video.matchedTopics || []
+        }, 1);
+        saveOntologyGraph();
+    }
+}
+
+/** Append to the watchlist queue unless already there; true when added. */
+function enqueueIfAbsent(video) {
+    if (state.queue.some(v => v.id === video.id)) return false;
+    state.queue.push(video);
+    saveQueue();
+    renderQueueUI();
+    return true;
+}
+
+function persistAndRerenderSyncedRating(includeLikedVideos) {
+    saveVideoRatings();
+    if (includeLikedVideos) saveLikedVideos();
+    renderFeed();
+    if (state.currentView === "liked-videos") {
+        renderLikedVideosView();
+    }
 }
 
 function handleExtensionSyncEvent(payload) {
@@ -16396,47 +16254,15 @@ function handleExtensionSyncEvent(payload) {
     if (payload.action === 'LIKE') {
         state.videoRatings[payload.videoId] = 5;
         
-        let targetVideo = null;
-        // Find full video metadata and sync to state.likedVideos
-        const video = findVideoById(payload.videoId);
-        if (video) {
-            targetVideo = video;
-            if (!state.likedVideos.some(v => v.id === video.id)) {
-                state.likedVideos.push(video);
-            }
-        } else {
-            // Fallback object using metadata from payload if available
-            const fallbackVideo = {
-                id: payload.videoId,
-                title: payload.title || "Liked Video (Synced)",
-                channelName: payload.channelName || "YouTube Curation",
-                channelId: payload.channelId || "",
-                published: Date.now(),
-                thumbnailUrl: `https://i.ytimg.com/vi/${payload.videoId}/hqdefault.jpg`,
-                description: payload.description || "Synced from YouTube Likes.",
-                duration: payload.duration || 0,
-                viewCount: payload.viewCount || 0
-            };
-            targetVideo = fallbackVideo;
-            if (!state.likedVideos.some(v => v.id === fallbackVideo.id)) {
-                state.likedVideos.push(fallbackVideo);
-            }
+        // Full video metadata when known, else a stub from the payload.
+        const likedVideo = findVideoById(payload.videoId) ||
+            syncedVideoStub(payload, "Liked Video (Synced)", payload.description || "Synced from YouTube Likes.");
+        if (!state.likedVideos.some(v => v.id === likedVideo.id)) {
+            state.likedVideos.push(likedVideo);
         }
 
-        if (state.ontologyGraph && targetVideo) {
-            graphProcessRating(state.ontologyGraph, {
-                ...targetVideo,
-                matchedTopics: targetVideo.matchedTopics || []
-            }, 1);
-            saveOntologyGraph();
-        }
-        
-        saveVideoRatings();
-        saveLikedVideos();
-        renderFeed();
-        if (state.currentView === "liked-videos") {
-            renderLikedVideosView();
-        }
+        recordPositiveGraphRating(likedVideo);
+        persistAndRerenderSyncedRating(true);
         
         showToast("Synced Like from YouTube", "success");
         if (state.currentlyPlayingId === payload.videoId) {
@@ -16454,12 +16280,7 @@ function handleExtensionSyncEvent(payload) {
             saveOntologyGraph();
         }
         
-        saveVideoRatings();
-        saveLikedVideos();
-        renderFeed();
-        if (state.currentView === "liked-videos") {
-            renderLikedVideosView();
-        }
+        persistAndRerenderSyncedRating(true);
         
         showToast("Removed Like synced from YouTube", "info");
         if (state.currentlyPlayingId === payload.videoId) {
@@ -16475,12 +16296,7 @@ function handleExtensionSyncEvent(payload) {
             saveOntologyGraph();
         }
         
-        saveVideoRatings();
-        saveLikedVideos();
-        renderFeed();
-        if (state.currentView === "liked-videos") {
-            renderLikedVideosView();
-        }
+        persistAndRerenderSyncedRating(true);
         
         showToast("Synced Dislike from YouTube", "info");
         if (state.currentlyPlayingId === payload.videoId) {
@@ -16497,11 +16313,7 @@ function handleExtensionSyncEvent(payload) {
             saveOntologyGraph();
         }
         
-        saveVideoRatings();
-        renderFeed();
-        if (state.currentView === "liked-videos") {
-            renderLikedVideosView();
-        }
+        persistAndRerenderSyncedRating(false);
         
         showToast("Removed Dislike synced from YouTube", "info");
         if (state.currentlyPlayingId === payload.videoId) {
@@ -16509,45 +16321,19 @@ function handleExtensionSyncEvent(payload) {
             if (dislikeBtn) dislikeBtn.classList.remove("active");
         }
     } else if (payload.action === 'WATCHED') {
-        if (!state.watchedHistory) state.watchedHistory = {};
-        state.watchedHistory[payload.videoId] = Date.now();
-        localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+        markVideoWatched(payload.videoId);
         showToast("Synced Watch Completion from YouTube", "success");
     } else if (payload.action === 'WATCHLIST_ADD' || payload.action === 'PLAYLIST_SAVE') {
         // User saved a video to Watch Later / a playlist on YouTube —
         // mirror it into the wallgarden queue and treat it as a positive
         // taste signal for the ontology graph.
-        let video = findVideoById(payload.videoId);
-        if (!video) {
-            video = {
-                id: payload.videoId,
-                title: payload.title || "Saved Video (Synced)",
-                channelName: payload.channelName || "YouTube Curation",
-                channelId: payload.channelId || "",
-                published: Date.now(),
-                thumbnailUrl: `https://i.ytimg.com/vi/${payload.videoId}/hqdefault.jpg`,
-                description: payload.playlistName
-                    ? `Synced from YouTube playlist "${payload.playlistName}".`
-                    : "Synced from YouTube Watch Later.",
-                duration: payload.duration || 0,
-                viewCount: payload.viewCount || 0
-            };
-        }
+        const video = findVideoById(payload.videoId) ||
+            syncedVideoStub(payload, "Saved Video (Synced)", payload.playlistName
+                ? `Synced from YouTube playlist "${payload.playlistName}".`
+                : "Synced from YouTube Watch Later.");
 
-        const alreadyQueued = state.queue.some(v => v.id === video.id);
-        if (!alreadyQueued) {
-            state.queue.push(video);
-            saveQueue();
-            renderQueueUI();
-        }
-
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, {
-                ...video,
-                matchedTopics: video.matchedTopics || []
-            }, 1);
-            saveOntologyGraph();
-        }
+        const alreadyQueued = !enqueueIfAbsent(video);
+        recordPositiveGraphRating(video);
 
         const label = payload.action === 'WATCHLIST_ADD'
             ? "⏳ Synced Watch Later from YouTube"
@@ -16565,22 +16351,10 @@ function handleExtensionSyncEvent(payload) {
         // Explicit save from the extension's on-page "Save to Wallgarden"
         // button. Routes into a specific playlist when one was chosen from the
         // picker, otherwise into the watchlist/queue.
-        let video = findVideoById(payload.videoId);
-        if (!video) {
-            video = {
-                id: payload.videoId,
-                title: payload.title || "Saved Video (Synced)",
-                channelName: payload.channelName || "YouTube Curation",
-                channelId: payload.channelId || "",
-                published: Date.now(),
-                thumbnailUrl: `https://i.ytimg.com/vi/${payload.videoId}/hqdefault.jpg`,
-                description: payload.playlistName
-                    ? `Saved from YouTube to "${payload.playlistName}".`
-                    : "Saved from YouTube via Wallgarden button.",
-                duration: payload.duration || 0,
-                viewCount: payload.viewCount || 0
-            };
-        }
+        const video = findVideoById(payload.videoId) ||
+            syncedVideoStub(payload, "Saved Video (Synced)", payload.playlistName
+                ? `Saved from YouTube to "${payload.playlistName}".`
+                : "Saved from YouTube via Wallgarden button.");
 
         const targetPlaylist = payload.playlistId ? state.playlists[payload.playlistId] : null;
         if (targetPlaylist) {
@@ -16595,24 +16369,13 @@ function handleExtensionSyncEvent(payload) {
                 ? `Already in "${targetPlaylist.name}"`
                 : `🌿 Saved to "${targetPlaylist.name}" from YouTube`, already ? "info" : "success");
         } else {
-            const already = state.queue.some(v => v.id === video.id);
-            if (!already) {
-                state.queue.push(video);
-                saveQueue();
-                renderQueueUI();
-            }
+            const already = !enqueueIfAbsent(video);
             showToast(already
                 ? "Already in Watchlist"
                 : "🌿 Saved to Watchlist from YouTube", already ? "info" : "success");
         }
 
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, {
-                ...video,
-                matchedTopics: video.matchedTopics || []
-            }, 1);
-            saveOntologyGraph();
-        }
+        recordPositiveGraphRating(video);
     }
 }
 

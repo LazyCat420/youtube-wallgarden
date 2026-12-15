@@ -99,7 +99,7 @@ console.log("Running Topic Queue Tests...\n");
   };
   for (let i = 0; i < 7; i++) like("a" + i, "Kiln Channel", "kiln building");
   for (let i = 0; i < 3; i++) like("b" + i, "Synth Channel", "eurorack patching");
-  const idx = get("buildClusterIndex")();
+  const idx = get("buildLikedClusterShareIndex")();
   const share = plain(idx.share);
   const names = Object.keys(share);
   assert.strictEqual(names.length, 2, JSON.stringify(share));
