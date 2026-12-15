@@ -52,6 +52,7 @@ const APP_STATE_KEY = "wg_app_state";
 const API_BASE_KEY = "wg_api_base";
 const MAX_PENDING = 200;
 const RETRY_ALARM = "wg-retry-pending";
+const BATCH_SYNC_ACTIONS = new Set(["FYP_AVOID_BATCH", "LIKED_SYNC_BATCH"]);
 
 function isWallgardenTab(tab) {
     return !!(tab.url && WG_APP_URL_PREFIXES.some(p => tab.url.startsWith(p)));
@@ -93,8 +94,12 @@ function withPendingLock(task) {
 async function queuePendingEvent(event) {
     return withPendingLock(async () => {
         const data = await chrome.storage.local.get([PENDING_KEY]);
+        const isBatch = BATCH_SYNC_ACTIONS.has(event.action);
         const pending = (data[PENDING_KEY] || []).filter(
-            e => !(e.videoId && e.videoId === event.videoId && e.action === event.action)
+            e => !(
+                !isBatch && !BATCH_SYNC_ACTIONS.has(e.action) &&
+                e.videoId && e.videoId === event.videoId && e.action === event.action
+            )
         );
         pending.push(event);
         await chrome.storage.local.set({ [PENDING_KEY]: pending.slice(-MAX_PENDING) });

@@ -80,6 +80,8 @@ import re
 import time
 from collections import defaultdict
 
+from signal_merge import _merge_topic_signals
+
 LIKE_HALF_LIFE_MS = 30 * 86400 * 1000
 
 # Frontier membership threshold: a topic with fewer impressions than this is
@@ -239,6 +241,26 @@ def _live_topic_signals(doc: dict | None) -> dict:
     }
 
 
+def _merged_topic_signals(doc: dict | None) -> dict[str, dict]:
+    """Return live signals keyed by normalized phrase, merging key collisions.
+
+    Distinct stored keys like ``"Kiln Firing"`` and ``" kiln firing "`` refer
+    to the same topic. Merge their per-client counters with the same high-water
+    semantics as ``signal_merge._merge_topic_signals`` instead of dropping all
+    but the newest record.
+    """
+    grouped: dict[str, dict] = {}
+    for raw_topic, rec in _live_topic_signals(doc).items():
+        topic = normalize_phrase(raw_topic)
+        if not topic:
+            continue
+        base = {topic: grouped[topic]} if topic in grouped else {}
+        merged = _merge_topic_signals(base, {topic: rec})
+        if topic in merged:
+            grouped[topic] = merged[topic]
+    return grouped
+
+
 def _signal_counts(record: dict) -> tuple[int, int, int]:
     """Return summed `(imp, play, open)` counters from one topicSignals record."""
     if not isinstance(record, dict):
@@ -264,7 +286,7 @@ def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None 
     doc = doc if isinstance(doc, dict) else {}
     ratings = doc.get("ratings") if isinstance(doc.get("ratings"), dict) else {}
     mined = doc.get("mined") if isinstance(doc.get("mined"), dict) else {}
-    signals = _live_topic_signals(doc)
+    signals = _merged_topic_signals(doc)
 
     for vid, rec in ratings.items():
         if not isinstance(rec, dict) or rec.get("r") != 5:
@@ -393,17 +415,9 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     rejected_facets = doc.get("rejectedFacets")
     rejected_facets = rejected_facets if isinstance(rejected_facets, dict) else {}
 
-    # Signal topic keys are untrusted strings; normalize them once so graph
-    # nodes and counter lookups agree with like-derived topic labels.
-    raw_signals = _live_topic_signals(doc)
-    signals: dict[str, dict] = {}
-    for raw_topic, rec in raw_signals.items():
-        topic = normalize_phrase(raw_topic)
-        if not topic:
-            continue
-        existing = signals.get(topic)
-        if existing is None or _as_int(rec.get("t")) >= _as_int(existing.get("t")):
-            signals[topic] = rec
+    # Signal topic keys are untrusted strings; normalize and merge colliding
+    # keys once so graph nodes and counter lookups agree with like labels.
+    signals = _merged_topic_signals(doc)
 
     adj: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     seed_weights: dict[str, float] = defaultdict(float)
@@ -565,10 +579,14 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
             results = []
         raw_titles = item.get("titles")
         if isinstance(raw_titles, list):
-            titles = raw_titles
+            titles = [str(t) for t in raw_titles if t]
         else:
-            titles = [r.get("title", "") for r in results if isinstance(r, dict)]
-        titles = [str(t) for t in titles if t]
+            titles = []
+        if not titles:
+            titles = [
+                str(r.get("title")) for r in results
+                if isinstance(r, dict) and r.get("title")
+            ]
         if not titles:
             verdicts.append({"topic": item["topic"], "verdict": "DEAD", "reason": "no search results"})
             continue

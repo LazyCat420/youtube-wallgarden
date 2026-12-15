@@ -72,7 +72,7 @@ self.addEventListener('fetch', (event) => {
                 const copy = response.clone();
                 cacheWritePromise = caches.open(CACHE_NAME)
                     .then((cache) => cache.put(cacheKey, copy))
-                    .catch(() => {});
+                    .catch((err) => console.warn('[SW] cache write failed:', cacheKey, err));
             }
             return response;
         });

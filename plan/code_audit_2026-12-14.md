@@ -50,7 +50,7 @@ Documented at `app/app.js:27-84`.
 - `phrase` always compared through `normalizeTopic()` (`app/app.js:1467`, trim + lowercase).
 - **Provenance (`origin`)** (`app/app.js:2015`):
   - `like-mined` — mined from liked videos (`applyMinedTopics`, `app/app.js:11492`)
-  - `hand` — user-added topic (never demoted/retired/probed)
+  - `hand` — user-added topic (exempt from broad-topic retirement, probing, and mined-origin downgrade; still removed by an explicit `burnTopic()` and its siblings can be demoted by that burn path)
   - `brainstorm` / `seed` — generated guesses (`GENERATED_TOPIC_ORIGINS`, `app/app.js:1956`)
   - `similar` — legacy `/similar` origin, still treated as generated
   - `engaged` — a generated topic that earned a like/play/graduation (`promoteTopicRole`, `app/app.js:433`)
@@ -73,7 +73,7 @@ Documented at `app/app.js:27-84`.
 | Path | Entry point | Notes |
 |---|---|---|
 | Default seeds | `DEFAULT_TOPICS` (`app/app.js:96-100`) | Three negative seeds: `gossip`, `drama`, `brainrot`, weight `-10` (burns). |
-| Hand adds | topic preference listeners (`setupTopicPrefListeners`, `app/app.js:4698`) | User-entered topics, `origin: "hand"`; never burned/retired/probed; exempt from broad gate. |
+| Hand adds | topic preference listeners (`setupTopicPrefListeners`, `app/app.js:4698`) | User-entered topics, `origin: "hand"`; exempt from broad gate/probing/retirement and mined-origin downgrade, but explicit `burnTopic()` can remove them and sibling demotion still applies. |
 | Liked-video mining | `mineLikedVideosIntoTopics()` (`app/app.js:11702`) → `applyMinedTopics()` (`app/app.js:11492`) | Batched extraction of unmined likes; tier A/B, primary vs side, near-dup collapse (`findNearDuplicateTopic` `app/app.js:1526`, `mergeNearDuplicateTopic` `app/app.js:1561`); keeps existing `hand`/`engaged` origins. |
 | Brainstorm | `generateBrainstormTopics()` (`app/app.js:11858`) → `/api/wallgarden/brainstorm` | Sends `buildLlmContext()` (`app/app.js:11141`) with `numTopics=60`, role planner, finance domain focus when earned (`brainstormDomainFocus`, `app/app.js:11850`); caps generated weight and stores `origin: "brainstorm"`; failure streak at `app/app.js:11986-11993`. |
 | Seed expansion | `generateTopicsForSeeds()` (`app/app.js:12014`) → `/api/wallgarden/similar` | Triggered by threshold crossings via agent queue (`app/app.js:3543`) or manual flows; seeds're bornRole `explore` for `imp` reason else `adjacent`; stores `origin: "seed"`, `parent`; weight capped at 6; burned/broad filtered; near-dup merge. |

@@ -925,6 +925,32 @@ def test_rank_brain_topics_handles_garbage_doc_and_normalized_signal_keys():
     assert "bad" not in by_topic
 
 
+def test_rank_brain_topics_merges_colliding_signal_keys_per_client():
+    doc = {
+        "topicSignals": {
+            "Kiln Firing": {
+                "t": 100,
+                "c": {"cA": {"imp": 2, "play": 1, "open": 0}},
+                "f": {},
+            },
+            " kiln firing ": {
+                "t": 200,
+                "c": {
+                    "cA": {"imp": 1, "play": 3, "open": 2},
+                    "cB": {"imp": 4, "play": 0, "open": 0},
+                },
+                "f": {},
+            },
+        },
+    }
+    res = rank_brain_topics(doc, deterministic=True)
+    item = {r["topic"]: r for r in res["recommendations"]}["kiln firing"]
+    # Per-client high-water: cA imp=max(2,1)=2, plays=max(1,3)=3, opens=max(0,2)=2;
+    # cB adds imp=4. Using only the newest record would report 5 impressions.
+    assert item["impressions"] == 6
+    assert item["plays"] == 3
+
+
 def test_music_feed_normalizes_since_and_non_string_topics():
     doc = {
         "ratings": {
@@ -952,6 +978,19 @@ def test_ground_topics_tolerates_non_list_results_and_titles():
         {"topic": "glaze chemistry", "titles": "not a list", "results": []},
     ])
     assert [v["verdict"] for v in verdicts] == ["DEAD", "DEAD"]
+
+
+def test_ground_topics_uses_result_titles_when_titles_list_is_empty():
+    year = time.gmtime().tm_year
+    verdicts = ground_topics_algorithmically([{
+        "topic": "kiln firing",
+        "titles": [],
+        "results": [
+            {"title": "Kiln Firing Basics", "channel": "Pottery Lab", "views": 15000, "year": year},
+            {"title": "Kiln Firing Temperatures", "channel": "Glaze Studio", "views": 12000, "year": year},
+        ],
+    }])
+    assert verdicts[0]["verdict"] == "REAL", verdicts[0]
 
 
 def test_infinity_timestamps_do_not_crash_mergers():

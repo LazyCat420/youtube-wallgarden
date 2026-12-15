@@ -8,8 +8,11 @@
 //   app.js broadcastAppState -> window.postMessage{WG_APP_STATE} -> background
 //                              WG_APP_STATE -> chrome.storage.local.wg_app_state
 //
-// On load it also asks the background worker for any events queued while the
-// dashboard was closed (WALLGARDEN_APP_READY) and replays them to the page.
+// On load it also sends WALLGARDEN_APP_READY so the background worker flushes
+// any events queued while the dashboard was closed to the sync server. The
+// dashboard pulls synced state from the server itself; the background normally
+// responds with an empty pending list, and any legacy pending entries are still
+// forwarded to the page.
 
 function isExtensionContextAlive() {
     return typeof chrome !== 'undefined' &&
@@ -50,8 +53,9 @@ window.addEventListener('message', (event) => {
     sendToBackground({ type: 'WG_APP_STATE', data: event.data.data });
 });
 
-// On app load, pull any sync events that were queued while the app was closed.
-// Wait past window load so the app's message listener (deferred script) exists.
+// On app load, wake the background worker so queued sync events flush to the
+// server (the dashboard pulls server state itself). Forward any legacy pending
+// response entries. Wait past window load so the app's message listener exists.
 function replayPendingSyncEvents() {
     sendToBackground({ type: 'WALLGARDEN_APP_READY' }, (resp) => {
         const pending = (resp && resp.pending) || [];

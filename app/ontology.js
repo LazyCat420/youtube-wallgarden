@@ -2,7 +2,8 @@
 //  Wallgarden Ontology Engine (v2)
 //  Three-signal knowledge graph with smart pruning & spreading
 //
-//  Graph model (persisted in localStorage as <profile>:ontology_graph):
+//  Graph model (persisted in localStorage via getProfileKey("ontology_graph"):
+//  wallgarden_default_ontology_graph or wallgarden_<profile>_ontology_graph):
 //    nodes[id] = { id, label, type, weight, hitCount, createdAt, lastSeen }
 //      type "Topic"          — normalized lowercase topic phrase (from a
 //                              video's discoveryTopic / matchedTopics, except
@@ -63,8 +64,10 @@ const NON_TOPIC_MARKERS = new Set([
     "liked-channel", "user-liked", "user-disliked"
 ]);
 function isTopicLabel(t) {
-    return typeof t === "string" && t.length > 0
-        && !NON_TOPIC_MARKERS.has(t) && !t.startsWith("disliked:");
+    if (typeof t !== "string") return false;
+    const normalized = normalizeTopicLabel(t);
+    return normalized.length > 0
+        && !NON_TOPIC_MARKERS.has(normalized) && !normalized.startsWith("disliked:");
 }
 
 // ── Helpers ─────────────────────────────────────────────────
@@ -145,6 +148,10 @@ function graphUpsertEdge(graph, sourceId, targetId, type, weightDelta, descripti
             description: "",
             createdAt: Date.now(), lastUpdated: Date.now()
         };
+    } else if (type !== "CO_VIEWED" && graph.edges[id].type !== type) {
+        // An explicit rating promotes a passive CO_VIEWED edge to the rating
+        // relationship; a later watch must never downgrade a strong edge.
+        graph.edges[id].type = type;
     }
     graph.edges[id].weight += weightDelta;
     graph.edges[id].lastUpdated = Date.now();

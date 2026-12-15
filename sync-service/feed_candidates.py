@@ -112,13 +112,14 @@ def _clean_evidence(value) -> dict:
         if key == "exempt":
             if isinstance(item, bool):
                 out[key] = item
-        elif isinstance(item, (int, float)) and not isinstance(item, bool):
-            try:
+        elif isinstance(item, int) and not isinstance(item, bool):
+            # float(huge_int) raises OverflowError; treat that as non-finite.
+            if item.bit_length() <= 1023:
                 numeric = float(item)
-            except (OverflowError, ValueError):
-                continue
-            if math.isfinite(numeric):
-                out[key] = numeric
+                if math.isfinite(numeric):
+                    out[key] = numeric
+        elif isinstance(item, float) and math.isfinite(item):
+            out[key] = item
     return out
 
 

@@ -21,6 +21,7 @@ const graphPropagateNegative = get("graphPropagateNegative");
 const graphBuildChannelSimilarity = get("graphBuildChannelSimilarity");
 const graphSmartPrune = get("graphSmartPrune");
 const graphScoreVideo = get("graphScoreVideo");
+const graphGetRelatedForDiscovery = get("graphGetRelatedForDiscovery");
 const makeNodeId = get("makeNodeId");
 const makeEdgeId = get("makeEdgeId");
 const isTopicLabel = get("isTopicLabel");
@@ -33,13 +34,15 @@ const blankGraph = () => ({ nodes: {}, edges: {}, clusters: {} });
 
 // 1. Topic label filtering + dedupe
 assert.strictEqual(isTopicLabel("all-caps"), false);
+assert.strictEqual(isTopicLabel(" All-Caps "), false);
 assert.strictEqual(isTopicLabel("disliked:foo"), false);
+assert.strictEqual(isTopicLabel(" DISLIKED:foo "), false);
 assert.strictEqual(isTopicLabel("Health"), true);
 assert.strictEqual(isTopicLabel(null), false);
 assert.deepStrictEqual(
     Array.from(collectVideoTopicLabels({
-        discoveryTopic: "Health",
-        matchedTopics: ["health", "all-caps", "fitness", "fitness", "disliked:x"]
+        discoveryTopic: " Health ",
+        matchedTopics: ["health", "ALL-CAPS", "fitness", "fitness", "disliked:x"]
     })),
     ["health", "fitness"]
 );
@@ -76,6 +79,25 @@ assert.deepStrictEqual(
     assert.ok(Object.values(g.edges).every(e => e.source !== e.target));
     // discoveryTopic is collected by watch too (+0.3), exactly once
     assert.ok(Math.abs(g.nodes[compostId].weight - (compostWeightBefore + 0.3)) < 1e-9);
+}
+
+// 2b. A later like promotes passive CO_VIEWED edges; later watches preserve it
+{
+    const g = blankGraph();
+    const video = {
+        channelId: "UC999",
+        channelName: "Pottery Lab",
+        discoveryTopic: "Kiln Firing",
+        matchedTopics: ["kiln firing", "ceramic glaze"]
+    };
+    const edgeId = makeEdgeId(makeNodeId("kiln firing"), makeNodeId("ceramic glaze"));
+    graphProcessWatch(g, video);
+    assert.strictEqual(g.edges[edgeId].type, "CO_VIEWED");
+    graphProcessRating(g, video, 1);
+    assert.strictEqual(g.edges[edgeId].type, "CO_LIKED");
+    assert.ok(graphGetRelatedForDiscovery(g, ["kiln firing"]).includes("ceramic glaze"));
+    graphProcessWatch(g, video);
+    assert.strictEqual(g.edges[edgeId].type, "CO_LIKED", "a later watch must not downgrade a strong edge");
 }
 
 // 3. Negative propagation penalty = |edge weight| * 0.5

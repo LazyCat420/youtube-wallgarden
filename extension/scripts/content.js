@@ -1762,7 +1762,9 @@ const BATCH_SYNC_ACTIONS = new Set(['FYP_AVOID_BATCH', 'LIKED_SYNC_BATCH']);
  */
 function sendSyncEvent(action, data = {}) {
     const isBatch = BATCH_SYNC_ACTIONS.has(action);
-    const videoId = data.videoId || getVideoIdFromUrl() || (action === 'BLOCK_CHANNEL' ? (data.channelName || '') : '');
+    const videoId = isBatch
+        ? ''
+        : (data.videoId || getVideoIdFromUrl() || (action === 'BLOCK_CHANNEL' ? (data.channelName || '') : ''));
     if (!videoId && !isBatch) {
         console.warn("[Wallgarden Sync] sendSyncEvent failed: no videoId (not on a watch page and no card context)");
         return;
@@ -1784,14 +1786,16 @@ function sendSyncEvent(action, data = {}) {
         }
     }
     console.log(`[Wallgarden Sync] sendSyncEvent: Sending ${action} for ${videoId || (data.items && data.items.length) || (data.videos && data.videos.length) || ''}`);
+    const eventData = { ...data, action };
+    if (isBatch) {
+        delete eventData.videoId;
+    } else {
+        eventData.videoId = videoId || undefined;
+    }
     try {
         chrome.runtime.sendMessage({
             type: 'WALLGARDEN_SYNC',
-            data: {
-                action,
-                videoId: videoId || undefined,
-                ...data
-            }
+            data: eventData
         }, () => {
             if (chrome.runtime.lastError) {
                 console.warn("[Wallgarden Sync] sendMessage error callback:", chrome.runtime.lastError.message);
@@ -1993,30 +1997,66 @@ function startSyncObservers() {
     // YouTube is an SPA and can replace the <video> element on navigation, so
     // track the current element rather than latching a one-shot boolean.
     let trackedVideoEl = null;
+    let trackedVideoId = '';
+    let watchedListeners = null;
     let watchedSynced = false;
-    const markWatched = () => {
-        if (watchedSynced) return;
-        sendSyncEvent('WATCHED');
+
+    const detachTrackedVideo = () => {
+        if (trackedVideoEl && watchedListeners) {
+            trackedVideoEl.removeEventListener('ended', watchedListeners.ended);
+            trackedVideoEl.removeEventListener('timeupdate', watchedListeners.timeupdate);
+            trackedVideoEl.removeEventListener('loadeddata', watchedListeners.loadeddata);
+        }
+        watchedListeners = null;
+    };
+    const markWatched = (sourceEl, observedVideoId) => {
+        if (sourceEl !== trackedVideoEl || watchedSynced) return;
+        const currentVideoId = getVideoIdFromUrl() || '';
+        if (!currentVideoId || (observedVideoId && currentVideoId !== observedVideoId)) return;
+        sendSyncEvent('WATCHED', { videoId: currentVideoId });
         watchedSynced = true;
     };
     setInterval(() => {
         const videoEl = document.querySelector('video.html5-main-video');
-        if (!videoEl || videoEl === trackedVideoEl) return;
+        const currentVideoId = getVideoIdFromUrl() || '';
+        if (!videoEl) {
+            detachTrackedVideo();
+            trackedVideoEl = null;
+            trackedVideoId = '';
+            watchedSynced = false;
+            return;
+        }
+        if (videoEl === trackedVideoEl && currentVideoId === trackedVideoId) return;
+        detachTrackedVideo();
         trackedVideoEl = videoEl;
+        trackedVideoId = currentVideoId;
         watchedSynced = false;
 
-        // Watch completion (ended or > 90%)
-        videoEl.addEventListener('ended', markWatched);
-        videoEl.addEventListener('timeupdate', () => {
-            if (!watchedSynced && videoEl.duration > 0 &&
-                videoEl.currentTime / videoEl.duration > 0.9) {
-                markWatched();
+        // Capture the identity this player instance belongs to; loadeddata can
+        // advance it when YouTube reuses the same <video> element for a new video.
+        let observedVideoId = currentVideoId;
+        const listeners = {
+            ended: () => markWatched(videoEl, observedVideoId),
+            timeupdate: () => {
+                if (!watchedSynced && videoEl.duration > 0 &&
+                    videoEl.currentTime / videoEl.duration > 0.9) {
+                    markWatched(videoEl, observedVideoId);
+                }
+            },
+            loadeddata: () => {
+                if (videoEl !== trackedVideoEl) return;
+                watchedSynced = false;
+                const latestVideoId = getVideoIdFromUrl() || '';
+                if (latestVideoId) {
+                    observedVideoId = latestVideoId;
+                    trackedVideoId = latestVideoId;
+                }
             }
-        });
-        // Reset state on new video load within the same element
-        videoEl.addEventListener('loadeddata', () => {
-            watchedSynced = false;
-        });
+        };
+        watchedListeners = listeners;
+        videoEl.addEventListener('ended', listeners.ended);
+        videoEl.addEventListener('timeupdate', listeners.timeupdate);
+        videoEl.addEventListener('loadeddata', listeners.loadeddata);
     }, 2000);
 
     // 2. DOM Observers for Clicks (Likes, Subscriptions, Playlists)
