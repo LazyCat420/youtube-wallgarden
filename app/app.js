@@ -5230,6 +5230,7 @@ function switchProfile(profileName) {
     // Debounced saves must land under the OLD profile's keys before the switch
     flushSmartFeedSuggestionPoolSave();
     flushOntologyGraphSave();
+    flushMixPersist();
 
     // Outstanding preload fetches belong to the outgoing profile's feed.
     endPreloadGeneration();
