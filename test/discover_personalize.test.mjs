@@ -251,4 +251,105 @@ console.log("Running Discover Personalization & Feedback Tests...");
     console.log("  ✅ profile-scoped custom categories survive and isolate across profile switches");
 }
 
+// 7. R1-F4: negative-weight (hidden/spam) topics never recommend categories
+{
+    const { ctx } = bootDiscoverEnv();
+    const P = ctx.WGDiscoverPersonalize;
+    const cats = ctx.WGTaxonomy.categories();
+    const grouped = P.rankCategoriesForProfile(cats, {
+        topics: [{ phrase: "sourdough baking cooking", weight: -10 }]
+    });
+    assert.equal(grouped.pickedForYou.length, 0, "negative-weight topic must not trigger Picked for You");
+    console.log("  ✅ negative-weight topics excluded from Picked for You");
+}
+
+// 8. R1-F2: legacy unscoped wg_discover_topics_v1 migrates only to default profile
+{
+    const env = bootDiscoverEnv({ profile: "work" });
+    env.storage.setItem("wg_discover_topics_v1", JSON.stringify({ "music-videos": [{ phrase: "legacy jazz", addedAt: 1 }] }));
+    assert.equal(Object.keys(env.ctx.WGDiscover.loadTopics(env.storage)).length, 0, "non-default profile does not inherit legacy unscoped topics");
+    env.setProfile("default");
+    const migrated = env.ctx.WGDiscover.loadTopics(env.storage);
+    assert.equal(migrated["music-videos"][0].phrase, "legacy jazz", "default profile migrates legacy topics");
+    assert.ok(env.storage.getItem("wallgarden_default_wg_discover_topics_v1"), "migrated topics persisted to default profile key");
+    console.log("  ✅ legacy topics migrate only into default profile");
+}
+
+// 9. R1-F6/F7: rejected boost does not persist; accepted 4-phrase category unboosts all 4
+{
+    let rejectAll = true;
+    const env = bootDiscoverEnv({
+        fetchHandler: async (body) => [{ video_id: `b_${body.query.slice(0, 4)}`, title: body.query, channel: "Ch", channel_id: "UC1" }]
+    });
+    env.ctx.wgFeedDiscoverSignal = (p) => {
+        env.fedSignals.push(p);
+        return rejectAll ? { ok: false, reason: "burned" } : { ok: true };
+    };
+    const WG = env.ctx.WGDiscover;
+    WG.mount();
+    await WG.searchDiscover("burned query");
+    WG.toggleActiveBoost();
+    assert.match(env.ids.get("discover-topic-status").textContent, /burned|hidden/i, "rejected boost reports failure");
+
+    rejectAll = false;
+    WG.addCustomCategory("Four Pack", "alpha one, beta two, gamma three, delta four");
+    WG.toggleActiveBoost(); // unboost the newly created 4-phrase category
+    const unboosted = env.fedSignals.filter((s) => s.kind === "unboost").map((s) => s.phrase);
+    assert.deepEqual(unboosted, ["alpha one", "beta two", "gamma three", "delta four"]);
+    console.log("  ✅ boost rejection handled and exact accepted phrases released on unboost");
+}
+
+// 10. R1-F9/F10: saving a search does not duplicate cards; era change keeps active search
+{
+    const env = bootDiscoverEnv({
+        fetchHandler: async (body) => [{ video_id: "s1", title: body.query, channel: "Ch", channel_id: "UC1", published_at: "2014-05-01T00:00:00Z" }]
+    });
+    const WG = env.ctx.WGDiscover;
+    WG.mount();
+    await WG.searchDiscover("vintage synth");
+    const cardsBefore = env.ids.get("discover-grid").children.length;
+    await WG.addCustomTopic("vintage synth");
+    assert.equal(env.ids.get("discover-grid").children.length, cardsBefore, "saving search topic does not duplicate grid cards");
+
+    const callsBeforeEra = env.fetchCalls.length;
+    await WG.setEraRange({ before: "20151231" });
+    assert.equal(env.fetchCalls.length, callsBeforeEra + 1);
+    assert.equal(env.fetchCalls[env.fetchCalls.length - 1].body.query, "vintage synth", "era change reloads active search");
+    assert.equal(env.fetchCalls[env.fetchCalls.length - 1].body.published_before, "20151231");
+    console.log("  ✅ search save preserves grid and era filter preserves active search");
+}
+
+// 11. R1-F11/F12: empty waves keep Load More for query 7+; failed search page retries on Load More
+{
+    let attempt = 0;
+    const env = bootDiscoverEnv({
+        fetchHandler: async (body) => {
+            attempt += 1;
+            if (body.query === "flaky search") {
+                if (body.offset === 18 && attempt === 2) throw new Error("transient fail");
+                return [{ video_id: `ok_${attempt}`, title: body.query, channel: "Ch", channel_id: "UC1" }];
+            }
+            // Technology has 13 queries; return empty for first 6, match on query 7+
+            if (attempt <= 6) return [];
+            return [{ video_id: `late_${attempt}`, title: body.query, channel: "Ch", channel_id: "UC1" }];
+        }
+    });
+    const WG = env.ctx.WGDiscover;
+    WG.mount();
+    const initial = await WG.loadCategory("technology", null, {});
+    assert.equal(initial.length, 0);
+    assert.equal(env.ids.get("discover-load-more").hidden, false, "Load More stays visible when untried queries remain");
+    const later = await WG.loadMoreVideos();
+    assert.ok(later.length >= 1, "Load More reaches query 7+ and returns videos");
+
+    attempt = 0;
+    await WG.searchDiscover("flaky search");
+    const failedPage = await WG.loadMoreVideos(); // attempt 2 fails at offset 18
+    assert.equal(failedPage.length, 0);
+    const retriedPage = await WG.loadMoreVideos(); // retries offset 18 instead of skipping to 36
+    assert.equal(retriedPage.length, 1);
+    assert.equal(env.fetchCalls[env.fetchCalls.length - 1].body.offset, 18, "retry re-fetches failed offset 18");
+    console.log("  ✅ empty backfill keeps Load More for later queries and failed pages retry cleanly");
+}
+
 console.log("\nAll Discover Personalization & Feedback tests passed!");

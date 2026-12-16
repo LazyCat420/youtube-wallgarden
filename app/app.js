@@ -3648,6 +3648,14 @@ function saveLikedVideos()    {
         enqueueAgentJob("mine_likes", "likes", { pending: collectUnminedLikes().length });
     }
 }
+function recordSearchHistoryEntry(phrase) {
+    const clean = typeof phrase === "string" ? phrase.trim() : "";
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    state.searchHistory = [clean, ...(state.searchHistory || []).filter(q => String(q || "").toLowerCase() !== lower)].slice(0, 10);
+    saveSearchHistory();
+}
+
 function saveSearchHistory()  { persistField("search_history", state.searchHistory); }
 
 // The pool and ontology graph are saved from hot paths (scroll batches, watch
@@ -4541,16 +4549,12 @@ window.wgFeedDiscoverSignal = function wgFeedDiscoverSignal(payload) {
     if (isBurned(phrase)) return { ok: false, reason: "burned" };
     const weight = typeof payload.weight === "number" ? Math.max(2, Math.min(10, payload.weight)) : 6;
     if (kind === "search") {
-        if (!Array.isArray(state.searchHistory)) state.searchHistory = [];
-        if (!state.searchHistory.some(q => normalizeTopic(q) === key)) {
-            state.searchHistory.push(phrase);
-            if (state.searchHistory.length > 60) state.searchHistory = state.searchHistory.slice(-60);
-            persistField("search_history", state.searchHistory);
-        }
+        recordSearchHistoryEntry(phrase);
         return { ok: true, kind: "search" };
     }
     const existing = findStateTopic(key) || findNearDuplicateTopic(phrase);
     if (existing) {
+        if ((existing.weight || 0) <= 0) return { ok: false, reason: "hidden" };
         mergeNearDuplicateTopic(existing, { phrase, weight, origin: "hand" });
     } else {
         state.topics.push({
@@ -5302,11 +5306,6 @@ function switchProfile(profileName) {
     flushOntologyGraphSave();
     flushMixPersist();
 
-    // Discover view owns its own profile-scoped categories/topics/boosts.
-    if (typeof WGDiscover !== "undefined" && WGDiscover && typeof WGDiscover.onProfileSwitch === "function") {
-        WGDiscover.onProfileSwitch();
-    }
-
     // Outstanding preload fetches belong to the outgoing profile's feed.
     endPreloadGeneration();
     // Set new current profile
@@ -5322,6 +5321,12 @@ function switchProfile(profileName) {
 
     // Load new profile
     loadState();
+
+    // Reload Discover view's profile-scoped categories/topics/boosts AFTER
+    // state.currentProfile and loadState() have switched to the incoming profile.
+    if (typeof WGDiscover !== "undefined" && WGDiscover && typeof WGDiscover.onProfileSwitch === "function") {
+        WGDiscover.onProfileSwitch();
+    }
 
     // Reset views and clear grid
     state.currentView = "smart-feed";
@@ -5410,7 +5415,8 @@ function deleteProfile(profileName) {
         "channel_profiles", "channel_negatives", "blocked_channel_tombstones",
         "topic_probe_seq", "topic_probe_log", "topic_probe_last_resort_at", "reset_at",
         "topic_signals", "feed_mix", "topic_purge_version", "topic_purge_log",
-        "fast_fan_cache"
+        "fast_fan_cache",
+        "wg_discover_topics_v1", "wg_discover_custom_cats_v1", "wg_discover_boosted_v1"
     ];
     keysToRemove.forEach(k => {
         localStorage.removeItem(`wallgarden_${profileName}_${k}`);
@@ -9097,9 +9103,8 @@ function triggerGlobalSearch(query) {
         setMiniplayerMode(true);
     }
 
-    // Append to search history, keeping max 10
-    state.searchHistory = [searchLabel, ...state.searchHistory.filter(q => q.toLowerCase() !== searchLabel.toLowerCase())].slice(0, 10);
-    saveSearchHistory();
+    // Append to search history, keeping max 10 (shared with Discover search)
+    recordSearchHistoryEntry(searchLabel);
     
     // Switch navigation active states (clear active highlight on menu)
     document.querySelectorAll(".nav-item").forEach(btn => btn.classList.remove("active"));

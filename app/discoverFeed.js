@@ -349,7 +349,7 @@
     var customCategories = [];
     var boostedMap = {};
     var loadSeq = 0;
-    var activePaging = { queries: [], cursor: 0, page: 0, seenKeys: Object.create(null), loadingMore: false };
+    var activePaging = { queries: [], cursor: 0, page: 0, pageCursor: 0, retryQueue: [], seenKeys: Object.create(null), loadingMore: false };
 
     function normalizeTopic(raw) {
         if (typeof raw === "string") {
@@ -379,8 +379,12 @@
         try {
             var key = storageKey(TOPICS_STORAGE_KEY);
             storedJson = storage.getItem(key);
-            if (!storedJson && key !== TOPICS_STORAGE_KEY) {
+            // Migrate legacy unscoped key ONLY into the default profile (never leak into other profiles).
+            if (!storedJson && key === "wallgarden_default_" + TOPICS_STORAGE_KEY) {
                 storedJson = storage.getItem(TOPICS_STORAGE_KEY);
+                if (storedJson && typeof storage.setItem === "function") {
+                    try { storage.setItem(key, storedJson); } catch (e) { /* best-effort */ }
+                }
             }
         } catch (e) {
             return {};
@@ -1191,6 +1195,7 @@
     /* Fetch one batch of queries and append unseen in-range videos to the grid. */
     function runQueryBatch(catId, queries, offset, seq, grid, seenKeys, collected) {
         var failedCount = 0;
+        var failedQueries = [];
         var skeletonVisible = skeletonNodes.length > 0;
         var fetches = queries.map(function (query) {
             var body = buildCollectBody(query, activeRange, offset);
@@ -1207,11 +1212,33 @@
                 return fresh;
             }).catch(function () {
                 failedCount += 1;
+                failedQueries.push({ query: query, offset: offset });
                 return [];
             });
         });
         return Promise.all(fetches).then(function () {
-            return { failedCount: failedCount };
+            return { failedCount: failedCount, failedQueries: failedQueries };
+        });
+    }
+
+    function runRetryBatch(catId, entries, seq, grid, seenKeys, collected) {
+        var failedEntries = [];
+        var fetches = entries.map(function (entry) {
+            var body = buildCollectBody(entry.query, activeRange, entry.offset);
+            return fetchVideosForQuery(body).then(function (videos) {
+                if (seq !== loadSeq) return [];
+                var fresh = takeUnseenInRange(videos, seenKeys);
+                if (fresh.length && grid) appendVideos(grid, fresh, false);
+                fresh.forEach(function (video) { collected.push(video); });
+                mergeIntoSlate(state, catId, videos || []);
+                return fresh;
+            }).catch(function () {
+                failedEntries.push(entry);
+                return [];
+            });
+        });
+        return Promise.all(fetches).then(function () {
+            return { failedEntries: failedEntries };
         });
     }
 
@@ -1240,6 +1267,8 @@
             queries: orderedSlate,
             cursor: initialBatch.length,
             page: 0,
+            pageCursor: 0,
+            retryQueue: [],
             seenKeys: renderedKeys,
             loadingMore: false
         };
@@ -1259,11 +1288,13 @@
         var collected = [];
         return runQueryBatch(catId, initialBatch, 0, seq, grid, renderedKeys, collected).then(function (wave1) {
             if (seq !== loadSeq) return collected;
+            activePaging.retryQueue = activePaging.retryQueue.concat(wave1.failedQueries);
             // Auto-backfill wave 2 when wave 1 returned sparse results and more queries exist.
             if (collected.length < MIN_INITIAL_VIDEOS && activePaging.cursor < activePaging.queries.length) {
                 var wave2Queries = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
                 activePaging.cursor += wave2Queries.length;
                 return runQueryBatch(catId, wave2Queries, 0, seq, grid, renderedKeys, collected).then(function (wave2) {
+                    activePaging.retryQueue = activePaging.retryQueue.concat(wave2.failedQueries);
                     return { failedCount: wave1.failedCount + wave2.failedCount, totalAsked: initialBatch.length + wave2Queries.length };
                 });
             }
@@ -1272,11 +1303,12 @@
             if (seq !== loadSeq) return collected;
             clearSkeletons(grid);
             renderDetailBar(collected.length);
+            var hasUntried = activePaging.cursor < activePaging.queries.length || activePaging.retryQueue.length > 0;
             if (!collected.length || !gridHasCards(grid)) {
                 showEmptyMessage(grid, summary.failedCount === summary.totalAsked
                     ? "Could not load this category. Try again in a moment."
                     : (options.emptyMessage || "Nothing new for this category yet."));
-                updateLoadMoreButton(false);
+                updateLoadMoreButton(hasUntried, "Try more category queries", false);
             } else {
                 updateLoadMoreButton(true, "Load more videos", false);
             }
@@ -1291,23 +1323,49 @@
         var seq = loadSeq;
         var grid = elById("discover-grid");
         var catId = activeSearchQuery ? ("__search__:" + activeSearchQuery) : state.selectedCategory;
-        var batch;
-        var offset = 0;
-        if (activePaging.cursor < activePaging.queries.length) {
-            batch = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
-            activePaging.cursor += batch.length;
-        } else {
-            activePaging.page += 1;
-            offset = activePaging.page * COLLECT_LIMIT;
-            batch = activePaging.queries.slice(0, MAX_FETCHES_PER_SLATE);
-        }
         var added = [];
-        return runQueryBatch(catId, batch, offset, seq, grid, activePaging.seenKeys, added).then(function () {
+        var work;
+        if (activePaging.retryQueue.length) {
+            var toRetry = activePaging.retryQueue.splice(0, MAX_FETCHES_PER_SLATE);
+            work = runRetryBatch(catId, toRetry, seq, grid, activePaging.seenKeys, added).then(function (res) {
+                if (res.failedEntries.length) {
+                    activePaging.retryQueue = res.failedEntries.concat(activePaging.retryQueue);
+                }
+            });
+        } else {
+            var batch;
+            var offset = 0;
+            if (activePaging.cursor < activePaging.queries.length) {
+                batch = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
+                activePaging.cursor += batch.length;
+            } else {
+                if (activePaging.page === 0) {
+                    activePaging.page = 1;
+                    activePaging.pageCursor = 0;
+                }
+                batch = activePaging.queries.slice(activePaging.pageCursor, activePaging.pageCursor + MAX_FETCHES_PER_SLATE);
+                offset = activePaging.page * COLLECT_LIMIT;
+                activePaging.pageCursor += batch.length;
+                if (activePaging.pageCursor >= activePaging.queries.length) {
+                    activePaging.page += 1;
+                    activePaging.pageCursor = 0;
+                }
+            }
+            work = runQueryBatch(catId, batch, offset, seq, grid, activePaging.seenKeys, added).then(function (res) {
+                if (res.failedQueries.length) {
+                    activePaging.retryQueue = res.failedQueries.concat(activePaging.retryQueue);
+                }
+            });
+        }
+        return work.then(function () {
             activePaging.loadingMore = false;
             if (seq !== loadSeq) return added;
             var totalVisible = grid && grid.children ? grid.children.length : added.length;
             renderDetailBar(totalVisible);
-            updateLoadMoreButton(true, added.length ? "Load more videos" : "No more videos found — try again", false);
+            var btnLabel = activePaging.retryQueue.length
+                ? "Retry failed queries"
+                : (added.length ? "Load more videos" : "Load more videos");
+            updateLoadMoreButton(true, btnLabel, false);
             return added;
         });
     }
@@ -1322,7 +1380,7 @@
         var grid = elById("discover-grid");
         var seq = ++loadSeq;
         var seenKeys = Object.create(null);
-        activePaging = { queries: [query], cursor: 1, page: 0, seenKeys: seenKeys, loadingMore: false };
+        activePaging = { queries: [query], cursor: 1, page: 0, pageCursor: 0, retryQueue: [], seenKeys: seenKeys, loadingMore: false };
         renderChrome();
         clearSkeletons(grid);
         updateLoadMoreButton(false);
@@ -1335,11 +1393,12 @@
         var collected = [];
         return runQueryBatch("__search__:" + query, [query], 0, seq, grid, seenKeys, collected).then(function (res) {
             if (seq !== loadSeq) return collected;
+            activePaging.retryQueue = activePaging.retryQueue.concat(res.failedQueries);
             clearSkeletons(grid);
             renderDetailBar(collected.length);
             if (!collected.length) {
                 showEmptyMessage(grid, res.failedCount ? "Search failed. Try again in a moment." : "No videos found for \u201c" + query + "\u201d.");
-                updateLoadMoreButton(false);
+                updateLoadMoreButton(activePaging.retryQueue.length > 0, "Retry search", false);
                 setStatus("No results for \u201c" + query + "\u201d.");
             } else {
                 updateLoadMoreButton(true, "Load more results", false);
@@ -1378,18 +1437,27 @@
         renderCustomChips();
         var input = elById("discover-topic-input");
         if (input) input.value = "";
+        // When a search is active, save the topic without mutating the active search grid.
+        if (activeSearchQuery) {
+            setAddedStatus("saved to category");
+            return Promise.resolve({ ok: true, reason: "", videos: [] });
+        }
         setAddedStatus("fetching\u2026");
         var body = buildCollectBody(addedPhrase, activeRange);
         var seq = loadSeq;
         // Stale once the grid was reloaded or the category changed underneath
         // this request: the response then belongs to a slate no longer shown.
         var isStale = function () {
-            return seq !== loadSeq || state.selectedCategory !== catId;
+            return seq !== loadSeq || state.selectedCategory !== catId || Boolean(activeSearchQuery);
         };
         var staleResult = { ok: true, reason: "", videos: [] };
         return fetchVideosForQuery(body).then(function (videos) {
             if (isStale()) return staleResult;
             var fresh = prependFreshVideos(catId, videos || []);
+            fresh.forEach(function (v) {
+                var vk = videoKey(v);
+                if (vk && activePaging.seenKeys) activePaging.seenKeys[vk] = 1;
+            });
             mergeIntoSlate(state, catId, videos || []);
             if (fresh.length) {
                 setAddedStatus(fresh.length + (fresh.length === 1 ? " video" : " videos") + " queued");
@@ -1419,6 +1487,46 @@
         addCustomTopic(phrase);
     }
 
+    function isPhraseContributedElsewhere(phrase, ignoreBoostKey) {
+        var target = String(phrase || "").trim().toLowerCase();
+        if (!target) return false;
+        var bKeys = Object.keys(boostedMap || {});
+        for (var i = 0; i < bKeys.length; i += 1) {
+            if (bKeys[i] === ignoreBoostKey) continue;
+            var entry = boostedMap[bKeys[i]];
+            var list = entry && Array.isArray(entry.phrases) ? entry.phrases : [];
+            for (var j = 0; j < list.length; j += 1) {
+                if (String(list[j] || "").trim().toLowerCase() === target) return true;
+            }
+        }
+        var topicCats = Object.keys(state.customTopics || {});
+        for (var c = 0; c < topicCats.length; c += 1) {
+            var topics = state.customTopics[topicCats[c]] || [];
+            for (var t = 0; t < topics.length; t += 1) {
+                if (topicKey(topics[t]) === target) return true;
+            }
+        }
+        return false;
+    }
+
+    function releaseBoostPhrases(phrases, ignoreBoostKey) {
+        (Array.isArray(phrases) ? phrases : []).forEach(function (p) {
+            if (!isPhraseContributedElsewhere(p, ignoreBoostKey)) {
+                feedHomeDiscovery({ kind: "unboost", phrase: p });
+            }
+        });
+    }
+
+    function acceptFeedPhrases(phrases, kind, categoryLabel) {
+        var accepted = [];
+        var hasHook = Boolean(appFunction("wgFeedDiscoverSignal"));
+        (Array.isArray(phrases) ? phrases : []).forEach(function (p) {
+            var res = feedHomeDiscovery({ kind: kind, phrase: p, categoryLabel: categoryLabel || "", weight: 6 });
+            if (!hasHook || (res && res.ok)) accepted.push(p);
+        });
+        return accepted;
+    }
+
     function addCustomCategoryFromUI(label, starterTopics) {
         var pers = personalizer();
         if (!pers || typeof pers.addCustomCategory !== "function") {
@@ -1433,16 +1541,17 @@
         }
         pers.saveCustomCategories(customCategories, storageSafe(), storageKey(CUSTOM_CATS_STORAGE_KEY));
         var created = result.category;
-        // Feed the new category's starter queries into Home Discovery over time.
-        (created.queries || []).slice(0, 4).forEach(function (q) {
-            feedHomeDiscovery({ kind: "add_category", phrase: q, categoryLabel: created.label, weight: 6 });
-        });
-        boostedMap[created.id] = { phrase: created.label, categoryId: created.id, addedAt: Date.now() };
-        pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
+        var accepted = acceptFeedPhrases((created.queries || []).slice(0, 4), "add_category", created.label);
+        if (accepted.length) {
+            boostedMap[created.id] = { phrase: created.label, categoryId: created.id, phrases: accepted, addedAt: Date.now() };
+            pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
+        }
         state.selectedCategory = created.id;
         state.selectedSub = null;
         activeSearchQuery = "";
-        setStatus("Created category \u201c" + created.label + "\u201d and added to Home Discovery.");
+        setStatus(accepted.length
+            ? ("Created category \u201c" + created.label + "\u201d and added to Home Discovery.")
+            : ("Created category \u201c" + created.label + "\u201d (starter topics blocked/hidden in Home)."));
         render();
         return result;
     }
@@ -1450,27 +1559,32 @@
     function toggleActiveBoost() {
         var pers = personalizer();
         var key = activeBoostKey();
-        var already = isKeyBoosted(key);
+        var existing = boostedMap[key];
         var category = findCategory(state.selectedCategory);
         var sub = findSub(category, state.selectedSub);
-        var phrases = activeSearchQuery
-            ? [activeSearchQuery]
-            : (sub ? (sub.queries || [sub.label]) : (category ? slateFor(state, category.id, 3) : []));
-        if (already) {
+        if (existing) {
+            var ownedPhrases = Array.isArray(existing.phrases) ? existing.phrases.slice() : [];
             delete boostedMap[key];
-            phrases.forEach(function (p) { feedHomeDiscovery({ kind: "unboost", phrase: p }); });
+            releaseBoostPhrases(ownedPhrases, key);
             setStatus("Paused Home Discovery boost for this selection.");
         } else {
+            var phrases = activeSearchQuery
+                ? [activeSearchQuery]
+                : (sub ? (sub.queries || [sub.label]) : (category ? slateFor(state, category.id, 3) : []));
+            var accepted = acceptFeedPhrases(phrases, "boost", category ? category.label : "");
+            if (!accepted.length) {
+                setStatus("Could not add to Home Discovery (burned or hidden preference).");
+                renderDetailBar();
+                return;
+            }
             boostedMap[key] = {
                 phrase: activeSearchQuery || (sub ? sub.label : (category ? category.label : key)),
                 categoryId: state.selectedCategory,
                 subId: state.selectedSub || null,
+                phrases: accepted,
                 addedAt: Date.now()
             };
-            phrases.forEach(function (p) {
-                feedHomeDiscovery({ kind: "boost", phrase: p, categoryLabel: category ? category.label : "", weight: 6 });
-            });
-            setStatus("Feeding into Home Discovery over time (" + phrases.slice(0, 2).join(", ") + ").");
+            setStatus("Feeding into Home Discovery over time (" + accepted.slice(0, 2).join(", ") + ").");
         }
         if (pers && typeof pers.saveBoosted === "function") {
             pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
@@ -1484,6 +1598,26 @@
         var removed = pers.removeCustomCategory(customCategories, catId);
         if (!removed.ok) return;
         pers.saveCustomCategories(customCategories, storageSafe(), storageKey(CUSTOM_CATS_STORAGE_KEY));
+        // Clean up category-owned topics and boost entries so a recreated category starts fresh.
+        var removedTopics = (state.customTopics && Array.isArray(state.customTopics[catId]))
+            ? state.customTopics[catId].map(function (t) { return t.phrase; })
+            : [];
+        if (state.customTopics && state.customTopics[catId]) {
+            delete state.customTopics[catId];
+            saveTopics(state, storageSafe());
+        }
+        var released = removedTopics.slice();
+        Object.keys(boostedMap || {}).forEach(function (bKey) {
+            if (bKey === catId || bKey.indexOf(catId + "::") === 0) {
+                var entry = boostedMap[bKey];
+                if (entry && Array.isArray(entry.phrases)) released = released.concat(entry.phrases);
+                delete boostedMap[bKey];
+            }
+        });
+        if (typeof pers.saveBoosted === "function") {
+            pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
+        }
+        releaseBoostPhrases(released, "");
         if (state.selectedCategory === catId) {
             var cats = categoryList();
             state.selectedCategory = cats.length ? cats[0].id : DEFAULT_CATEGORY_ID;
@@ -1665,6 +1799,7 @@
     function setEraRange(range) {
         activeRange = range || null;
         if (!elById("discover-feed-container")) return Promise.resolve([]);
+        if (activeSearchQuery) return searchDiscover(activeSearchQuery);
         return loadCategory(state.selectedCategory, state.selectedSub, {});
     }
 
@@ -1682,7 +1817,7 @@
         activeSearchQuery = "";
         customCategories = [];
         boostedMap = {};
-        activePaging = { queries: [], cursor: 0, page: 0, seenKeys: Object.create(null), loadingMore: false };
+        activePaging = { queries: [], cursor: 0, page: 0, pageCursor: 0, retryQueue: [], seenKeys: Object.create(null), loadingMore: false };
         loadSeq += 1;
         skeletonNodes = [];
         resetFetchCache();

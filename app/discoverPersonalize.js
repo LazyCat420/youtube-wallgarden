@@ -255,7 +255,8 @@
         (Array.isArray(signals.topics) ? signals.topics : []).forEach(function (t) {
             if (!t) return;
             var phrase = typeof t === "string" ? t : t.phrase;
-            var w = typeof t === "object" && typeof t.weight === "number" ? Math.max(1, Math.min(12, t.weight)) : 4;
+            if (typeof t === "object" && typeof t.weight === "number" && t.weight <= 0) return;
+            var w = typeof t === "object" && typeof t.weight === "number" ? Math.min(12, t.weight) : 4;
             ingest(phrase, w);
         });
         (Array.isArray(signals.likedTopics) ? signals.likedTopics : []).forEach(function (p) {
