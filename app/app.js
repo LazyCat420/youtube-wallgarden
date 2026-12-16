@@ -1321,6 +1321,7 @@ function initSmartFeed() {
     _preloadStalledRounds = 0;
     _coldFastFanAttempted = false;
     _firstRowBatchDeferred = false;
+    _emptyFallbackAt = 0;
     
     // Get positive topics randomized by weight
     state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
@@ -3291,6 +3292,7 @@ function resetDiscoveryFeed(opts) {
     _preloadStalledRounds = 0;
     _coldFastFanAttempted = false;
     _firstRowBatchDeferred = false;
+    _emptyFallbackAt = 0;
     state.feedMix = { shown: [] };
     // A fresh feed starts a fresh probe cadence: stale cooldowns and a
     // mid-cycle counter would otherwise carry over from the old feed.
@@ -14390,7 +14392,9 @@ async function groundNextQueuedTopics() {
     _groundingInProgress = false;
 }
 
-let smartFeedPreloadTimeout = null;
+// Pause between preload rounds, to protect the scraper from rate-limiting.
+const SMART_FEED_PRELOAD_COOLDOWN_MS = 1500;
+let smartFeedPreloadTimeout = null;   // pending cooldown retry; null once it fires
 let currentPreloadPromise = null;
 let _preloadStalledRounds = 0;
 // The one-form fast fan runs once per feed (initSmartFeed/resetDiscoveryFeed
@@ -14398,8 +14402,23 @@ let _preloadStalledRounds = 0;
 // fetch all 4 forms instead of retrying broad-only forever.
 let _coldFastFanAttempted = false;
 // Set when loadNextSmartFeedBatch held its empty-pool on-demand fetch for a
-// running preload; the preload's finally runs that batch once it settles.
+// running preload (or for the cooldown after an empty fallback); the next
+// preload's finally runs that batch once it settles.
 let _firstRowBatchDeferred = false;
+// When the last on-demand fallback came back with no usable video. Inside
+// the cooldown after it, an empty-pool batch waits for the next preload round
+// instead of firing another 4-form fetch (initSmartFeed/resetDiscoveryFeed reset it).
+let _emptyFallbackAt = 0;
+
+// Arm the cooldown retry unless a round is running (its finally arms one) or
+// a retry is already pending — re-arming would push a pending retry back.
+function armSmartFeedPreloadRetry() {
+    if (state.smartFeedPreloadLoading || smartFeedPreloadTimeout) return;
+    smartFeedPreloadTimeout = setTimeout(() => {
+        smartFeedPreloadTimeout = null;
+        fillSmartFeedPreloadBuffer();
+    }, SMART_FEED_PRELOAD_COOLDOWN_MS);
+}
 
 // Preloader-only memo: the same normalized topic asked twice in one round (or
 // again within 60 s) shares one in-flight promise / resolved result instead of
@@ -14530,9 +14549,12 @@ async function fillSmartFeedPreloadBuffer() {
     // cannot turn them into a hammer; neither blocks this fill. Started only
     // after this round's topic fetches hold their scraper slots (the cold
     // fan: once it has landed) — priority 2 orders the wait queue, but on an
-    // idle gate whoever asks first takes the slot.
+    // idle gate whoever asks first takes the slot. The cold fan's deferred
+    // start rechecks the Music Feed pause: a user who switched views while
+    // the fan was in flight leaves it to the next Discovery refill.
     const startPoolSideSupply = () => {
         if (!(isPoolLow || isPoolEmpty)) return;
+        if (state.currentView === "music-feed" || state.musicFeedLoading) return;
         fetchLikedChannelUploads().catch(err => debug("[Liked-Channel Supply] skipped:", err && err.message));
         const statsNow = Date.now();
         if (statsNow - _channelStatsLastRunAt > 3600e3) {
@@ -14756,11 +14778,9 @@ async function fillSmartFeedPreloadBuffer() {
 
             if (fastFan) startPoolSideSupply();
 
-            // Cooldown delay of 1.5 seconds between fetches to protect from rate-limiting
+            // Cooldown between fetches to protect from rate-limiting.
             if (state.smartFeedSuggestionPool.length < targetPreloadCount) {
-                smartFeedPreloadTimeout = setTimeout(() => {
-                    fillSmartFeedPreloadBuffer();
-                }, 1500);
+                armSmartFeedPreloadRetry();
             }
         }
     })();
@@ -15012,6 +15032,15 @@ async function loadNextSmartFeedBatch() {
         state.smartFeedLoading = false;
         return;
     }
+    // The last fallback found nothing usable: inside the cooldown, hold this
+    // batch for the next preload round (armed here if none is pending)
+    // instead of firing another 4-form fetch back to back.
+    if (Date.now() - _emptyFallbackAt < SMART_FEED_PRELOAD_COOLDOWN_MS) {
+        _firstRowBatchDeferred = true;
+        armSmartFeedPreloadRetry();
+        state.smartFeedLoading = false;
+        return;
+    }
     if (state.smartFeedVideos.length > 0) {
         const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;
         scrollLoader = document.getElementById("smart-feed-scroll-loader");
@@ -15052,6 +15081,7 @@ async function loadNextSmartFeedBatch() {
     debug(`[Smart Feed] Fetching discovery videos for topic: "${topic}" (on-demand fallback)...`);
     updateStatusText(`Smart Feed: Discovering "${capitalizePhrase(topic)}"...`);
     
+    let progressed = false;
     try {
         const videos = await fetchVideosForTopic(topic);
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
@@ -15079,6 +15109,7 @@ async function loadNextSmartFeedBatch() {
         const limitedIds = new Set(limited.map(v => v.id));
         
         if (limited.length > 0) {
+            progressed = true;
             const cluster = topicClusterOf(topic);
             limited.forEach(v => { v._topic = topic; v._cluster = cluster; });
             state.smartFeedVideos.push(...limited);
@@ -15110,7 +15141,18 @@ async function loadNextSmartFeedBatch() {
         state.smartFeedLoading = false;
         updateStatusText("Ready");
         
-        fillSmartFeedPreloadBuffer();
+        if (progressed) {
+            _emptyFallbackAt = 0;
+            fillSmartFeedPreloadBuffer();
+        } else {
+            // Nothing usable: an immediate refill would cancel the cooldown
+            // and start another full round back to back. Restart the
+            // cooldown from now; the recheck below is held until it expires.
+            _emptyFallbackAt = Date.now();
+            clearTimeout(smartFeedPreloadTimeout);
+            smartFeedPreloadTimeout = null;
+            armSmartFeedPreloadRetry();
+        }
         
         // Re-check: if user is still near the bottom, load another batch
         loadAnotherSmartFeedBatchIfNearBottom(false);

@@ -745,4 +745,126 @@ function bootFeedDom() {
   console.log("✅ near-bottom recheck holds the on-demand fetch while the cold fan fills the first row; recovers after");
 }
 
+// 16. Preload and on-demand fallback both land nothing: the held batch's
+//     first recovery still runs, then every retry waits out the preload
+//     cooldown — no back-to-back full-form rounds and fallbacks.
+{
+  const { get, state, ctx, makeEl } = bootFeedDom();
+  const now = Date.now();
+  ctx.document.body = makeEl("body");   // a drained topic queue toasts
+  ctx.requestAnimationFrame = (cb) => setTimeout(cb, 0);   // real near-bottom recheck, 200px from the bottom
+  ctx.document.querySelector = (sel) => sel === ".feed-section" ? { scrollHeight: 1000, scrollTop: 0, clientHeight: 800 } : null;
+  // Hold cooldown timers so the test decides when the cooldown expires;
+  // every other timer runs for real.
+  const cooldown = get("SMART_FEED_PRELOAD_COOLDOWN_MS");
+  assert.strictEqual(cooldown, 1500);
+  const pending = new Map();
+  let timerSeq = 0;
+  ctx.setTimeout = (fn, ms) => {
+    if (ms !== cooldown) return setTimeout(fn, ms);
+    const id = { cooldown: ++timerSeq };
+    pending.set(id, fn);
+    return id;
+  };
+  ctx.clearTimeout = (id) => { if (id && id.cooldown) pending.delete(id); else clearTimeout(id); };
+  let collects = 0;
+  ctx.fetch = async (url, opts) => {
+    if (String(url).includes("/scraper/collect")) {
+      if (!JSON.parse(opts.body).channels) collects += 1;
+      return { ok: true, json: async () => ({ items: [] }) };
+    }
+    return { ok: false, json: async () => ({}) };   // the HTML search fallback finds nothing either
+  };
+  state.settings = { useYtdlp: true, semanticFilterEnabled: false, muteShorts: false };
+  state.currentView = "smart-feed";
+  const catalog = Array.from({ length: 12 }, (_, i) => `tamarind${i} lathe${i}`);
+  state.topics = catalog.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+  state.smartFeedTopicsQueue = catalog.slice();
+  get("buildTopicClusterIndex")();
+  const settle = () => new Promise(r => setTimeout(r, 50));
+  const expireCooldown = () => {
+    vm.runInContext(`Date.now = (n => () => n() + ${cooldown + 1})(Date.now)`, ctx);
+    assert.strictEqual(pending.size, 1, `exactly one cooldown retry pending, got ${pending.size}`);
+    const [[id, fn]] = pending;
+    pending.delete(id);
+    fn();
+  };
+  const realNow = vm.runInContext("Date.now", ctx);
+
+  const round = get("fillSmartFeedPreloadBuffer")();
+  await get("loadNextSmartFeedBatch")();   // held for the running cold fan
+  await round;
+  await settle();
+  // Cold fan (3 broad forms) + the held batch's one on-demand fallback (4 forms).
+  assert.strictEqual(collects, 7, `first recovery runs once, then waits for the cooldown, got ${collects} collects`);
+  await get("loadNextSmartFeedBatch")();   // a scroll inside the cooldown
+  await settle();
+  assert.strictEqual(collects, 7, `no fallback or round fires inside the cooldown, got ${collects}`);
+  assert.strictEqual(state.smartFeedPreloadLoading, false, "no preload round started inside the cooldown");
+  assert.strictEqual(pending.size, 1, "one cooldown retry is armed");
+
+  // Cooldown expires: one full round (3 topics × 4 forms), then the held
+  // batch's fallback (4 forms), then the next cooldown.
+  expireCooldown();
+  await get("currentPreloadPromise");
+  await settle();
+  assert.strictEqual(collects, 7 + 12 + 4, `after the cooldown, one round + one fallback, got ${collects}`);
+  assert.strictEqual(pending.size, 1, "the next retry waits for another cooldown");
+  await settle();
+  assert.strictEqual(collects, 23, "and nothing runs ahead of it");
+
+  pending.clear();
+  ctx.__realNow = realNow;
+  vm.runInContext("Date.now = __realNow", ctx);
+  console.log("✅ empty preload + empty fallback: first recovery once, later retries respect the 1.5 s cooldown");
+}
+
+// 17. The cold fan defers liked-channel supply (and stats) until it lands;
+//     a switch to the Music Feed while it is in flight leaves that supply to
+//     a later Discovery refill.
+{
+  const run = async (music) => {
+    const { get, state, ctx } = bootFeedDom();
+    const now = Date.now();
+    ctx.requestAnimationFrame = () => {};
+    const order = [], held = [];
+    ctx.fetch = async (url, opts) => {
+      if (!String(url).includes("/scraper/collect")) return { ok: false, json: async () => ({}) };
+      const body = JSON.parse(opts.body);
+      order.push(body.channels ? "channel" : "topic");
+      if (!body.channels) await new Promise(r => held.push(r));
+      return { ok: true, json: async () => ({ items: [] }) };
+    };
+    state.settings = { useYtdlp: true, semanticFilterEnabled: false, muteShorts: false };
+    state.currentView = "smart-feed";
+    const liked = (name, id) => ({ r: 5, t: now, v: { channelName: name, channelId: id, title: "liked " + name } });
+    state.ratingStates = { lv1: liked("Grudge Channel", "UCgrudge"), lv2: liked("Plane Channel", "UCplane") };
+    const catalog = Array.from({ length: 8 }, (_, i) => `juniper${i} sprocket${i}`);
+    state.topics = catalog.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+    state.smartFeedTopicsQueue = catalog.slice();
+    get("buildTopicClusterIndex")();
+    const round = get("fillSmartFeedPreloadBuffer")();
+    await new Promise(r => setTimeout(r, 10));
+    assert.deepStrictEqual(order, ["topic", "topic", "topic"], "cold fan in flight alone");
+    if (music === "view") state.currentView = "music-feed";
+    if (music === "loading") state.musicFeedLoading = true;
+    held.splice(0).forEach(r => r());
+    await round;
+    await new Promise(r => setTimeout(r, 20));
+    ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+    return { order, statsRunAt: get("_channelStatsLastRunAt") };
+  };
+
+  const stay = await run(null);
+  assert.ok(stay.order.includes("channel"), `control: Discovery still starts liked-channel supply, got ${JSON.stringify(stay.order)}`);
+  assert.ok(stay.statsRunAt > 0, "control: channel stats run");
+  for (const music of ["view", "loading"]) {
+    const away = await run(music);
+    assert.deepStrictEqual(away.order, ["topic", "topic", "topic"],
+      `music feed (${music}): no liked-channel collect after the fan, got ${JSON.stringify(away.order)}`);
+    assert.strictEqual(away.statsRunAt, 0, `music feed (${music}): channel stats left for a Discovery refill`);
+  }
+  console.log("✅ cold fan's deferred side supply skips a Music Feed the user switched to");
+}
+
 console.log("\nAll feed latency tests passed.");
