@@ -286,4 +286,166 @@ const seed = (store, normalize, entries) => store.set(STORE_KEY, JSON.stringify(
   console.log("✅ store is bounded, fast-only, slimmed, and cleared by a discovery reset");
 }
 
+// 6. A semantic verdict that lands AFTER the fast answer was stored still
+//    gates it on reload: the cold fan stores its answers, the classifier then
+//    caches NOVELTY/OFF_TOPIC for two of a topic's rows, and the reloaded
+//    cold fan hydrates every stored row except those two. A verdict judged
+//    against another topic does not apply.
+{
+  const s1 = setup();
+  const normalize = s1.get("normalizeTopic");
+  const round1 = s1.get("fillSmartFeedPreloadBuffer")();
+  await s1.releaseAll();
+  await round1;
+  s1.ctx.clearTimeout(s1.get("smartFeedPreloadTimeout"));
+  const raw = s1.store.get(STORE_KEY);
+  const storedTopic = s1.catalog[0];
+  const rows = JSON.parse(raw).topics[normalize(storedTopic)].videos;
+  assert.ok(rows.length >= 4, `the fast answer for "${storedTopic}" is stored, got ${rows.length} rows`);
+  // Late verdicts, cached the way classifyCandidatesWithLLM caches them.
+  const verdicts = {
+    [rows[0].id]: { classification: "OFF_TOPIC", reason: "late", topic: normalize(storedTopic), t: Date.now() },
+    [rows[1].id]: { classification: "NOVELTY", reason: "late", topic: normalize(storedTopic), t: Date.now() },
+    [rows[2].id]: { classification: "OFF_TOPIC", reason: "other topic", topic: normalize(s1.catalog[5]), t: Date.now() },
+  };
+
+  const s2 = setup();
+  s2.store.set(STORE_KEY, raw);
+  s2.state.candidateClassificationCache = verdicts;
+  const round2 = s2.get("fillSmartFeedPreloadBuffer")();
+  const hydrated = [...s2.state.smartFeedSuggestionPool, ...s2.state.smartFeedVideos];
+  const ids = new Set(hydrated.map(v => v.id));
+  assert.ok(hydrated.some(v => v._topic === storedTopic), "the topic's other stored rows still hydrate");
+  assert.ok(!ids.has(rows[0].id) && !ids.has(rows[1].id), "late OFF_TOPIC / NOVELTY rows never return on reload");
+  assert.ok(ids.has(rows[2].id), "a verdict judged against another topic does not gate the row");
+  await s2.releaseAll();
+  await round2;
+  s2.ctx.clearTimeout(s2.get("smartFeedPreloadTimeout"));
+  console.log("✅ a late NOVELTY/OFF_TOPIC verdict keeps the stored row out on reload");
+}
+
+// 7. Hydrate re-applies the fetch path's spam gate with the CURRENT settings:
+//    Shorts stored while Shorts were allowed are dropped once muteShorts is on;
+//    a low-view row hydrates only while its channel is liked (the live
+//    exemption).
+{
+  const s = setup();
+  const { get, state, store, ctx, now, catalog } = s;
+  const topic = catalog[7];
+  const rows = storedRows(topic, now, 6);
+  rows[0].duration = 30;
+  rows[1].title = `${topic} build #shorts`;
+  rows[2].isExplicitShort = true;
+  rows[3].viewCount = 40; rows[3].channelName = "Liked Maker";
+  rows[4].viewCount = 40;
+  seed(store, get("normalizeTopic"), [[topic, now - 60e3, rows]]);
+  state.settings.muteShorts = true;
+  state.ratingStates = { liked1: { r: 5, v: { channelName: "Liked Maker" } } };
+  get("invalidateLikedChannelCache")();
+
+  const round = get("fillSmartFeedPreloadBuffer")();
+  const ids = [...state.smartFeedSuggestionPool, ...state.smartFeedVideos].map(v => v.id).sort();
+  assert.deepStrictEqual(ids, [rows[3].id, rows[5].id].sort(),
+    "muted Shorts and an unliked low-view row stay out; the liked channel's row hydrates");
+  await s.releaseAll();
+  await round;
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  console.log("✅ hydrate re-applies muteShorts and the spam gate with current liked-channel exemptions");
+}
+
+// 8. A fast fetch persists only for the profile it started under: a profile
+//    switch while the fan is in flight leaves both profiles' stores without
+//    the outgoing feed's answer; a fetch started after the switch persists
+//    under the new profile.
+{
+  const s = setup();
+  const { get, state, store, collects } = s;
+  // The VM has no full DOM: stub switchProfile's save/load/render plumbing,
+  // keep its profile and preload-generation handling real.
+  get(`(function(){ ${["saveSettings", "saveBlocked", "saveChannels", "saveTopics", "saveLikedTopics",
+    "saveDislikedTopics", "saveCache", "saveVideoRatings", "saveNewsRatings", "saveLikedVideos",
+    "saveSearchHistory", "saveBurnedQueries", "savePlaylists", "saveQueue", "saveDiscovered",
+    "flushSmartFeedSuggestionPoolSave", "flushOntologyGraphSave", "loadState", "showToast", "renderFeed",
+    "renderSearchSuggestions", "initSmartFeed", "pullRemoteState"].map(f => `${f} = () => {};`).join(" ")} })()`);
+  state.profiles = ["default", "work"];
+  state.currentProfile = "default";
+  const WORK_KEY = "wallgarden_work_fast_fan_cache";
+  const topic = "lathe tool sharpening";
+
+  const outgoing = get("_preloadTopicOnce")(topic, true);
+  await settle();
+  assert.strictEqual(collects.length, 1, "the fast fetch is in flight");
+  get("switchProfile")("work");
+  assert.strictEqual(state.currentProfile, "work");
+  await s.releaseAll();
+  assert.ok((await outgoing).length > 0, "the outgoing fetch still resolves");
+  assert.strictEqual(store.get(WORK_KEY), undefined, "the outgoing answer never lands in the new profile's store");
+  assert.strictEqual(store.get(STORE_KEY), undefined, "nor, late, in the old profile's");
+
+  const incoming = get("_preloadTopicOnce")(topic, true);
+  await s.releaseAll();
+  assert.ok((await incoming).length > 0);
+  assert.ok(JSON.parse(store.get(WORK_KEY)).topics[get("normalizeTopic")(topic)],
+    "a fetch started under the new profile persists there");
+  console.log("✅ a fast answer completing after a profile switch is not persisted");
+}
+
+// 9. A discovery reset ends the preload generation: a fast fetch started
+//    before the reset and answering after it never refills the cleared
+//    store, and the next fast ask fetches anew rather than reusing it.
+{
+  const s = setup();
+  const { get, state, store, collects } = s;
+  const topic = s.catalog[0];
+  const pending = get("_preloadTopicOnce")(topic, true);
+  await settle();
+  assert.strictEqual(collects.length, 1, "the fast fetch is in flight");
+  get("resetDiscoveryFeed")({ keepLikes: true });
+  await s.releaseAll();
+  assert.ok((await pending).length > 0, "the pre-reset fetch still resolves");
+  assert.strictEqual(store.get(STORE_KEY), undefined, "the pre-reset answer does not recreate the store");
+  const next = get("_preloadTopicOnce")(topic, true);
+  await settle();
+  assert.strictEqual(collects.length, 1, "the post-reset ask fires its own collect");
+  await s.releaseAll();
+  await next;
+  assert.ok(JSON.parse(store.get(STORE_KEY)).topics[get("normalizeTopic")(topic)], "the post-reset answer persists");
+  console.log("✅ a fast fetch outstanding across a discovery reset does not refill the store");
+}
+
+// 10. More stored topics than fan slots: three stored answers the gates empty
+//     entirely (watched, blocked channel, late verdict) sit ahead of one with
+//     usable rows in the queue — the usable one takes a fan slot and paints
+//     from storage; the gated ones never crowd it out.
+{
+  const s = setup();
+  const { get, state, store, ctx, now, catalog, collects } = s;
+  const normalize = get("normalizeTopic");
+  const fan = get("COLD_START_TOPIC_FAN");
+  const gated = catalog.slice(1, 1 + fan);
+  const usableTopic = catalog[7];
+  const [watchedRows, blockedRows, verdictRows] = gated.map(t => storedRows(t, now, 2));
+  const blocked = blockedRows.map(v => ({ ...v, channelId: "UCblocked", channelName: "Blocked Maker" }));
+  seed(store, normalize, [
+    [gated[0], now - 60e3, watchedRows], [gated[1], now - 60e3, blocked], [gated[2], now - 60e3, verdictRows],
+    [usableTopic, now - 60e3, storedRows(usableTopic, now, 2)],
+  ]);
+  state.watchedHistory = Object.fromEntries(watchedRows.map(v => [v.id, now - 1000]));
+  state.blockedChannels = [{ id: "UCblocked", name: "Blocked Maker" }];
+  state.candidateClassificationCache = Object.fromEntries(verdictRows.map(v =>
+    [v.id, { classification: "OFF_TOPIC", reason: "late", topic: normalize(gated[2]), t: now }]));
+
+  const round = get("fillSmartFeedPreloadBuffer")();
+  const hydrated = [...state.smartFeedSuggestionPool, ...state.smartFeedVideos];
+  assert.ok(hydrated.length > 0 && hydrated.every(v => v._topic === usableTopic),
+    `the usable stored topic paints from storage, got ${hydrated.map(v => v._topic)}`);
+  await settle();
+  assert.ok(collects.map(c => c.query).includes(usableTopic), "the usable stored topic holds a fan slot");
+  assert.strictEqual(collects.length, fan, "the fan stays capped");
+  await s.releaseAll();
+  await round;
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  console.log("✅ fully gated stored topics never take fan slots from a usable stored hit");
+}
+
 console.log("\nAll fast-fan cache tests passed.");
