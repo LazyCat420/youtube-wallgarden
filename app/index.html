@@ -317,8 +317,8 @@
     </style>
 
     <!-- Non-blocking full CSS via preload pattern -->
-    <link rel="preload" href="app.min.css?v=20261215-v87" as="style" onload="this.onload=null;this.rel='stylesheet'">
-    <noscript><link rel="stylesheet" href="app.min.css?v=20261215-v87"></noscript>
+    <link rel="preload" href="app.min.css?v=20261216-v88" as="style" onload="this.onload=null;this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="app.min.css?v=20261216-v88"></noscript>
 </head>
 <body>
     <div class="app-layout">
@@ -454,7 +454,21 @@
                 <!-- Discover (category-first) View -->
                 <div id="discover-feed-container" class="discover-feed-container hidden">
                     <div class="discover-header-row">
-                        <p class="discover-intro">Browse by category. Pick a theme, drill into its subcategories, add your own topics, and optionally scope the whole view to an era.</p>
+                        <p class="discover-intro">Browse categories tailored to your interests, jump into subcategories, create your own categories or searches, and shape your Home Discovery feed over time.</p>
+                    </div>
+                    <div class="discover-controls-row">
+                        <form id="discover-search-form" class="discover-search-form" onsubmit="return false;">
+                            <input id="discover-search-input" class="filter-input" type="text" placeholder="Search Discover (e.g. analog synth jam, rust async)...">
+                            <button id="discover-search-btn" class="btn btn-primary" type="submit">Search</button>
+                        </form>
+                        <details class="discover-new-cat-details">
+                            <summary class="btn discover-new-cat-toggle">+ New Category</summary>
+                            <form id="discover-new-cat-form" class="discover-new-cat-form" onsubmit="return false;">
+                                <input id="discover-new-cat-name" class="filter-input" type="text" placeholder="Category name (e.g. Ceramics)">
+                                <input id="discover-new-cat-subs" class="filter-input" type="text" placeholder="Subcategories / topics (comma-separated)">
+                                <button id="discover-new-cat-submit" class="btn btn-primary" type="submit">Create &amp; Feed</button>
+                            </form>
+                        </details>
                     </div>
                     <div id="discover-era-controls" class="discover-era-controls">
                         <label class="discover-era-field">After
@@ -468,14 +482,17 @@
                         <span id="discover-era-status" class="discover-status"></span>
                     </div>
                     <div id="discover-cat-rail" class="discover-cat-rail">
-                        <!-- Category tiles injected by discoverFeed.js -->
+                        <!-- Personalized category sections + subcategory pills injected by discoverFeed.js -->
+                    </div>
+                    <div id="discover-detail-bar" class="discover-detail-bar">
+                        <!-- Active category details & Home Discovery boost toggle injected by discoverFeed.js -->
                     </div>
                     <div id="discover-toolbar" class="discover-toolbar">
                         <div id="discover-sub-chips" class="discover-sub-chips">
                             <!-- Subcategory chips injected by discoverFeed.js -->
                         </div>
                         <form id="discover-topic-form" class="discover-topic-form" onsubmit="return false;">
-                            <input id="discover-topic-input" class="filter-input" type="text" placeholder="Add a topic to this category...">
+                            <input id="discover-topic-input" class="filter-input" type="text" placeholder="Add a topic to this category (also feeds Home Discovery)...">
                             <button id="discover-topic-add" class="btn btn-primary" type="submit">Add topic</button>
                         </form>
                         <span id="discover-topic-status" class="discover-status"></span>
@@ -485,6 +502,9 @@
                     </div>
                     <div id="discover-grid" class="video-grid">
                         <!-- Category videos injected by discoverFeed.js -->
+                    </div>
+                    <div class="discover-load-more-row">
+                        <button id="discover-load-more" class="btn btn-primary discover-load-more" type="button" data-load-more="1" hidden>Load more videos</button>
                     </div>
                 </div>
 
@@ -964,12 +984,13 @@
         </div>
     </div>
 
-    <script src="ontology.js?v=20261215-v87" defer></script>
-    <script src="ontologyRenderer.js?v=20261215-v87" defer></script>
-    <script src="taxonomy.js?v=20261215-v87" defer></script>
-    <script src="eraWindow.js?v=20261215-v87" defer></script>
-    <script src="discoverFeed.js?v=20261215-v87" defer></script>
-    <script src="app.min.js?v=20261215-v87" defer></script>
+    <script src="ontology.js?v=20261216-v88" defer></script>
+    <script src="ontologyRenderer.js?v=20261216-v88" defer></script>
+    <script src="taxonomy.js?v=20261216-v88" defer></script>
+    <script src="eraWindow.js?v=20261216-v88" defer></script>
+    <script src="discoverPersonalize.js?v=20261216-v88" defer></script>
+    <script src="discoverFeed.js?v=20261216-v88" defer></script>
+    <script src="app.min.js?v=20261216-v88" defer></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {

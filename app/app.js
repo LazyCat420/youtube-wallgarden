@@ -4499,6 +4499,76 @@ function setupDiscoverEraControls() {
     });
 }
 
+/** Expose current profile interest signals to WGDiscoverPersonalize. */
+window.wgGetDiscoverySignals = function wgGetDiscoverySignals() {
+    return {
+        topics: Array.isArray(state.topics) ? state.topics : [],
+        likedTopics: Array.isArray(state.likedTopics) ? state.likedTopics : [],
+        searchHistory: Array.isArray(state.searchHistory) ? state.searchHistory : [],
+        likedTitles: Array.isArray(state.likedVideos)
+            ? state.likedVideos.slice(-40).map(v => (v && v.title) || "").filter(Boolean)
+            : []
+    };
+};
+
+/**
+ * Bridge Discover actions (adding categories/topics/searches, boosting a
+ * category, or playing a Discover video) into the Home Discovery feed so user
+ * curation shapes Home recommendations over time.
+ */
+window.wgFeedDiscoverSignal = function wgFeedDiscoverSignal(payload) {
+    if (!payload || typeof payload !== "object") return { ok: false };
+    const phrase = typeof payload.phrase === "string" ? payload.phrase.trim() : "";
+    if (phrase.length < 2) return { ok: false };
+    const kind = payload.kind || "boost";
+    const key = normalizeTopic(phrase);
+    if (!key) return { ok: false };
+
+    if (kind === "play") {
+        recordTopicSignal(phrase, "play", payload.videoId || null, "discover-feed");
+        return { ok: true, kind: "play" };
+    }
+    if (kind === "unboost" || kind === "remove_topic") {
+        const idx = (state.topics || []).findIndex(t => normalizeTopic(t.phrase) === key && t.src === "discover");
+        if (idx !== -1) {
+            state.topics.splice(idx, 1);
+            saveTopics();
+            invalidateScoreCache();
+            schedulePushRemoteState();
+        }
+        return { ok: true, kind };
+    }
+    if (isBurned(phrase)) return { ok: false, reason: "burned" };
+    const weight = typeof payload.weight === "number" ? Math.max(2, Math.min(10, payload.weight)) : 6;
+    if (kind === "search") {
+        if (!Array.isArray(state.searchHistory)) state.searchHistory = [];
+        if (!state.searchHistory.some(q => normalizeTopic(q) === key)) {
+            state.searchHistory.push(phrase);
+            if (state.searchHistory.length > 60) state.searchHistory = state.searchHistory.slice(-60);
+            persistField("search_history", state.searchHistory);
+        }
+        return { ok: true, kind: "search" };
+    }
+    const existing = findStateTopic(key) || findNearDuplicateTopic(phrase);
+    if (existing) {
+        mergeNearDuplicateTopic(existing, { phrase, weight, origin: "hand" });
+    } else {
+        state.topics.push({
+            phrase,
+            weight,
+            addedAt: Date.now(),
+            origin: "hand",
+            role: weight >= 8 ? "core" : "adjacent",
+            bornRole: "adjacent",
+            src: "discover"
+        });
+    }
+    saveTopics();
+    invalidateScoreCache();
+    schedulePushRemoteState();
+    return { ok: true, kind, phrase };
+};
+
 function setupNavListeners() {
     // Navigation
     document.querySelectorAll(".nav-item").forEach(item => {
@@ -5231,6 +5301,11 @@ function switchProfile(profileName) {
     flushSmartFeedSuggestionPoolSave();
     flushOntologyGraphSave();
     flushMixPersist();
+
+    // Discover view owns its own profile-scoped categories/topics/boosts.
+    if (typeof WGDiscover !== "undefined" && WGDiscover && typeof WGDiscover.onProfileSwitch === "function") {
+        WGDiscover.onProfileSwitch();
+    }
 
     // Outstanding preload fetches belong to the outgoing profile's feed.
     endPreloadGeneration();

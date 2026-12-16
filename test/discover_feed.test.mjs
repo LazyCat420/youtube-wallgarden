@@ -159,7 +159,7 @@ assert.deepEqual(
 {
     const bare = WG.buildCollectBody("ambient", null);
     eq(bare, {
-        source: "youtube", query: "ambient", limit: 12, days_back: 0,
+        source: "youtube", query: "ambient", limit: 18, days_back: 0,
         require_transcript: false, sort: "relevance"
     });
     assert.equal("published_after" in bare, false);

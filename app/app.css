@@ -3661,35 +3661,238 @@ body.miniplayer-mode #inline-player .player-bar-actions button {
     gap: 0.4rem;
 }
 
-/* Discover feed (app/discoverFeed.js) */
-.discover-cat-rail {
+/* Discover feed (app/discoverFeed.js + app/discoverPersonalize.js) */
+.discover-controls-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.5rem;
+    align-items: flex-start;
+    gap: 0.65rem;
+    margin-bottom: 0.75rem;
+}
+
+.discover-search-form {
+    display: flex;
+    flex: 1 1 280px;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.discover-search-form input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.discover-new-cat-details {
+    flex: 0 1 auto;
+}
+
+.discover-new-cat-toggle {
+    list-style: none;
+    cursor: pointer;
+    user-select: none;
+}
+
+.discover-new-cat-toggle::-webkit-details-marker {
+    display: none;
+}
+
+.discover-new-cat-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 0.5rem;
+    padding: 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface, var(--bg-surface));
+}
+
+.discover-new-cat-form input {
+    flex: 1 1 180px;
+    min-width: 0;
+}
+
+.discover-cat-rail {
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
     padding: 0.25rem 0 1rem;
+}
+
+.discover-cat-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.discover-cat-section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.5rem;
+}
+
+.discover-cat-section-title {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text, var(--text-primary));
+}
+
+.discover-cat-section-sub {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.discover-cat-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+    gap: 0.65rem;
+}
+
+.discover-cat-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding: 0.65rem 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface, var(--bg-surface));
+    transition: border-color 0.15s ease;
+}
+
+.discover-cat-card:hover,
+.discover-cat-card.active {
+    border-color: var(--accent);
+}
+
+.discover-cat-card.active {
+    background: var(--accent-subtle);
+}
+
+.discover-cat-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
 }
 
 .discover-cat-tile {
     appearance: none;
-    border: 1px solid var(--border);
-    background: var(--surface, var(--bg-surface));
+    border: none;
+    background: transparent;
     color: var(--text, var(--text-primary));
-    border-radius: 999px;
-    padding: 0.4rem 0.85rem;
+    padding: 0;
     font: inherit;
-    font-size: 0.8125rem;
-    line-height: 1.2;
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.25;
+    text-align: left;
     cursor: pointer;
 }
 
-.discover-cat-tile:hover {
-    border-color: var(--accent);
+.discover-cat-tile:hover,
+.discover-cat-tile.active {
+    color: var(--accent);
 }
 
-.discover-cat-tile.active {
+.discover-cat-remove {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 0.95rem;
+    line-height: 1;
+    padding: 0.1rem 0.25rem;
+}
+
+.discover-cat-remove:hover {
+    color: var(--danger, #c96);
+}
+
+.discover-cat-blurb {
+    font-size: 0.74rem;
+    line-height: 1.35;
+    color: var(--text-muted);
+}
+
+.discover-cat-match {
+    font-size: 0.7rem;
+    color: var(--accent);
+}
+
+.discover-card-subs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-top: 0.15rem;
+}
+
+.discover-card-sub {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 999px;
+    padding: 0.18rem 0.52rem;
+    font: inherit;
+    font-size: 0.7rem;
+    cursor: pointer;
+}
+
+.discover-card-sub:hover,
+.discover-card-sub.matched {
+    border-color: var(--accent);
+    color: var(--text, var(--text-primary));
+}
+
+.discover-card-sub.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-contrast, #0B120D);
+}
+
+.discover-detail-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.65rem 0.85rem;
+    margin-bottom: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface, var(--bg-surface));
+}
+
+.discover-detail-title {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--text, var(--text-primary));
+}
+
+.discover-detail-meta {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    margin-top: 0.15rem;
+}
+
+.discover-detail-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.discover-boost-btn.active {
     background: var(--accent-subtle);
     border-color: var(--accent);
     color: var(--accent);
+}
+
+.discover-load-more-row {
+    display: flex;
+    justify-content: center;
+    padding: 1.1rem 0 1.5rem;
 }
 
 .discover-sub-chips {

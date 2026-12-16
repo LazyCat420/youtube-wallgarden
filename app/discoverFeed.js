@@ -44,12 +44,15 @@
     var COMPACT_STAMP_RE = /^\d{8}$/;
     var MAX_TOPICS_PER_CATEGORY = 25;
     var MAX_FETCHES_PER_SLATE = 3;
-    var DEFAULT_MERGE_MAX = 24;
-    var COLLECT_LIMIT = 12;
+    var DEFAULT_MERGE_MAX = 72;
+    var COLLECT_LIMIT = 18;
+    var MIN_INITIAL_VIDEOS = 12;
     var FETCH_TIMEOUT_MS = 30000;
-    var SKELETON_COUNT = 3;
+    var SKELETON_COUNT = 6;
     var DEFAULT_CATEGORY_ID = "music-videos";
     var TOPICS_STORAGE_KEY = "wg_discover_topics_v1";
+    var CUSTOM_CATS_STORAGE_KEY = "wg_discover_custom_cats_v1";
+    var BOOSTED_STORAGE_KEY = "wg_discover_boosted_v1";
 
     /* Category chrome when WGTaxonomy is missing or unhelpful. Keep the ids
        stable: the integration layer may link straight to e.g. "music-videos". */
@@ -101,6 +104,30 @@
 
     function eraWindow() {
         return globalScope().WGEraWindow || null;
+    }
+
+    function personalizer() {
+        return globalScope().WGDiscoverPersonalize || null;
+    }
+
+    function storageKey(baseKey) {
+        var getProfileKey = appFunction("getProfileKey");
+        if (getProfileKey) {
+            try { return getProfileKey(baseKey); } catch (e) { /* fallback */ }
+        }
+        return baseKey;
+    }
+
+    function feedHomeDiscovery(payload) {
+        var hook = appFunction("wgFeedDiscoverSignal");
+        if (!hook) return null;
+        try { return hook(payload); } catch (e) { return null; }
+    }
+
+    function profileSignals() {
+        var hook = appFunction("wgGetDiscoverySignals");
+        if (!hook) return null;
+        try { return hook(); } catch (e) { return null; }
     }
 
     function appFunction(name) {
@@ -201,13 +228,16 @@
         return {
             id: id,
             label: String(raw.label || raw.name || raw.title || raw.displayName || id),
+            icon: typeof raw.icon === "string" ? raw.icon : "",
+            blurb: typeof raw.blurb === "string" ? raw.blurb : "",
+            custom: !!raw.custom,
             queries: normalizeRawQueries(raw),
             subs: subs
         };
     }
 
     /* Categories from WGTaxonomy when it exposes a recognisable shape, else the
-       built-in starter set. Never cached: taxonomy.js may load after us. */
+       built-in starter set, plus any profile-scoped user-created categories. */
     function categoryList() {
         var taxonomyModule = taxonomy();
         var rawCategories = [];
@@ -235,7 +265,20 @@
             var category = normalizeCategory(rawCategory, "cat-" + i);
             if (category) categories.push(category);
         });
-        return categories.length ? categories : DEFAULT_CATEGORIES.map(normalizeCategory);
+        var base = categories.length ? categories : DEFAULT_CATEGORIES.map(normalizeCategory);
+        var customs = state && Array.isArray(customCategories) ? customCategories : [];
+        if (!customs.length) return base;
+        var seen = Object.create(null);
+        base.forEach(function (c) { seen[c.id] = 1; });
+        var merged = base.slice();
+        customs.forEach(function (rawCustom, idx) {
+            var norm = normalizeCategory(Object.assign({ custom: true }, rawCustom), "custom-" + idx);
+            if (norm && !seen[norm.id]) {
+                seen[norm.id] = 1;
+                merged.push(norm);
+            }
+        });
+        return merged;
     }
 
     function findCategory(categoryId) {
@@ -302,7 +345,11 @@
 
     var state = createState();
     var activeRange = null;
+    var activeSearchQuery = "";
+    var customCategories = [];
+    var boostedMap = {};
     var loadSeq = 0;
+    var activePaging = { queries: [], cursor: 0, page: 0, seenKeys: Object.create(null), loadingMore: false };
 
     function normalizeTopic(raw) {
         if (typeof raw === "string") {
@@ -330,7 +377,11 @@
         if (!storage || typeof storage.getItem !== "function") return {};
         var storedJson;
         try {
-            storedJson = storage.getItem(TOPICS_STORAGE_KEY);
+            var key = storageKey(TOPICS_STORAGE_KEY);
+            storedJson = storage.getItem(key);
+            if (!storedJson && key !== TOPICS_STORAGE_KEY) {
+                storedJson = storage.getItem(TOPICS_STORAGE_KEY);
+            }
         } catch (e) {
             return {};
         }
@@ -368,7 +419,7 @@
             ? stateRef.customTopics
             : {};
         try {
-            storage.setItem(TOPICS_STORAGE_KEY, JSON.stringify(topics));
+            storage.setItem(storageKey(TOPICS_STORAGE_KEY), JSON.stringify(topics));
             return true;
         } catch (e) {
             return false;
@@ -480,7 +531,7 @@
         };
     }
 
-    function buildCollectBody(query, range) {
+    function buildCollectBody(query, range, offset) {
         var body = {
             source: "youtube",
             query: String(query == null ? "" : query),
@@ -489,6 +540,7 @@
             require_transcript: false,
             sort: "relevance"
         };
+        if (typeof offset === "number" && offset > 0) body.offset = Math.floor(offset);
         if (!range) return body;
         // The scraper only understands YYYYMMDD, so every bound is normalized
         // (WGEraWindow.rangeFrom when loaded, toCompactStamp otherwise) and a
@@ -761,31 +813,38 @@
        tell "the scraper found nothing" from "the request never worked". */
     async function requestCollect(body) {
         if (typeof fetch !== "function") return null;
-        var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-        var timer = null;
-        if (controller && typeof setTimeout === "function") {
-            timer = setTimeout(function () {
-                try { controller.abort(); } catch (e) { /* already settled */ }
-            }, FETCH_TIMEOUT_MS);
+        var run = async function () {
+            var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+            var timer = null;
+            if (controller && typeof setTimeout === "function") {
+                timer = setTimeout(function () {
+                    try { controller.abort(); } catch (e) { /* already settled */ }
+                }, FETCH_TIMEOUT_MS);
+            }
+            try {
+                var options = {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(body)
+                };
+                if (controller) options.signal = controller.signal;
+                var response = await fetch("/scraper/collect", options);
+                if (!response || !response.ok) return null;
+                if (typeof response.json !== "function") return null;
+                var payload = await response.json();
+                if (!payload || typeof payload !== "object") return null;
+                return extractItems(payload);
+            } catch (e) {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        };
+        var withSlot = appFunction("withScraperSlot");
+        if (withSlot) {
+            try { return await withSlot(0, run); } catch (e) { return null; }
         }
-        try {
-            var options = {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(body)
-            };
-            if (controller) options.signal = controller.signal;
-            var response = await fetch("/scraper/collect", options);
-            if (!response || !response.ok) return null;
-            if (typeof response.json !== "function") return null;
-            var payload = await response.json();
-            if (!payload || typeof payload !== "object") return null;
-            return extractItems(payload);
-        } catch (e) {
-            return null;
-        } finally {
-            clearTimeout(timer);
-        }
+        return run();
     }
 
     /* Drop expired entries, then the oldest ones until there is room for one
@@ -860,24 +919,183 @@
     }
 
     /* ------------------------------------------------------------------
-       Chrome rendering
+       Chrome rendering (personalized sections + inline subcategories + detail bar)
        ------------------------------------------------------------------ */
+
+    function activeBoostKey() {
+        if (activeSearchQuery) return "search:" + activeSearchQuery.toLowerCase();
+        return state.selectedSub
+            ? (state.selectedCategory + "::" + state.selectedSub)
+            : state.selectedCategory;
+    }
+
+    function isKeyBoosted(key) {
+        return !!(boostedMap && boostedMap[key]);
+    }
+
+    function buildCategoryCard(category, meta) {
+        var card = makeNode("div", "discover-cat-card" + (category.id === state.selectedCategory && !activeSearchQuery ? " active" : ""));
+        if (!card) return null;
+        var head = makeNode("div", "discover-cat-card-head");
+        var tile = makeNode("button", "discover-cat-tile" + (category.id === state.selectedCategory && !activeSearchQuery ? " active" : ""));
+        if (tile) {
+            tile.type = "button";
+            if (tile.setAttribute) tile.setAttribute("data-cat", category.id);
+            var titleText = (category.icon ? category.icon + " " : "") + category.label;
+            setText(tile, titleText);
+            if (head) head.appendChild(tile);
+        }
+        if (category.custom && head) {
+            var delBtn = makeNode("button", "discover-cat-remove");
+            if (delBtn) {
+                delBtn.type = "button";
+                if (delBtn.setAttribute) {
+                    delBtn.setAttribute("data-remove-cat", category.id);
+                    delBtn.setAttribute("aria-label", "Remove category " + category.label);
+                }
+                setText(delBtn, "×");
+                head.appendChild(delBtn);
+            }
+        }
+        if (head) card.appendChild(head);
+
+        if (category.blurb) {
+            var blurb = makeNode("div", "discover-cat-blurb");
+            setText(blurb, category.blurb);
+            if (blurb) card.appendChild(blurb);
+        }
+
+        if (meta && Array.isArray(meta.matchedTerms) && meta.matchedTerms.length) {
+            var match = makeNode("div", "discover-cat-match");
+            setText(match, "Matches: " + meta.matchedTerms.join(", "));
+            if (match) card.appendChild(match);
+        }
+
+        var subs = Array.isArray(category.subs) ? category.subs : [];
+        if (subs.length) {
+            var subRow = makeNode("div", "discover-card-subs");
+            var matchedSet = Object.create(null);
+            if (meta && Array.isArray(meta.matchedSubIds)) {
+                meta.matchedSubIds.forEach(function (sid) { matchedSet[sid] = 1; });
+            }
+            subs.forEach(function (sub) {
+                var isActiveSub = !activeSearchQuery && state.selectedCategory === category.id && state.selectedSub === sub.id;
+                var cls = "discover-card-sub" + (isActiveSub ? " active" : "") + (matchedSet[sub.id] ? " matched" : "");
+                var pill = makeNode("button", cls);
+                if (!pill) return;
+                pill.type = "button";
+                if (pill.setAttribute) pill.setAttribute("data-cat-sub", category.id + "::" + sub.id);
+                setText(pill, sub.label || sub.id);
+                if (subRow) subRow.appendChild(pill);
+            });
+            if (subRow) card.appendChild(subRow);
+        }
+        return card;
+    }
+
+    function appendCategorySection(host, title, subtitle, entries) {
+        if (!entries || !entries.length) return;
+        var section = makeNode("section", "discover-cat-section");
+        if (!section) return;
+        var heading = makeNode("div", "discover-cat-section-head");
+        var h3 = makeNode("h3", "discover-cat-section-title");
+        setText(h3, title);
+        if (heading && h3) heading.appendChild(h3);
+        if (subtitle && heading) {
+            var sub = makeNode("span", "discover-cat-section-sub");
+            setText(sub, subtitle);
+            if (sub) heading.appendChild(sub);
+        }
+        if (heading) section.appendChild(heading);
+        var grid = makeNode("div", "discover-cat-cards");
+        entries.forEach(function (entry) {
+            var cat = entry.category || entry;
+            var meta = entry.category ? entry : null;
+            var card = buildCategoryCard(cat, meta);
+            if (card && grid) grid.appendChild(card);
+        });
+        if (grid) section.appendChild(grid);
+        host.appendChild(section);
+    }
 
     function renderCategoryRail() {
         var host = elById("discover-cat-rail");
         if (!host) return;
         clearNode(host);
-        categoryList().forEach(function (category) {
-            var tile = makeNode("button", "discover-cat-tile");
-            if (!tile) return;
-            tile.type = "button";
-            if (category.id === state.selectedCategory) {
-                tile.className = "discover-cat-tile active";
-            }
-            if (tile.setAttribute) tile.setAttribute("data-cat", category.id);
-            setText(tile, category.label);
-            host.appendChild(tile);
+        var all = categoryList();
+        var pers = personalizer();
+        if (pers && typeof pers.rankCategoriesForProfile === "function") {
+            var grouped = pers.rankCategoriesForProfile(all, profileSignals());
+            appendCategorySection(host, "Picked for You", "Based on your likes, topics & searches", grouped.pickedForYou);
+            appendCategorySection(host, "Your Categories", "Custom categories you added", grouped.customCategories);
+            appendCategorySection(
+                host,
+                grouped.pickedForYou.length ? "Explore More Categories" : "Browse Categories",
+                "Pick any category or jump straight into a subcategory",
+                grouped.exploreAll
+            );
+            return;
+        }
+        all.forEach(function (category) {
+            var card = buildCategoryCard(category, null);
+            if (card) host.appendChild(card);
         });
+    }
+
+    function renderDetailBar(loadedCount) {
+        var bar = elById("discover-detail-bar");
+        if (!bar) return;
+        clearNode(bar);
+        var category = findCategory(state.selectedCategory);
+        var sub = findSub(category, state.selectedSub);
+        var left = makeNode("div", "discover-detail-info");
+        var title = makeNode("div", "discover-detail-title");
+        var meta = makeNode("div", "discover-detail-meta");
+        if (activeSearchQuery) {
+            setText(title, "Search: \u201c" + activeSearchQuery + "\u201d");
+            setText(meta, (typeof loadedCount === "number" ? loadedCount + " videos loaded · " : "") + "Save to a category or boost to shape your Home Discovery feed over time.");
+        } else if (category) {
+            var label = (category.icon ? category.icon + " " : "") + category.label + (sub ? " \u203a " + sub.label : "");
+            setText(title, label);
+            var queries = slateFor(state, category.id, 6);
+            var countPrefix = typeof loadedCount === "number" ? (loadedCount + " videos · ") : "";
+            setText(meta, countPrefix + (category.blurb ? category.blurb + " · " : "") + "Queries: " + queries.slice(0, 4).join(" · "));
+        }
+        if (left) {
+            if (title) left.appendChild(title);
+            if (meta) left.appendChild(meta);
+            bar.appendChild(left);
+        }
+        var actions = makeNode("div", "discover-detail-actions");
+        if (activeSearchQuery && category && actions) {
+            var saveBtn = makeNode("button", "btn discover-detail-btn");
+            if (saveBtn) {
+                saveBtn.type = "button";
+                if (saveBtn.setAttribute) saveBtn.setAttribute("data-save-search", activeSearchQuery);
+                setText(saveBtn, "+ Save to " + category.label);
+                actions.appendChild(saveBtn);
+            }
+        }
+        if (actions) {
+            var boostKey = activeBoostKey();
+            var boosted = isKeyBoosted(boostKey);
+            var boostBtn = makeNode("button", "btn discover-boost-btn" + (boosted ? " active" : ""));
+            if (boostBtn) {
+                boostBtn.type = "button";
+                if (boostBtn.setAttribute) boostBtn.setAttribute("data-boost-active", boostKey);
+                setText(boostBtn, boosted ? "\u2713 In Home Discovery" : "+ Feed into Home Discovery");
+                actions.appendChild(boostBtn);
+            }
+            bar.appendChild(actions);
+        }
+    }
+
+    function updateLoadMoreButton(visible, label, disabled) {
+        var btn = elById("discover-load-more");
+        if (!btn) return;
+        setHidden(btn, !visible);
+        if (typeof disabled === "boolean") btn.disabled = disabled;
+        if (label) setText(btn, label);
     }
 
     function renderSubChips() {
@@ -970,43 +1188,19 @@
         return fresh;
     }
 
-    /* Fetch one category slate: at most three parallel queries, rendered
-       incrementally as each response lands (no full-grid rebuild). */
-    function loadCategory(categoryId, subId, opts) {
-        var options = opts || {};
-        var categoryChanged = Boolean(categoryId) && categoryId !== state.selectedCategory;
-        if (categoryId) state.selectedCategory = categoryId;
-        if (subId !== undefined) state.selectedSub = subId ? subId : null;
-        else if (categoryChanged) state.selectedSub = null;
-        var catId = state.selectedCategory;
-        var grid = elById("discover-grid");
-        var seq = ++loadSeq;
-        var queries = slateFor(state, catId, MAX_FETCHES_PER_SLATE);
-
-        clearSkeletons(grid);
-        if (grid) {
-            clearNode(grid);
-            if (queries.length) showSkeleton(grid);
-        }
-        if (!queries.length) {
-            showEmptyMessage(grid, options.emptyMessage || "No topics for this category yet. Add one above.");
-            return Promise.resolve([]);
-        }
-
-        var renderedKeys = Object.create(null);
-        var collected = [];
-        var skeletonVisible = true;
+    /* Fetch one batch of queries and append unseen in-range videos to the grid. */
+    function runQueryBatch(catId, queries, offset, seq, grid, seenKeys, collected) {
         var failedCount = 0;
-
-        var queryFetches = queries.map(function (query) {
-            var body = buildCollectBody(query, activeRange);
+        var skeletonVisible = skeletonNodes.length > 0;
+        var fetches = queries.map(function (query) {
+            var body = buildCollectBody(query, activeRange, offset);
             return fetchVideosForQuery(body).then(function (videos) {
                 if (seq !== loadSeq) return [];
                 if (skeletonVisible) {
                     clearSkeletons(grid);
                     skeletonVisible = false;
                 }
-                var fresh = takeUnseenInRange(videos, renderedKeys);
+                var fresh = takeUnseenInRange(videos, seenKeys);
                 if (fresh.length && grid) appendVideos(grid, fresh, false);
                 fresh.forEach(function (video) { collected.push(video); });
                 mergeIntoSlate(state, catId, videos || []);
@@ -1016,14 +1210,140 @@
                 return [];
             });
         });
+        return Promise.all(fetches).then(function () {
+            return { failedCount: failedCount };
+        });
+    }
 
-        return Promise.all(queryFetches).then(function () {
+    /* Fetch one category slate: initial wave of up to 3 parallel queries,
+       automatically backfilling a second wave from remaining category queries
+       if fewer than MIN_INITIAL_VIDEOS landed, plus Load More pagination. */
+    function loadCategory(categoryId, subId, opts) {
+        var options = opts || {};
+        var categoryChanged = Boolean(categoryId) && categoryId !== state.selectedCategory;
+        if (categoryId) state.selectedCategory = categoryId;
+        if (subId !== undefined) state.selectedSub = subId ? subId : null;
+        else if (categoryChanged) state.selectedSub = null;
+        activeSearchQuery = "";
+        var catId = state.selectedCategory;
+        var grid = elById("discover-grid");
+        var seq = ++loadSeq;
+        var fullSlate = slateFor(state, catId);
+        var initialBatch = slateFor(state, catId, MAX_FETCHES_PER_SLATE);
+        var usedInitial = Object.create(null);
+        initialBatch.forEach(function (q) { usedInitial[q.toLowerCase()] = 1; });
+        var remaining = fullSlate.filter(function (q) { return !usedInitial[q.toLowerCase()]; });
+        var orderedSlate = initialBatch.concat(remaining);
+
+        var renderedKeys = Object.create(null);
+        activePaging = {
+            queries: orderedSlate,
+            cursor: initialBatch.length,
+            page: 0,
+            seenKeys: renderedKeys,
+            loadingMore: false
+        };
+
+        clearSkeletons(grid);
+        updateLoadMoreButton(false);
+        renderDetailBar(0);
+        if (grid) {
+            clearNode(grid);
+            if (initialBatch.length) showSkeleton(grid);
+        }
+        if (!initialBatch.length) {
+            showEmptyMessage(grid, options.emptyMessage || "No topics for this category yet. Add one above.");
+            return Promise.resolve([]);
+        }
+
+        var collected = [];
+        return runQueryBatch(catId, initialBatch, 0, seq, grid, renderedKeys, collected).then(function (wave1) {
+            if (seq !== loadSeq) return collected;
+            // Auto-backfill wave 2 when wave 1 returned sparse results and more queries exist.
+            if (collected.length < MIN_INITIAL_VIDEOS && activePaging.cursor < activePaging.queries.length) {
+                var wave2Queries = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
+                activePaging.cursor += wave2Queries.length;
+                return runQueryBatch(catId, wave2Queries, 0, seq, grid, renderedKeys, collected).then(function (wave2) {
+                    return { failedCount: wave1.failedCount + wave2.failedCount, totalAsked: initialBatch.length + wave2Queries.length };
+                });
+            }
+            return { failedCount: wave1.failedCount, totalAsked: initialBatch.length };
+        }).then(function (summary) {
             if (seq !== loadSeq) return collected;
             clearSkeletons(grid);
+            renderDetailBar(collected.length);
             if (!collected.length || !gridHasCards(grid)) {
-                showEmptyMessage(grid, failedCount === queries.length
+                showEmptyMessage(grid, summary.failedCount === summary.totalAsked
                     ? "Could not load this category. Try again in a moment."
                     : (options.emptyMessage || "Nothing new for this category yet."));
+                updateLoadMoreButton(false);
+            } else {
+                updateLoadMoreButton(true, "Load more videos", false);
+            }
+            return collected;
+        });
+    }
+
+    function loadMoreVideos() {
+        if (activePaging.loadingMore || !activePaging.queries.length) return Promise.resolve([]);
+        activePaging.loadingMore = true;
+        updateLoadMoreButton(true, "Loading more\u2026", true);
+        var seq = loadSeq;
+        var grid = elById("discover-grid");
+        var catId = activeSearchQuery ? ("__search__:" + activeSearchQuery) : state.selectedCategory;
+        var batch;
+        var offset = 0;
+        if (activePaging.cursor < activePaging.queries.length) {
+            batch = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
+            activePaging.cursor += batch.length;
+        } else {
+            activePaging.page += 1;
+            offset = activePaging.page * COLLECT_LIMIT;
+            batch = activePaging.queries.slice(0, MAX_FETCHES_PER_SLATE);
+        }
+        var added = [];
+        return runQueryBatch(catId, batch, offset, seq, grid, activePaging.seenKeys, added).then(function () {
+            activePaging.loadingMore = false;
+            if (seq !== loadSeq) return added;
+            var totalVisible = grid && grid.children ? grid.children.length : added.length;
+            renderDetailBar(totalVisible);
+            updateLoadMoreButton(true, added.length ? "Load more videos" : "No more videos found — try again", false);
+            return added;
+        });
+    }
+
+    function searchDiscover(rawQuery) {
+        var query = String(rawQuery == null ? "" : rawQuery).trim();
+        if (query.length < 2) {
+            setStatus("Type at least 2 characters to search Discover.");
+            return Promise.resolve([]);
+        }
+        activeSearchQuery = query;
+        var grid = elById("discover-grid");
+        var seq = ++loadSeq;
+        var seenKeys = Object.create(null);
+        activePaging = { queries: [query], cursor: 1, page: 0, seenKeys: seenKeys, loadingMore: false };
+        renderChrome();
+        clearSkeletons(grid);
+        updateLoadMoreButton(false);
+        if (grid) {
+            clearNode(grid);
+            showSkeleton(grid);
+        }
+        setStatus("Searching Discover for \u201c" + query + "\u201d\u2026");
+        feedHomeDiscovery({ kind: "search", phrase: query, weight: 4 });
+        var collected = [];
+        return runQueryBatch("__search__:" + query, [query], 0, seq, grid, seenKeys, collected).then(function (res) {
+            if (seq !== loadSeq) return collected;
+            clearSkeletons(grid);
+            renderDetailBar(collected.length);
+            if (!collected.length) {
+                showEmptyMessage(grid, res.failedCount ? "Search failed. Try again in a moment." : "No videos found for \u201c" + query + "\u201d.");
+                updateLoadMoreButton(false);
+                setStatus("No results for \u201c" + query + "\u201d.");
+            } else {
+                updateLoadMoreButton(true, "Load more results", false);
+                setStatus(collected.length + " videos for \u201c" + query + "\u201d.");
             }
             return collected;
         });
@@ -1054,6 +1374,7 @@
             setStatus("Added \u201c" + addedPhrase + "\u201d \u00b7 " + detail);
         };
         saveTopics(state, storageSafe());
+        feedHomeDiscovery({ kind: "add_topic", phrase: addedPhrase, categoryId: catId, weight: 6 });
         renderCustomChips();
         var input = elById("discover-topic-input");
         if (input) input.value = "";
@@ -1098,14 +1419,118 @@
         addCustomTopic(phrase);
     }
 
+    function addCustomCategoryFromUI(label, starterTopics) {
+        var pers = personalizer();
+        if (!pers || typeof pers.addCustomCategory !== "function") {
+            setStatus("Custom categories unavailable.");
+            return { ok: false, reason: "unavailable", category: null };
+        }
+        var existingIds = categoryList().map(function (c) { return c.id; });
+        var result = pers.addCustomCategory(customCategories, label, starterTopics, existingIds, Date.now());
+        if (!result.ok) {
+            setStatus(REASON_TEXT[result.reason] || "Could not create that category.");
+            return result;
+        }
+        pers.saveCustomCategories(customCategories, storageSafe(), storageKey(CUSTOM_CATS_STORAGE_KEY));
+        var created = result.category;
+        // Feed the new category's starter queries into Home Discovery over time.
+        (created.queries || []).slice(0, 4).forEach(function (q) {
+            feedHomeDiscovery({ kind: "add_category", phrase: q, categoryLabel: created.label, weight: 6 });
+        });
+        boostedMap[created.id] = { phrase: created.label, categoryId: created.id, addedAt: Date.now() };
+        pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
+        state.selectedCategory = created.id;
+        state.selectedSub = null;
+        activeSearchQuery = "";
+        setStatus("Created category \u201c" + created.label + "\u201d and added to Home Discovery.");
+        render();
+        return result;
+    }
+
+    function toggleActiveBoost() {
+        var pers = personalizer();
+        var key = activeBoostKey();
+        var already = isKeyBoosted(key);
+        var category = findCategory(state.selectedCategory);
+        var sub = findSub(category, state.selectedSub);
+        var phrases = activeSearchQuery
+            ? [activeSearchQuery]
+            : (sub ? (sub.queries || [sub.label]) : (category ? slateFor(state, category.id, 3) : []));
+        if (already) {
+            delete boostedMap[key];
+            phrases.forEach(function (p) { feedHomeDiscovery({ kind: "unboost", phrase: p }); });
+            setStatus("Paused Home Discovery boost for this selection.");
+        } else {
+            boostedMap[key] = {
+                phrase: activeSearchQuery || (sub ? sub.label : (category ? category.label : key)),
+                categoryId: state.selectedCategory,
+                subId: state.selectedSub || null,
+                addedAt: Date.now()
+            };
+            phrases.forEach(function (p) {
+                feedHomeDiscovery({ kind: "boost", phrase: p, categoryLabel: category ? category.label : "", weight: 6 });
+            });
+            setStatus("Feeding into Home Discovery over time (" + phrases.slice(0, 2).join(", ") + ").");
+        }
+        if (pers && typeof pers.saveBoosted === "function") {
+            pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
+        }
+        renderDetailBar();
+    }
+
+    function handleRemoveCustomCategoryClick(catId) {
+        var pers = personalizer();
+        if (!pers || typeof pers.removeCustomCategory !== "function") return;
+        var removed = pers.removeCustomCategory(customCategories, catId);
+        if (!removed.ok) return;
+        pers.saveCustomCategories(customCategories, storageSafe(), storageKey(CUSTOM_CATS_STORAGE_KEY));
+        if (state.selectedCategory === catId) {
+            var cats = categoryList();
+            state.selectedCategory = cats.length ? cats[0].id : DEFAULT_CATEGORY_ID;
+            state.selectedSub = null;
+        }
+        var label = (removed.removed && removed.removed.label) || catId;
+        setStatus("Removed category \u201c" + label + "\u201d.");
+        render();
+    }
+
+    function handleEnhancedClick(target) {
+        var removeCatHit = closestWithAttr(target, "data-remove-cat");
+        if (removeCatHit) { handleRemoveCustomCategoryClick(removeCatHit.value); return true; }
+
+        var catSubHit = closestWithAttr(target, "data-cat-sub");
+        if (catSubHit && catSubHit.value) {
+            var parts = catSubHit.value.split("::");
+            if (parts.length === 2 && parts[0]) {
+                state.selectedCategory = parts[0];
+                state.selectedSub = parts[1] || null;
+                activeSearchQuery = "";
+                render();
+                return true;
+            }
+        }
+
+        if (closestWithAttr(target, "data-boost-active")) { toggleActiveBoost(); return true; }
+
+        var saveSearchHit = closestWithAttr(target, "data-save-search");
+        if (saveSearchHit && saveSearchHit.value) { addCustomTopic(saveSearchHit.value); return true; }
+
+        if (target.id === "discover-load-more" || closestWithAttr(target, "data-load-more")) {
+            loadMoreVideos();
+            return true;
+        }
+        return false;
+    }
+
     function onContainerClick(event) {
         var target = event && event.target;
-        if (!target) return;
+        if (!target || handleEnhancedClick(target)) return;
 
         var removeHit = closestWithAttr(target, "data-remove-topic");
         if (removeHit) {
             removeTopic(state, state.selectedCategory, removeHit.value);
             saveTopics(state, storageSafe());
+            feedHomeDiscovery({ kind: "remove_topic", phrase: removeHit.value });
             renderCustomChips();
             setStatus("Removed \u201c" + removeHit.value + "\u201d.");
             return;
@@ -1128,6 +1553,7 @@
         if (categoryHit && categoryHit.value) {
             state.selectedCategory = categoryHit.value;
             state.selectedSub = null;
+            activeSearchQuery = "";
             render();
             return;
         }
@@ -1135,21 +1561,62 @@
         var subHit = closestWithAttr(target, "data-sub");
         if (subHit) {
             state.selectedSub = subHit.value ? subHit.value : null;
-            renderSubChips();
+            activeSearchQuery = "";
+            renderChrome();
             loadCategory(state.selectedCategory, state.selectedSub, {});
         }
     }
 
     function onContainerSubmit(event) {
         if (event && typeof event.preventDefault === "function") event.preventDefault();
+        var form = event && event.target;
+        var formId = form && form.id ? form.id : "";
+        if (formId === "discover-new-cat-form") {
+            var nameInput = elById("discover-new-cat-name");
+            var subsInput = elById("discover-new-cat-subs");
+            var res = addCustomCategoryFromUI(
+                nameInput ? nameInput.value : "",
+                subsInput ? subsInput.value : ""
+            );
+            if (res && res.ok) {
+                if (nameInput) nameInput.value = "";
+                if (subsInput) subsInput.value = "";
+            }
+            return;
+        }
+        if (formId === "discover-search-form") {
+            var searchInput = elById("discover-search-input");
+            searchDiscover(searchInput ? searchInput.value : "");
+            return;
+        }
         addTopicFromInput();
     }
 
     function loadPersistedTopics() {
         var storage = storageSafe();
         if (!storage) return;
-        var topics = loadTopics(storage);
-        if (Object.keys(topics).length) state.customTopics = topics;
+        state.customTopics = loadTopics(storage);
+        var pers = personalizer();
+        if (pers) {
+            if (typeof pers.loadCustomCategories === "function") {
+                customCategories = pers.loadCustomCategories(storage, storageKey(CUSTOM_CATS_STORAGE_KEY));
+            }
+            if (typeof pers.loadBoosted === "function") {
+                boostedMap = pers.loadBoosted(storage, storageKey(BOOSTED_STORAGE_KEY));
+            }
+        }
+    }
+
+    function onProfileSwitch() {
+        loadSeq += 1;
+        state.cache = {};
+        activeSearchQuery = "";
+        loadPersistedTopics();
+        if (!findCategory(state.selectedCategory)) {
+            state.selectedCategory = DEFAULT_CATEGORY_ID;
+            state.selectedSub = null;
+        }
+        renderChrome();
     }
 
     /* Detach the delegated listeners from whichever element mount() bound. */
@@ -1182,9 +1649,10 @@
         return true;
     }
 
-    /* Category rail, sub chips and custom-topic chips (everything but the grid). */
+    /* Category rail, sub chips, detail bar and custom-topic chips. */
     function renderChrome() {
         renderCategoryRail();
+        renderDetailBar();
         renderSubChips();
         renderCustomChips();
     }
@@ -1211,6 +1679,10 @@
     function resetState() {
         state = createState();
         activeRange = null;
+        activeSearchQuery = "";
+        customCategories = [];
+        boostedMap = {};
+        activePaging = { queries: [], cursor: 0, page: 0, seenKeys: Object.create(null), loadingMore: false };
         loadSeq += 1;
         skeletonNodes = [];
         resetFetchCache();
@@ -1231,8 +1703,13 @@
         mount: mount,
         render: render,
         loadCategory: loadCategory,
+        loadMoreVideos: loadMoreVideos,
+        searchDiscover: searchDiscover,
         setEraRange: setEraRange,
         addCustomTopic: addCustomTopic,
+        addCustomCategory: addCustomCategoryFromUI,
+        toggleActiveBoost: toggleActiveBoost,
+        onProfileSwitch: onProfileSwitch,
         currentCategory: currentCategory,
         currentSub: currentSub,
         categories: categoryList,
