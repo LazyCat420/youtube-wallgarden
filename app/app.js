@@ -71,7 +71,9 @@ function icon(name, size = 14, extraClass = "") {
 //      caps and periodic probes.
 //   2. fetchVideosForTopic() fetches four scraper forms (recent/broad/depth/
 //      proven) per queued topic (the first empty-pool cold fan of a feed uses
-//      its fast mode: broad only); fetchLikedChannelUploads() adds liked-
+//      its fast mode: broad only; fast answers persist 6 h per topic and the
+//      next cold fan paints from them while it refreshes, see
+//      readFastFanCache()); fetchLikedChannelUploads() adds liked-
 //      channel upload supply, started after the round's topic fetches (after
 //      the cold fan lands); music topics add artist/track queries.
 //   3. gateAndRankDiscoveryVideos() applies spam/channel/gossip/relevance,
@@ -3319,6 +3321,8 @@ function resetDiscoveryFeed(opts) {
     });
     saveTopics();
     flushSmartFeedSuggestionPoolSave();
+    // A reset feed starts from fresh fetches, not the old feed's stored fan.
+    try { localStorage.removeItem(getProfileKey(FAST_FAN_CACHE_KEY)); } catch (e) { /* nothing stored */ }
     invalidateScoreCache();
     schedulePushRemoteState();
 
@@ -5321,7 +5325,8 @@ function deleteProfile(profileName) {
         "mined_videos", "taste_profile", "grounding_verdicts", "pool_version",
         "channel_profiles", "channel_negatives", "blocked_channel_tombstones",
         "topic_probe_seq", "topic_probe_log", "topic_probe_last_resort_at", "reset_at",
-        "topic_signals", "feed_mix", "topic_purge_version", "topic_purge_log"
+        "topic_signals", "feed_mix", "topic_purge_version", "topic_purge_log",
+        "fast_fan_cache"
     ];
     keysToRemove.forEach(k => {
         localStorage.removeItem(`wallgarden_${profileName}_${k}`);
@@ -14432,6 +14437,107 @@ function armSmartFeedPreloadRetry() {
 const PRELOAD_TOPIC_TTL_MS = 60000;
 const _preloadTopicCache = new Map();   // normalized topic -> { at, promise, fast }
 
+// Fast-fan persistence: every fast (one broad form) topic answer is kept per
+// profile in localStorage, so a later empty-pool fan — a reload or new visit —
+// absorbs those rows at once and paints the first row from storage while the
+// same fan refreshes each topic in the background. Only the cold fan reads it
+// and it never seeds _preloadTopicCache, so a stored fast answer can never
+// satisfy a full (4-form) ask. Rows re-pass the user-state gates on the way
+// in (hydrateFastFanTopic), then the round's usual dedupe/slate/cluster path.
+// TTL 6 h: blocked/watched/disliked/avoided/facet state is re-checked at
+// hydrate, so the TTL only bounds staleness — a relevance search moves little
+// within a sitting, while a next-day visit should show the scraper's current
+// answer rather than yesterday's (the 3-day pool is the long-lived store).
+// Bounded: 12 topics (4 cold fans) × 10 rows, slimmed, ~20 KB at most.
+const FAST_FAN_CACHE_KEY = "fast_fan_cache";
+const FAST_FAN_CACHE_VERSION = 1;
+const FAST_FAN_CACHE_TTL_MS = 6 * 3600e3;
+const FAST_FAN_CACHE_MAX_TOPICS = 12;
+const FAST_FAN_CACHE_MAX_VIDEOS = 10;
+
+// Live entries only ({ normalized topic: { at, videos } }); a missing, corrupt,
+// foreign-shaped or unreadable store is an empty cache, never an error.
+function readFastFanCache(now) {
+    const live = {};
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem(getProfileKey(FAST_FAN_CACHE_KEY)) || "null"); } catch (e) { return live; }
+    if (!stored || stored.v !== FAST_FAN_CACHE_VERSION || !stored.topics || typeof stored.topics !== "object") return live;
+    Object.keys(stored.topics).forEach(k => {
+        const rec = stored.topics[k];
+        if (!rec || !Number.isFinite(rec.at) || !Array.isArray(rec.videos)) return;
+        const age = now - rec.at;
+        if (age < 0 || age >= FAST_FAN_CACHE_TTL_MS) return;
+        live[k] = rec;
+    });
+    return live;
+}
+
+function persistFastFanTopic(topic, videos) {
+    const key = normalizeTopic(topic);
+    if (!key || !Array.isArray(videos) || !videos.length) return;
+    const now = Date.now();
+    const topics = readFastFanCache(now);
+    topics[key] = {
+        at: now,
+        videos: videos.slice(0, FAST_FAN_CACHE_MAX_VIDEOS).map(v => {
+            // Same strip as the pool save, plus the per-fetch rank breakdown.
+            const { _score, _matchedTopics, score, matchedTopics, description, _rankBreakdown, ...rest } = v;
+            return rest;
+        })
+    };
+    const kept = {};
+    Object.keys(topics)
+        .sort((a, b) => topics[b].at - topics[a].at)
+        .slice(0, FAST_FAN_CACHE_MAX_TOPICS)
+        .forEach(k => { kept[k] = topics[k]; });
+    try {
+        persistField(FAST_FAN_CACHE_KEY, { v: FAST_FAN_CACHE_VERSION, topics: kept });
+    } catch (e) { debug(`[Smart Feed Preload] fast-fan cache not persisted: ${e && e.message}`); }
+}
+
+// A live stored answer for `topic`, re-gated against the user's CURRENT state
+// (it may have changed since the rows were fetched): blocked channel, watched,
+// disliked, FYP-avoided, rejected facet, late NOVELTY/OFF_TOPIC verdict.
+// Returns { at, videos } (possibly empty videos) or null.
+function hydrateFastFanTopic(cache, topic) {
+    const rec = cache && cache[normalizeTopic(topic)];
+    if (!rec || isRejectedByFacet(topic)) return null;
+    const videos = rec.videos.filter(v => v && typeof v.id === "string" && v.id &&
+        !isChannelBlocked(v.channelId, v.channelName) &&
+        !(state.watchedHistory && state.watchedHistory[v.id]) &&
+        !(state.videoRatings && state.videoRatings[v.id] < 0) &&
+        !(state.avoidedVideos && state.avoidedVideos[v.id]) &&
+        !isRejectedByFacet(v.title || "") &&
+        v._classification !== "NOVELTY" && v._classification !== "OFF_TOPIC");
+    return { at: rec.at, videos };
+}
+
+// A copy of `queue` with topics holding a live stored answer first (stable).
+function storedTopicsFirst(queue, cache) {
+    const out = queue.slice();
+    if (!cache || !Object.keys(cache).length) return out;
+    const storedRank = t => (cache[normalizeTopic(t)] ? 0 : 1);
+    return out.sort((a, b) => storedRank(a) - storedRank(b));
+}
+
+// Hand each fan topic's re-gated stored rows to the round's `absorb`. A
+// malformed stored row must never cost the fan its fetches, so a throw only
+// skips that topic.
+function absorbStoredFastFan(cache, topics, absorb) {
+    let hydrated = 0;
+    topics.forEach(topic => {
+        try {
+            const stored = hydrateFastFanTopic(cache, topic);
+            if (!stored || !stored.videos.length) return;
+            hydrated += 1;
+            absorb({ topic, videos: stored.videos, crawledAt: stored.at });
+        } catch (e) {
+            debug(`[Smart Feed Preload] stored fast answer for "${topic}" skipped: ${e && e.message}`);
+        }
+    });
+    if (hydrated) debug(`[Smart Feed Preload] Cold fan: ${hydrated} topic(s) absorbed from the fast-fan store`);
+}
+
 function _preloadTopicOnce(topic, fast) {
     const key = normalizeTopic(topic);
     const now = Date.now();
@@ -14446,6 +14552,7 @@ function _preloadTopicOnce(topic, fast) {
     }
 
     const promise = fetchVideosForTopic(topic, wantFast ? { fast: true } : undefined).then(videos => {
+        if (wantFast) persistFastFanTopic(topic, videos);
         const rec = _preloadTopicCache.get(key);
         if (rec && rec.promise === promise) {
             if (Array.isArray(videos) && videos.length > 0) rec.at = Date.now();
@@ -14569,7 +14676,10 @@ async function fillSmartFeedPreloadBuffer() {
     // distinctive stems inside the same round (zero-impression seat first).
     // Pass 2: relax stem / in-pool / blocked checks while keeping <= 1/cluster.
     // Pass 3: short-catalog fallback allowing up to <= 2 per cluster.
-    const queue = state.smartFeedTopicsQueue.slice();
+    // The cold fan walks queued topics with a live stored fast answer first
+    // (stable; every pass rule still applies) so those rows can paint now.
+    const fanCache = fastFan ? readFastFanCache(Date.now()) : null;
+    const queue = storedTopicsFirst(state.smartFeedTopicsQueue, fanCache);
     const topicsToFetch = [];
     try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
     if (mixerOn) {
@@ -14653,23 +14763,12 @@ async function fillSmartFeedPreloadBuffer() {
     
     currentPreloadPromise = (async () => {
         try {
-            // Fire all topic fetches in parallel (shared memo: one request set
-            // per topic, not one per arm; one broad form on the cold fan).
-            const fetchPromises = topicsToFetch.map(topic => 
-                _preloadTopicOnce(topic, fastFan)
-                    .then(videos => ({ topic, videos: videos || [] }))
-                    .catch(err => {
-                        console.warn(`[Smart Feed Preload] Failed for "${topic}":`, err.message);
-                        return { topic, videos: [] };
-                    })
-            );
-            // Topic forms now hold their slots; side supply queues behind.
-            // The cold fan defers it to finally, after the fan has landed.
-            if (!fastFan) startPoolSideSupply();
-            
             const timestamp = Date.now();
             let totalAdded = 0;
             let topicsWithVideos = 0;
+            // Rows kept per topic this round: a stored answer and its refresh
+            // share the topic's POOL_KEEP_PER_TOPIC budget.
+            const keptPerTopic = new Map();
             let roundAddedUnblocked = false;
             const blockedAtRoundStart = mixerOn
                 ? new Set(buildMixWindow(timestamp).slice(-MIX_MIN_GAP).map(r => r.cluster))
@@ -14688,27 +14787,31 @@ async function fillSmartFeedPreloadBuffer() {
             // topic's videos until the slowest topic answered, so a cold start
             // painted nothing for the full round trip; now the first topic
             // back is the first chunk on screen and the rest fill the pool.
-            const absorb = ({ topic, videos }) => {
+            // `crawledAt`: a stored answer keeps its fetch time for pool expiry.
+            const absorb = ({ topic, videos, crawledAt }) => {
                 if (videos.length > 0) {
                     const cluster = topicClusterOf(topic);
                     videos.forEach(v => {
                         v._topic = topic;
                         v._cluster = cluster;
-                        v.crawledAt = timestamp;
+                        v.crawledAt = crawledAt || timestamp;
                     });
 
                     // Keep at most POOL_KEEP_PER_TOPIC (4) per topic — selected
                     // as a small era-calibrated, channel-capped slate so the
                     // 200-video reservoir holds ~50 distinct topics instead of 25.
-                    const fresh = videos.filter(v => !knownIds.has(v.id));
-                    const limitedVideos = composeSlate(fresh, POOL_KEEP_PER_TOPIC, {
+                    const keptBefore = keptPerTopic.get(topic) || 0;
+                    const room = POOL_KEEP_PER_TOPIC - keptBefore;
+                    const fresh = room > 0 ? videos.filter(v => !knownIds.has(v.id)) : [];
+                    const limitedVideos = fresh.length ? composeSlate(fresh, room, {
                         ...slateCtx, caps: { channel: 2, topic: Infinity }, exploreSlots: 0
-                    }).slate;
+                    }).slate : [];
                     limitedVideos.forEach(v => knownIds.add(v.id));
                     state.smartFeedSuggestionPool.push(...limitedVideos);
                     totalAdded += limitedVideos.length;
+                    keptPerTopic.set(topic, keptBefore + limitedVideos.length);
                     if (limitedVideos.length) {
-                        topicsWithVideos += 1;
+                        if (!keptBefore) topicsWithVideos += 1;
                         if (mixerOn && !blockedAtRoundStart.has(cluster) && !pooledAtRoundStart.has(cluster)) {
                             roundAddedUnblocked = true;
                             pooledAtRoundStart.add(cluster);
@@ -14742,6 +14845,25 @@ async function fillSmartFeedPreloadBuffer() {
                     console.warn(`[Smart Feed Preload] No videos found for topic "${topic}".`);
                 }
             };
+
+            // Cold fan: stored fast answers land first, synchronously, so the
+            // first row paints before any request; the fetches below refresh
+            // those topics (and the store) in the background.
+            if (fanCache) absorbStoredFastFan(fanCache, topicsToFetch, absorb);
+
+            // Fire all topic fetches in parallel (shared memo: one request set
+            // per topic, not one per arm; one broad form on the cold fan).
+            const fetchPromises = topicsToFetch.map(topic =>
+                _preloadTopicOnce(topic, fastFan)
+                    .then(videos => ({ topic, videos: videos || [] }))
+                    .catch(err => {
+                        console.warn(`[Smart Feed Preload] Failed for "${topic}":`, err.message);
+                        return { topic, videos: [] };
+                    })
+            );
+            // Topic forms now hold their slots; side supply queues behind.
+            // The cold fan defers it to finally, after the fan has landed.
+            if (!fastFan) startPoolSideSupply();
             await Promise.all(fetchPromises.map(p => p.then(absorb)));
 
             // If every landing failed to reach two topics (scraper misses,
