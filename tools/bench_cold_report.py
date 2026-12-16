@@ -57,11 +57,17 @@ def collect_stats(reqs, cutoff):
     }
 
 
-def sync_get_stats(reqs):
-    gets = [r for r in reqs if r["path"] == SYNC_WRITE_PATH and r["method"] == "GET"]
+def sync_get_stats(reqs, cutoff):
+    """First GET /sync/global started by the cutoff, with completion stats
+    only when it finished by the cutoff. Eventual outcome/timing stay in the
+    raw request log."""
+    gets = [r for r in reqs
+            if r["path"] == SYNC_WRITE_PATH and r["method"] == "GET" and r["start"] <= cutoff]
     first = gets[0] if gets else {}
-    ok = first.get("outcome") == "ok"
-    return {"sync_global_get_outcome": first.get("outcome"),
+    finished = (bool(first) and first.get("outcome") != "pending"
+                and first.get("end") is not None and first["end"] <= cutoff)
+    ok = finished and first.get("outcome") == "ok"
+    return {"sync_global_get_outcome": (first.get("outcome") if finished else "pending") if first else None,
             "sync_global_get_dur": first["dur"] if ok else None,
             "sync_global_get_end": first["end"] if ok else None}
 
@@ -99,7 +105,7 @@ def summarize_phase(cut, late, requests):
     }
     out.update(longtask_stats(cut.get("lt") or [], cutoff))
     out.update(collect_stats(reqs, cutoff))
-    out.update(sync_get_stats(reqs))
+    out.update(sync_get_stats(reqs, cutoff))
     out.update(gate_stats(cut.get("samples") or [], cutoff))
     if six is not None and out["collect_last_end_to6"] is not None:
         out["client_wait_after_last_collect"] = six - out["collect_last_end_to6"]

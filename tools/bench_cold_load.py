@@ -143,8 +143,28 @@ SNAPSHOT_JS = ("() => Object.assign({ timeOrigin: performance.timeOrigin, now: M
                " window.__wgBench || {})")
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
 def origin_of(url):
-    return "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(url))
+    """Canonical origin: lowercase scheme/host, trailing dot stripped, default
+    port omitted (matching Chromium's serialization) and IPv6 bracketed."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not scheme or not host:
+        return f"{scheme}://{parts.netloc.lower()}"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None or port == DEFAULT_PORTS.get(scheme):
+        netloc = host
+    else:
+        netloc = f"{host}:{port}"
+    if ":" in host:
+        netloc = f"[{host}]" + netloc[len(host):]
+    return f"{scheme}://{netloc}"
 
 
 def fetch_dashboard(url):
