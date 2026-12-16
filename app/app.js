@@ -70,9 +70,10 @@ function icon(name, size = 14, extraClass = "") {
 //      explore share), liked-cluster calibration, recency damping, cluster
 //      caps and periodic probes.
 //   2. fetchVideosForTopic() fetches four scraper forms (recent/broad/depth/
-//      proven) per queued topic (the empty-pool cold fan uses its fast mode:
-//      broad only); fetchLikedChannelUploads() adds liked-channel
-//      upload supply; music topics add artist/track queries.
+//      proven) per queued topic (the first empty-pool cold fan of a feed uses
+//      its fast mode: broad only); fetchLikedChannelUploads() adds liked-
+//      channel upload supply, started after the round's topic fetches (after
+//      the cold fan lands); music topics add artist/track queries.
 //   3. gateAndRankDiscoveryVideos() applies spam/channel/gossip/relevance,
 //      blocked/watched/disliked/facet gates, scoreDiscoveryVideo() +
 //      getScoreAndMatches(), rankScoreFor(), and late LLM classification
@@ -1318,6 +1319,8 @@ function initSmartFeed() {
     state.smartFeedPreloadLoading = false;
     state.smartFeedAwaitingDiversity = false;
     _preloadStalledRounds = 0;
+    _coldFastFanAttempted = false;
+    _firstRowBatchDeferred = false;
     
     // Get positive topics randomized by weight
     state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
@@ -3286,6 +3289,8 @@ function resetDiscoveryFeed(opts) {
     state.smartFeedInitialized = false;
     state.smartFeedAwaitingDiversity = false;
     _preloadStalledRounds = 0;
+    _coldFastFanAttempted = false;
+    _firstRowBatchDeferred = false;
     state.feedMix = { shown: [] };
     // A fresh feed starts a fresh probe cadence: stale cooldowns and a
     // mid-cycle counter would otherwise carry over from the old feed.
@@ -14388,6 +14393,13 @@ async function groundNextQueuedTopics() {
 let smartFeedPreloadTimeout = null;
 let currentPreloadPromise = null;
 let _preloadStalledRounds = 0;
+// The one-form fast fan runs once per feed (initSmartFeed/resetDiscoveryFeed
+// reset it): if its broad forms land nothing usable, later empty-pool rounds
+// fetch all 4 forms instead of retrying broad-only forever.
+let _coldFastFanAttempted = false;
+// Set when loadNextSmartFeedBatch held its empty-pool on-demand fetch for a
+// running preload; the preload's finally runs that batch once it settles.
+let _firstRowBatchDeferred = false;
 
 // Preloader-only memo: the same normalized topic asked twice in one round (or
 // again within 60 s) shares one in-flight promise / resolved result instead of
@@ -14503,25 +14515,31 @@ async function fillSmartFeedPreloadBuffer() {
     // but cap it at COLD_START_TOPIC_FAN and fetch each in fast mode (3 topics
     // × 1 broad form = 3 requests, one wave on the scraper's 3-wide gate).
     // SMART_FEED_BATCH_SIZE stays the row/cluster readiness target, not a
-    // request-concurrency budget. Later rounds fetch the full 4 forms.
+    // request-concurrency budget. Later rounds fetch the full 4 forms — and
+    // so does any empty-pool round after the first fast fan of this feed, so
+    // a fan whose broad forms land nothing usable is not retried broad-only.
     const parallelCount = isPoolEmpty
         ? COLD_START_TOPIC_FAN
         : (needsBreadth ? SMART_FEED_BATCH_SIZE : (isPoolLow ? 2 : 1));
-    const fastFan = isPoolEmpty;
+    const fastFan = isPoolEmpty && !_coldFastFanAttempted;
 
     // Phase B4/B5: while the reservoir is low, opportunistically (a) top it
     // up with uploads from the top liked channels and (b) enrich subscriber/
     // verified stats for the most-shown pool channels. Both are guarded by
     // their own in-flight flag + cache TTL, so the 1.5 s refill cadence
-    // cannot turn them into a hammer; neither blocks this fill.
-    if (isPoolLow || isPoolEmpty) {
+    // cannot turn them into a hammer; neither blocks this fill. Started only
+    // after this round's topic fetches hold their scraper slots (the cold
+    // fan: once it has landed) — priority 2 orders the wait queue, but on an
+    // idle gate whoever asks first takes the slot.
+    const startPoolSideSupply = () => {
+        if (!(isPoolLow || isPoolEmpty)) return;
         fetchLikedChannelUploads().catch(err => debug("[Liked-Channel Supply] skipped:", err && err.message));
         const statsNow = Date.now();
         if (statsNow - _channelStatsLastRunAt > 3600e3) {
             _channelStatsLastRunAt = statsNow;
             fetchChannelStats(topPoolChannelIds()).catch(err => debug("[Channel Stats] skipped:", err && err.message));
         }
-    }
+    };
 
     // Round selection (§4.5, tightened for gap-15):
     // Pass 1: <= 1 topic per cluster, preferring clusters not already pooled or
@@ -14584,7 +14602,10 @@ async function fillSmartFeedPreloadBuffer() {
     } else {
         topicsToFetch.push(...queue.slice(0, parallelCount));
     }
-    if (topicsToFetch.length === 0) return Promise.resolve();
+    if (topicsToFetch.length === 0) {
+        startPoolSideSupply();
+        return Promise.resolve();
+    }
     // Flag off: the fetched topics are the queue head, so slice() is the old
     // shift() and keeps duplicate copies. Mixer on: remove every matching
     // entry because takeRoundTopic may have pulled from anywhere in the queue.
@@ -14593,6 +14614,7 @@ async function fillSmartFeedPreloadBuffer() {
         : queue.slice(topicsToFetch.length);
     
     state.smartFeedPreloadLoading = true;
+    if (fastFan) _coldFastFanAttempted = true;
     state.smartFeedUsedTopics.push(...topicsToFetch);
 
     // NO scheduleGrounding here. This loop re-enters every ~1.5s while the
@@ -14619,6 +14641,9 @@ async function fillSmartFeedPreloadBuffer() {
                         return { topic, videos: [] };
                     })
             );
+            // Topic forms now hold their slots; side supply queues behind.
+            // The cold fan defers it to finally, after the fan has landed.
+            if (!fastFan) startPoolSideSupply();
             
             const timestamp = Date.now();
             let totalAdded = 0;
@@ -14725,20 +14750,11 @@ async function fillSmartFeedPreloadBuffer() {
         } finally {
             state.smartFeedPreloadLoading = false;
             currentPreloadPromise = null;
+            const resumeHeldBatch = _firstRowBatchDeferred;
+            _firstRowBatchDeferred = false;
+            if (state.currentView === "smart-feed") resumeSmartFeedAfterPreload(resumeHeldBatch);
 
-            // If the first render was gated on diversity that never arrived,
-            // this is its last trigger — the batch entry gate no longer bounces
-            // once loading is false.
-            if (state.currentView === "smart-feed" && state.smartFeedVideos.length === 0 &&
-                state.smartFeedSuggestionPool.length > 0) {
-                loadNextSmartFeedBatch();
-            } else if (state.currentView === "smart-feed" && state.smartFeedVideos.length > 0 &&
-                state.smartFeedAwaitingDiversity && state.smartFeedSuggestionPool.length > 0 &&
-                (unblockedClusterCount(state.smartFeedSuggestionPool) >= SMART_FEED_BATCH_SIZE ||
-                 _preloadStalledRounds >= 2 || !canFetchFreshClusters())) {
-                state.smartFeedAwaitingDiversity = false;
-                loadNextSmartFeedBatch();
-            }
+            if (fastFan) startPoolSideSupply();
 
             // Cooldown delay of 1.5 seconds between fetches to protect from rate-limiting
             if (state.smartFeedSuggestionPool.length < targetPreloadCount) {
@@ -14750,6 +14766,28 @@ async function fillSmartFeedPreloadBuffer() {
     })();
     
     return currentPreloadPromise;
+}
+
+// A preload round settled (loading is false) on the smart-feed view.
+// `resumeHeldBatch`: a batch held its on-demand fetch for this round.
+function resumeSmartFeedAfterPreload(resumeHeldBatch) {
+    const pool = state.smartFeedSuggestionPool;
+    const rendered = state.smartFeedVideos.length;
+    // If the first render was gated on diversity that never arrived, this is
+    // its last trigger — the batch entry gate no longer bounces once loading
+    // is false.
+    if (rendered === 0 && pool.length > 0) {
+        loadNextSmartFeedBatch();
+    } else if (rendered > 0 && state.smartFeedAwaitingDiversity && pool.length > 0 &&
+        (unblockedClusterCount(pool) >= SMART_FEED_BATCH_SIZE ||
+         _preloadStalledRounds >= 2 || !canFetchFreshClusters())) {
+        state.smartFeedAwaitingDiversity = false;
+        loadNextSmartFeedBatch();
+    } else if (resumeHeldBatch && pool.length === 0 && rendered < SMART_FEED_BATCH_SIZE) {
+        // Landings paint through absorb; a round that left the pool empty
+        // runs the held batch now so an unfinished first row still recovers.
+        loadNextSmartFeedBatch();
+    }
 }
 
 /** Render-time gate for a pooled card: blocked channel, rejected facet, score/rank floors. */
@@ -14829,6 +14867,16 @@ function paintFirstRowCards(grid) {
     appendSmartFeedCards(grid, fragment, allowed.length);
     debug(`[Smart Feed Batch] First row: painted ${allowed.length} card(s) (${state.smartFeedVideos.length}/${SMART_FEED_BATCH_SIZE}, pool: ${pool.length})`);
     return allowed.length;
+}
+
+// True while a running preload owns the empty-pool first row: nothing painted
+// yet, or (mixer on) a landing painted part of the row and drained the pool —
+// the same fan paints the rest, so the near-bottom recheck must not start a
+// competing on-demand fetch.
+function preloadFillsFirstRow() {
+    if (!state.smartFeedPreloadLoading) return false;
+    const rendered = state.smartFeedVideos.length;
+    return rendered === 0 || (topicMixerOn() && rendered < SMART_FEED_BATCH_SIZE);
 }
 
 async function loadNextSmartFeedBatch() {
@@ -14953,15 +15001,18 @@ async function loadNextSmartFeedBatch() {
             }
             suggestionsGrid.appendChild(fragment);
         }
-        // Cold start: the preloader's fan is already fetching and paints the
-        // first row from absorb/finally as topics land. An on-demand topic
-        // here would queue 4 more forms behind that fan on the scraper and
-        // paint one lone card, so keep the skeletons and let it paint.
-        if (state.smartFeedPreloadLoading) {
-            state.smartFeedLoading = false;
-            return;
-        }
-    } else {
+    }
+    // Cold start: the preloader's fan is already fetching and paints the
+    // first row from absorb/finally as topics land. An on-demand topic here
+    // would queue 4 more forms behind that fan on the scraper and paint one
+    // lone card, so keep the skeletons and let it paint. The preload's
+    // finally runs this batch if it leaves the pool empty.
+    if (preloadFillsFirstRow()) {
+        _firstRowBatchDeferred = true;
+        state.smartFeedLoading = false;
+        return;
+    }
+    if (state.smartFeedVideos.length > 0) {
         const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;
         scrollLoader = document.getElementById("smart-feed-scroll-loader");
         if (!scrollLoader) {

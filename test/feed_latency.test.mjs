@@ -244,12 +244,9 @@ console.log("Running Feed Latency Tests...\n");
   console.log("✅ preload memo: fast-only never answers a full ask; fast reuses full");
 }
 
-// 8. Progressive first paint: the empty-pool fan fires 3 FAST fetches; each
-//    topic that lands paints its card at once (one per distinct cluster)
-//    while the others are pending; the next (full) round fills the row to
-//    exactly 6 cards with 6 distinct clusters. A pool holding two topics of
-//    one cluster paints one card for it, never two.
-{
+// Grid harness for the paint tests (8, 15): a booted app whose document holds
+// a suggestions grid the batch/paint path writes cards and skeletons into.
+function bootFeedDom() {
   const elements = new Map();
   const makeEl = (tag) => {
     const el = {
@@ -296,6 +293,16 @@ console.log("Running Feed Latency Tests...\n");
     createDocumentFragment: () => ({ _frag: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
     addEventListener() {},
   };
+  return { get, state, ctx, makeEl, grid };
+}
+
+// 8. Progressive first paint: the empty-pool fan fires 3 FAST fetches; each
+//    topic that lands paints its card at once (one per distinct cluster)
+//    while the others are pending; the next (full) round fills the row to
+//    exactly 6 cards with 6 distinct clusters. A pool holding two topics of
+//    one cluster paints one card for it, never two.
+{
+  const { get, state, ctx, makeEl, grid } = bootFeedDom();
   ctx.requestAnimationFrame = () => {};
   const now = Date.now();
   const catalog = Array.from({ length: 10 }, (_, i) => `nichealpha${i} craftbeta${i}`);
@@ -543,6 +550,199 @@ console.log("Running Feed Latency Tests...\n");
   assert.strictEqual(renders + fills, 0, "running preload is left to paint");
   state.smartFeedPreloadLoading = false;
   console.log("✅ sync pull wakes an empty fresh-profile feed; in-place feeds are untouched");
+}
+
+// 13. Liked-channel supply never beats the round's topic fetches to an idle
+//     scraper gate (priority 2 only orders the wait queue): the cold fan
+//     starts channel uploads only once it has landed, and a low-pool round
+//     submits every topic form before the first channel collect.
+{
+  const run = async ({ pool, holdTopics }) => {
+    const { get, state, ctx } = boot();
+    const now = Date.now();
+    const order = [], held = [];
+    ctx.fetch = async (url, opts) => {
+      if (!String(url).includes("/scraper/collect")) return { ok: true, json: async () => ({}) };
+      const body = JSON.parse(opts.body);
+      order.push(body.channels ? "channel" : "topic");
+      if (body.channels) return { ok: true, json: async () => ({ items: [] }) };
+      if (holdTopics) await new Promise(r => held.push(r));
+      return { ok: true, json: async () => items(formOf(body)) };
+    };
+    state.settings = { useYtdlp: true, semanticFilterEnabled: false, muteShorts: false };
+    state.currentView = "settings";
+    const liked = (name, id) => ({ r: 5, t: now, v: { channelName: name, channelId: id, title: "liked " + name } });
+    state.ratingStates = { lv1: liked("Grudge Channel", "UCgrudge"), lv2: liked("Plane Channel", "UCplane") };
+    const catalog = Array.from({ length: 8 }, (_, i) => `liquorice${i} spindle${i}`);
+    state.topics = catalog.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+    state.smartFeedTopicsQueue = catalog.slice();
+    state.smartFeedSuggestionPool = pool;
+    get("buildTopicClusterIndex")();
+    assert.strictEqual(get("_scraperInFlight"), 0, "scraper gate starts idle");
+    const round = get("fillSmartFeedPreloadBuffer")();
+    await new Promise(r => setTimeout(r, 10));
+    const atSubmit = order.slice();
+    held.splice(0).forEach(r => r());
+    await round;
+    await new Promise(r => setTimeout(r, 20));
+    ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+    return { atSubmit, order };
+  };
+
+  const cold = await run({ pool: [], holdTopics: true });
+  assert.deepStrictEqual(cold.atSubmit, ["topic", "topic", "topic"],
+    `cold fan holds the gate alone while it is in flight, got ${JSON.stringify(cold.atSubmit)}`);
+  assert.deepStrictEqual(cold.order.slice(0, 3), ["topic", "topic", "topic"]);
+  assert.ok(cold.order.slice(3).length >= 1 && cold.order.slice(3).every(x => x === "channel"),
+    `liked-channel uploads start after the cold fan lands, got ${JSON.stringify(cold.order)}`);
+
+  const lowPool = Array.from({ length: 5 }, (_, i) => ({ id: "lp" + i, title: "pooled " + i, _topic: "liquorice0 spindle0", discoveryTopic: "liquorice0 spindle0" }));
+  const low = await run({ pool: lowPool, holdTopics: false });
+  const firstChannel = low.order.indexOf("channel");
+  assert.ok(firstChannel > 0, `low-pool round still runs liked-channel supply, got ${JSON.stringify(low.order)}`);
+  assert.ok(low.order.lastIndexOf("topic") < firstChannel,
+    `every topic form is submitted before the first channel collect, got ${JSON.stringify(low.order)}`);
+  console.log("✅ liked-channel supply starts after the round's topic fetches (after the cold fan lands)");
+}
+
+// 14. The fast fan runs once per feed: when its broad forms land nothing
+//     usable, the next empty-pool round fetches all 4 forms (and lands
+//     videos) instead of retrying broad-only forever; initSmartFeed re-arms it.
+{
+  const { get, state, ctx } = boot();
+  const now = Date.now();
+  const catalog = Array.from({ length: 10 }, (_, i) => `marzipan${i} gantry${i}`);
+  state.settings = { useYtdlp: true, semanticFilterEnabled: false };
+  state.currentView = "settings";
+  state.exploreDripAt = now;   // keep initSmartFeed's daily drip out of this test
+  state.topics = catalog.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+  state.smartFeedTopicsQueue = catalog.slice();
+  get("buildTopicClusterIndex")();
+  let seq = 0;
+  const calls = [];
+  get("(function(){ return (fn) => { fetchVideosForTopic = fn; }; })()")(async (tp, opts) => {
+    const fast = !!(opts && opts.fast === true);
+    calls.push({ tp, fast });
+    if (fast) return [];   // broad-only lands nothing usable
+    return Array.from({ length: 4 }, (_, i) => ({
+      id: `ff_${seq++}`, title: `${tp} walkthrough ${seq}`, channelName: `Shop_${seq}`, channelId: `UCs_${seq}`,
+      published: now - 30 * 86400e3, discoveryTopic: tp, _rankScore: 10 - i * 0.2,
+    }));
+  });
+  const fill = get("fillSmartFeedPreloadBuffer");
+
+  await fill();
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  assert.strictEqual(calls.length, 3, `first empty-pool round is the 3-topic fan, got ${calls.length}`);
+  assert.ok(calls.every(c => c.fast), "the first empty-pool round is fast");
+  assert.strictEqual(state.smartFeedSuggestionPool.length, 0, "fast fan landed nothing");
+
+  await fill();
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  const round2 = calls.slice(3);
+  assert.ok(round2.length >= 1, "pool still empty -> another round runs");
+  assert.ok(round2.every(c => !c.fast), `the retry uses the full 4-form fetch, got ${JSON.stringify(round2)}`);
+  assert.ok(state.smartFeedSuggestionPool.length > 0, "the full-form retry lands videos");
+
+  state.smartFeedSuggestionPool = [];
+  get("_preloadTopicCache").clear();   // round 2's full entries would answer a re-picked topic
+  const before = calls.length;
+  get("initSmartFeed")();
+  await get("currentPreloadPromise");
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  const fresh = calls.slice(before);
+  assert.ok(fresh.length >= 1 && fresh.every(c => c.fast), "a fresh feed init gets its own fast fan");
+  console.log("✅ fast fan once per feed; an empty pool after it retries with full forms");
+}
+
+// 15. One-video first landing drains the pool while two fan topics pend: the
+//     real near-bottom recheck must not start a competing on-demand fetch.
+//     (a) the pending topics land and paint the rest of the row; (b) they land
+//     nothing, and the held batch runs the on-demand fallback once the
+//     preload settles, so the first row still recovers.
+{
+  const setup = () => {
+    const h = bootFeedDom(), { get, state, ctx, makeEl, grid } = h, now = Date.now();
+    ctx.requestAnimationFrame = (cb) => setTimeout(cb, 0);   // real near-bottom recheck, 200px from the bottom
+    ctx.document.querySelector = (sel) => sel === ".feed-section" ? { scrollHeight: 1000, scrollTop: 0, clientHeight: 800 } : null;
+    const catalog = Array.from({ length: 10 }, (_, i) => `quillwork${i} basalt${i}`);
+    state.settings = { useYtdlp: true, semanticFilterEnabled: false };
+    state.currentView = "smart-feed";
+    state.topics = catalog.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+    state.smartFeedTopicsQueue = catalog.slice();
+    get("buildTopicClusterIndex")();
+    let seq = 0;
+    const vids = (tp, n) => Array.from({ length: n }, (_, i) => ({
+      id: `nb_${seq++}`, title: `${tp} guide part ${seq}`, channelName: `Bench_${seq}`, channelId: `UCb_${seq}`,
+      published: now - 30 * 86400e3, discoveryTopic: tp, _rankScore: 10 - i * 0.2,
+    }));
+    get("(function(){ return (fn) => { renderCard = fn; }; })()")((v, frag) => {
+      const c = makeEl("div"); c.className = "video-card"; c.setAttribute("data-video-id", v.id); frag.appendChild(c);
+    });
+    // Tag each fetch with its caller: the preloader goes through
+    // _preloadTopicOnce, the on-demand fallback calls fetchVideosForTopic.
+    const realOnce = get("_preloadTopicOnce");
+    let inPreload = false;
+    get("(function(){ return (fn) => { _preloadTopicOnce = fn; }; })()")((tp, fast) => {
+      inPreload = true; try { return realOnce(tp, fast); } finally { inPreload = false; }
+    });
+    const calls = [];
+    get("(function(){ return (fn) => { fetchVideosForTopic = fn; }; })()")((tp, opts) => new Promise(res => {
+      calls.push({ tp, onDemand: !inPreload, resolve: (n) => res(vids(tp, n)) });
+    }));
+    const cards = () => grid.children.filter(c => c.getAttribute("data-video-id")).length;
+    const skeletons = () => grid.children.filter(c => /skeleton-card/.test(c.className)).length;
+    return { ...h, calls, cards, skeletons };
+  };
+  const settle = () => new Promise(r => setTimeout(r, 30));
+  const onDemand = (calls) => calls.filter(c => c.onDemand);
+
+  const firstLanding = async (h) => {
+    const round = h.get("fillSmartFeedPreloadBuffer")();
+    assert.strictEqual(h.calls.length, 3, "cold fan of 3 topics");
+    await h.get("loadNextSmartFeedBatch")();
+    h.calls[0].resolve(1);   // one video: painted at once, pool drained
+    await settle();          // the paint's near-bottom rAF recheck has run
+    assert.strictEqual(h.state.smartFeedVideos.length, 1, "first landing painted one card");
+    assert.strictEqual(h.state.smartFeedSuggestionPool.length, 0, "pool drained by the paint");
+    assert.strictEqual(h.state.smartFeedPreloadLoading, true, "two fan topics still pending");
+    assert.deepStrictEqual(onDemand(h.calls), [], "near-bottom recheck started no competing on-demand fetch");
+    assert.strictEqual(h.calls.length, 3, "nothing queued behind the cold fan");
+    assert.strictEqual(h.skeletons(), 11, "the row's remaining skeletons stay up");
+    return { round };   // wrapped: an async fn returning the promise would await it
+  };
+
+  // (a) the pending topics land videos and paint the rest of the row.
+  {
+    const h = setup();
+    const { round } = await firstLanding(h);
+    h.calls[1].resolve(4);
+    h.calls[2].resolve(4);
+    await round;
+    await settle();
+    h.ctx.clearTimeout(h.get("smartFeedPreloadTimeout"));
+    assert.strictEqual(h.state.smartFeedVideos.length, 3, `rendering resumed: 3 cards, got ${h.state.smartFeedVideos.length}`);
+    assert.strictEqual(h.cards(), 3);
+    assert.deepStrictEqual(onDemand(h.calls), [], "no on-demand fetch while the fan filled the row");
+  }
+
+  // (b) the pending topics land nothing: the held batch recovers on demand.
+  {
+    const h = setup();
+    const { round } = await firstLanding(h);
+    h.calls[1].resolve(0);
+    h.calls[2].resolve(0);
+    await round;
+    assert.strictEqual(h.state.smartFeedPreloadLoading, false);
+    assert.strictEqual(onDemand(h.calls).length, 1, "empty pool after the preload -> the held batch runs the on-demand fallback");
+    onDemand(h.calls)[0].resolve(4);
+    await settle();
+    h.ctx.clearTimeout(h.get("smartFeedPreloadTimeout"));
+    assert.strictEqual(h.state.smartFeedVideos.length, 2, `on-demand fallback painted its card, got ${h.state.smartFeedVideos.length}`);
+    assert.strictEqual(h.cards(), 2);
+    assert.strictEqual(onDemand(h.calls).length, 1, "exactly one on-demand fetch");
+  }
+  console.log("✅ near-bottom recheck holds the on-demand fetch while the cold fan fills the first row; recovers after");
 }
 
 console.log("\nAll feed latency tests passed.");
