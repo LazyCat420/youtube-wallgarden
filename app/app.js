@@ -70,7 +70,8 @@ function icon(name, size = 14, extraClass = "") {
 //      explore share), liked-cluster calibration, recency damping, cluster
 //      caps and periodic probes.
 //   2. fetchVideosForTopic() fetches four scraper forms (recent/broad/depth/
-//      proven) per queued topic; fetchLikedChannelUploads() adds liked-channel
+//      proven) per queued topic (the empty-pool cold fan uses its fast mode:
+//      broad only); fetchLikedChannelUploads() adds liked-channel
 //      upload supply; music topics add artist/track queries.
 //   3. gateAndRankDiscoveryVideos() applies spam/channel/gossip/relevance,
 //      blocked/watched/disliked/facet gates, scoreDiscoveryVideo() +
@@ -79,7 +80,9 @@ function icon(name, size = 14, extraClass = "") {
 //   4. fillSmartFeedPreloadBuffer() refills the pool; loadNextSmartFeedBatch()
 //      calls takeSlate() -> composeSlate(), which uses composeHardSlate() when
 //      the topic mixer is on (hard cluster/channel/topic gaps, era KL
-//      calibration, explore seat, relaxation ladder). Rendered cards are
+//      calibration, explore seat, relaxation ladder). Until the first 6-card
+//      row is full, paintFirstRowCards() paints one card per distinct
+//      unblocked cluster as each topic lands. Rendered cards are
 //      appended to state.smartFeedVideos and recorded in state.feedMix.shown
 //      via recordFeedShown(); play/like events stamp rows via markFeedEvent().
 //
@@ -7580,7 +7583,9 @@ function renderFeed() {
             loadNextSmartFeedBatch();
         }
         
-        if (state.smartFeedVideos.length === 0 && !state.smartFeedLoading) {
+        // A cold-start preload paints the first row itself; the batch call
+        // above returns early (skeletons up) while it runs.
+        if (state.smartFeedVideos.length === 0 && !state.smartFeedLoading && !state.smartFeedPreloadLoading) {
             emptyState.classList.remove("hidden");
         } else {
             emptyState.classList.add("hidden");
@@ -12888,9 +12893,9 @@ const MIX_SIG_GAP = 50;             // same normalized title signature
 const MIX_EXPLORE_TRAILING = 30;    // "zero impressions" is measured here
 const MIX_DEFICIT_DECAY = 0.5;      // per-batch decay of the carried deficit
 const SMART_FEED_BATCH_SIZE = 6;    // 6 cards = 6 distinct clusters per row
-// Cold start fires this many topics at once. Each topic is 4 yt-dlp forms
-// behind the scraper's 3-wide gate, so 3 topics (12 requests) is the widest
-// fan-out that still returns a first batch in ~one queue round-trip. It is
+// Cold start fires this many topics at once, each in fetchVideosForTopic's
+// fast mode (one broad yt-dlp form), so 3 topics are 3 requests: one wave on
+// the scraper's 3-wide gate. Later rounds fetch the full 4 forms. It is
 // deliberately NOT SMART_FEED_BATCH_SIZE: that 6 is the row/cluster target,
 // not a request-concurrency budget.
 const COLD_START_TOPIC_FAN = 3;
@@ -13229,24 +13234,31 @@ function applyLateClassifications(topic, candidates) {
     return evicted;
 }
 
-async function fetchVideosForTopic(topic) {
+// opts.fast === true is the cold-start form: ONE broad(relevance) collect and
+// no music-supply queries, so a 3-topic cold fan is 3 requests — one wave on
+// the scraper's 3 workers — instead of 12. Everything else stays 4 forms.
+async function fetchVideosForTopic(topic, opts) {
     let videos = [];
     let success = false;
     const fetchCountPerRequest = 10;
     const policy = getTopicPolicy(topic);
+    const fast = !!(opts && opts.fast === true);
     
     if (state.settings.useYtdlp) {
         try {
             // Era-aware 4-way parallel fetch — see DISCOVERY_FORMS.
             let depthQuery = "";
-            if (policy && Array.isArray(policy.includeFacets) && policy.includeFacets.length > 0) {
-                const facet = policy.includeFacets[Math.floor(Math.random() * policy.includeFacets.length)];
-                depthQuery = `${topic} ${facet}`;
+            if (fast) {
+                debug(`[Smart Feed Fetch] fast broad(relevance) only for "${topic}"`);
             } else {
-                depthQuery = `${topic} ${getRandomDepthQualifier()}`;
+                if (policy && Array.isArray(policy.includeFacets) && policy.includeFacets.length > 0) {
+                    const facet = policy.includeFacets[Math.floor(Math.random() * policy.includeFacets.length)];
+                    depthQuery = `${topic} ${facet}`;
+                } else {
+                    depthQuery = `${topic} ${getRandomDepthQualifier()}`;
+                }
+                debug(`[Smart Feed Fetch] 4-way parallel for "${topic}" — recent(this year) + broad(relevance) + depth(${depthQuery}) + proven(popularity)`);
             }
-
-            debug(`[Smart Feed Fetch] 4-way parallel for "${topic}" — recent(this year) + broad(relevance) + depth(${depthQuery}) + proven(popularity)`);
 
             const fetchOne = async (query, how, label, limit = fetchCountPerRequest) => {
                 return withScraperSlot(1, async () => {
@@ -13291,12 +13303,14 @@ async function fetchVideosForTopic(topic) {
             // scale every form's limit by the topic's role budget (10/8/5).
             const hint = topicFetchHint(topic);
             const lim = base => Math.max(3, Math.round(base * hint.fetchBudget / QUEUE_COMPOSE.fetchBudget.core));
-            const [recentItems, broadItems, depthItems, provenItems] = await Promise.all([
-                fetchOne(topic, F.recent, "recent(this-year+popularity)", lim(F.recent.limit)),
-                fetchOne(topic, F.broad, "broad(relevance)", lim(F.broad.limit)),
-                fetchOne(depthQuery, F.depth, `depth(${depthQuery})`, lim(F.depth.limit)),
-                fetchOne(topic, F.proven, "proven(popularity:capped)", lim(F.proven.limit))
-            ]);
+            const [recentItems, broadItems, depthItems, provenItems] = fast
+                ? [[], await fetchOne(topic, F.broad, "broad(relevance)", lim(F.broad.limit)), [], []]
+                : await Promise.all([
+                    fetchOne(topic, F.recent, "recent(this-year+popularity)", lim(F.recent.limit)),
+                    fetchOne(topic, F.broad, "broad(relevance)", lim(F.broad.limit)),
+                    fetchOne(depthQuery, F.depth, `depth(${depthQuery})`, lim(F.depth.limit)),
+                    fetchOne(topic, F.proven, "proven(popularity:capped)", lim(F.proven.limit))
+                ]);
 
             // Map items to video objects, tagging form + in-form rank for the scorer
             const mapItems = (items, form) => {
@@ -13353,7 +13367,8 @@ async function fetchVideosForTopic(topic) {
             // channels, so add up to two artist/track queries from the user's
             // music seeds beside the generic forms (which stay as the
             // exploration fallback). Filed under this topic, tagged "music".
-            if (isMusicDiscoveryTopic(topic)) {
+            // Fast (cold-start) fetches skip it: those are extra scraper calls.
+            if (!fast && isMusicDiscoveryTopic(topic)) {
                 const musicQueries = musicSupplyQueriesForTopic(topic);
                 const musicBatches = await Promise.all(musicQueries.map(q => fetchMusicVideosForQuery(q)));
                 let musicAdded = 0;
@@ -14306,14 +14321,18 @@ let _preloadStalledRounds = 0;
 // Empty and rejected rounds are dropped so a scraper miss is retried, not
 // pinned for a minute. fetchVideosForTopic itself stays uncached — tests call
 // it directly and assert real call counts.
+// `fast` asks for the one-form cold-start fetch. A fast ask reuses any live
+// entry; a full ask never accepts a fast-only entry — it fetches all four
+// forms and replaces it.
 const PRELOAD_TOPIC_TTL_MS = 60000;
-const _preloadTopicCache = new Map();   // normalized topic -> { at, promise }
+const _preloadTopicCache = new Map();   // normalized topic -> { at, promise, fast }
 
-function _preloadTopicOnce(topic) {
+function _preloadTopicOnce(topic, fast) {
     const key = normalizeTopic(topic);
     const now = Date.now();
+    const wantFast = fast === true;
     const hit = _preloadTopicCache.get(key);
-    if (hit && now - hit.at < PRELOAD_TOPIC_TTL_MS) return hit.promise;
+    if (hit && now - hit.at < PRELOAD_TOPIC_TTL_MS && (wantFast || !hit.fast)) return hit.promise;
 
     if (_preloadTopicCache.size > 128) {
         for (const [k, rec] of _preloadTopicCache) {
@@ -14321,7 +14340,7 @@ function _preloadTopicOnce(topic) {
         }
     }
 
-    const promise = fetchVideosForTopic(topic).then(videos => {
+    const promise = fetchVideosForTopic(topic, wantFast ? { fast: true } : undefined).then(videos => {
         const rec = _preloadTopicCache.get(key);
         if (rec && rec.promise === promise) {
             if (Array.isArray(videos) && videos.length > 0) rec.at = Date.now();
@@ -14333,7 +14352,7 @@ function _preloadTopicOnce(topic) {
         if (rec && rec.promise === promise) _preloadTopicCache.delete(key);
         throw err;
     });
-    _preloadTopicCache.set(key, { at: now, promise });
+    _preloadTopicCache.set(key, { at: now, promise, fast: wantFast });
     return promise;
 }
 
@@ -14407,12 +14426,14 @@ async function fillSmartFeedPreloadBuffer() {
     const needsBreadth = mixerOn && unblockedBefore < MIX_TARGET_READY_CLUSTERS;
     // Cold start is the latency-critical path: fan out so the first batch
     // renders after ONE queue round-trip instead of several sequential rounds,
-    // but cap it at COLD_START_TOPIC_FAN (3 topics × 4 forms = 12 requests
-    // behind the scraper's 3-wide gate). SMART_FEED_BATCH_SIZE stays the
-    // row/cluster readiness target, not a request-concurrency budget.
+    // but cap it at COLD_START_TOPIC_FAN and fetch each in fast mode (3 topics
+    // × 1 broad form = 3 requests, one wave on the scraper's 3-wide gate).
+    // SMART_FEED_BATCH_SIZE stays the row/cluster readiness target, not a
+    // request-concurrency budget. Later rounds fetch the full 4 forms.
     const parallelCount = isPoolEmpty
         ? COLD_START_TOPIC_FAN
         : (needsBreadth ? SMART_FEED_BATCH_SIZE : (isPoolLow ? 2 : 1));
+    const fastFan = isPoolEmpty;
 
     // Phase B4/B5: while the reservoir is low, opportunistically (a) top it
     // up with uploads from the top liked channels and (b) enrich subscriber/
@@ -14515,9 +14536,9 @@ async function fillSmartFeedPreloadBuffer() {
     currentPreloadPromise = (async () => {
         try {
             // Fire all topic fetches in parallel (shared memo: one request set
-            // per topic, not one per arm).
+            // per topic, not one per arm; one broad form on the cold fan).
             const fetchPromises = topicsToFetch.map(topic => 
-                _preloadTopicOnce(topic)
+                _preloadTopicOnce(topic, fastFan)
                     .then(videos => ({ topic, videos: videos || [] }))
                     .catch(err => {
                         console.warn(`[Smart Feed Preload] Failed for "${topic}":`, err.message);
@@ -14576,15 +14597,18 @@ async function fillSmartFeedPreloadBuffer() {
                     // Progressive render: this topic's videos have landed in
                     // the pool, so ask the existing batch append path to paint
                     // now instead of waiting for this round's slowest topic.
-                    // loadNextSmartFeedBatch() keeps its own gates (first render
-                    // needs 2 distinct topics; later rows wait for a full
-                    // unblocked cluster batch), dedupes against
-                    // state.smartFeedVideos, and runs one DocumentFragment
-                    // append — no layout reads inside the loop.
+                    // loadNextSmartFeedBatch() keeps its own gates (a full first
+                    // batch needs 6 clusters, below that the mixer paints the
+                    // first row one card per unblocked cluster as topics land;
+                    // later rows wait for a full unblocked cluster batch),
+                    // dedupes against state.smartFeedVideos, and runs one
+                    // DocumentFragment append — no layout reads inside the loop.
                     if (limitedVideos.length && state.currentView === "smart-feed" && !state.smartFeedLoading) {
                         if (state.smartFeedVideos.length === 0 &&
                             distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&
                             (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) {
+                            loadNextSmartFeedBatch();
+                        } else if (mixerOn && state.smartFeedVideos.length < SMART_FEED_BATCH_SIZE) {
                             loadNextSmartFeedBatch();
                         } else if (state.smartFeedVideos.length > 0 && state.smartFeedAwaitingDiversity &&
                             unblockedClusterCount(state.smartFeedSuggestionPool) >= SMART_FEED_BATCH_SIZE) {
@@ -14654,6 +14678,85 @@ async function fillSmartFeedPreloadBuffer() {
     return currentPreloadPromise;
 }
 
+/** Render-time gate for a pooled card: blocked channel, rejected facet, score/rank floors. */
+function isSmartFeedCardAllowed(v) {
+    const evaluation = getScoreAndMatches(v);
+    v.score = evaluation.score;
+    v.matchedTopics = evaluation.matches;
+
+    const isBlockedChannel = isChannelBlocked(v.channelId, v.channelName);
+    const rejectedFacetHit = isRejectedByFacet(v.title || "") || isRejectedByFacet(v.discoveryTopic || v._topic || "");
+
+    // Both scales gate here: the legacy keyword score (-10 floor) and
+    // the unified rank the slate was composed on (-5 floor).
+    const rankOk = typeof v._rankScore !== "number" || v._rankScore > -5;
+    return !isBlockedChannel && !rejectedFacetHit && v.score > -10 && rankOk;
+}
+
+// One DocumentFragment append. While the first row is still filling, real
+// cards take the place of loading skeletons one for one; once it is full the
+// remaining skeletons go.
+function appendSmartFeedCards(grid, fragment, count) {
+    const skeletons = Array.from(grid.querySelectorAll(".skeleton-card"));
+    if (skeletons.length && state.smartFeedVideos.length < SMART_FEED_BATCH_SIZE) {
+        grid.insertBefore(fragment, skeletons[0]);
+        skeletons.slice(0, count).forEach(el => el.remove());
+    } else {
+        skeletons.forEach(el => el.remove());
+        grid.appendChild(fragment);
+    }
+}
+
+// Progressive first row (mixer on): until 6 cards are up, paint each pooled
+// topic as it lands instead of waiting for 6 clusters — up to the row's open
+// slots, at most one card per subject cluster, only from clusters that are
+// unblocked (outside the trailing MIX_MIN_GAP window) and not already in the
+// row. An empty feed whose pool already holds 6 clusters is left to the normal
+// 6-card batch. Picked videos leave the pool like takeSlate. Synchronous, so
+// it cannot interleave with a batch; callers hold state.smartFeedLoading.
+// Returns the cards painted.
+function paintFirstRowCards(grid) {
+    const slots = SMART_FEED_BATCH_SIZE - state.smartFeedVideos.length;
+    const pool = state.smartFeedSuggestionPool;
+    if (slots <= 0 || !pool.length) return 0;
+    if (slots === SMART_FEED_BATCH_SIZE && canRenderFirstBatch(pool)) return 0;
+    const now = Date.now();
+    const clusterOfVideo = v => topicClusterOf(normalizeTopic(v._topic || v.discoveryTopic || ""));
+    const win = buildMixWindow(now);
+    const usedClusters = new Set(win.slice(-MIX_MIN_GAP).map(r => r.cluster));
+    state.smartFeedVideos.forEach(v => usedClusters.add(clusterOfVideo(v)));
+    const skipIds = buildRecentShownVideoIds(now).ids;
+    win.forEach(r => { if (r.id) skipIds.add(r.id); });
+    state.smartFeedVideos.forEach(v => skipIds.add(v.id));
+    const eligible = pool.filter(v => v && v.id && !skipIds.has(v.id) && !usedClusters.has(clusterOfVideo(v)));
+    const n = Math.min(slots, new Set(eligible.map(clusterOfVideo)).size);
+    if (n === 0) return 0;
+
+    const picked = [];
+    composeSlate(eligible, n, buildSlateCtx()).slate.forEach(v => {
+        const cl = clusterOfVideo(v);
+        if (usedClusters.has(cl)) return;
+        usedClusters.add(cl);
+        picked.push(v);
+    });
+    if (!picked.length) return 0;
+    const pickedIds = new Set(picked.map(v => v.id));
+    for (let i = pool.length - 1; i >= 0; i--) {
+        if (pool[i] && pickedIds.has(pool[i].id)) pool.splice(i, 1);
+    }
+    saveSmartFeedSuggestionPool();
+
+    const allowed = picked.filter(isSmartFeedCardAllowed);
+    if (!allowed.length) return 0;
+    state.smartFeedVideos.push(...allowed);
+    recordFeedShown(allowed);
+    const fragment = document.createDocumentFragment();
+    allowed.forEach(video => renderCard(video, fragment));
+    appendSmartFeedCards(grid, fragment, allowed.length);
+    debug(`[Smart Feed Batch] First row: painted ${allowed.length} card(s) (${state.smartFeedVideos.length}/${SMART_FEED_BATCH_SIZE}, pool: ${pool.length})`);
+    return allowed.length;
+}
+
 async function loadNextSmartFeedBatch() {
     if (state.smartFeedLoading) return;
     state.smartFeedLoading = true;
@@ -14674,6 +14777,15 @@ async function loadNextSmartFeedBatch() {
         // clusters to satisfy the gap-10 rule. Only the FIRST render waits;
         // later batches render one card per available cluster.
         const mixerOn = topicMixerOn();
+        // Progressive first row (see paintFirstRowCards); painting nothing
+        // falls through to the gates below unchanged.
+        if (mixerOn && paintFirstRowCards(suggestionsGrid) > 0) {
+            state.smartFeedLoading = false;
+            updateStatusText("Ready");
+            fillSmartFeedPreloadBuffer();
+            loadAnotherSmartFeedBatchIfNearBottom(true);
+            return;
+        }
         if (state.smartFeedPreloadLoading && state.smartFeedVideos.length === 0 &&
             (distinctTopicCount(state.smartFeedSuggestionPool) < 2 ||
              (mixerOn && !canRenderFirstBatch(state.smartFeedSuggestionPool)))) {
@@ -14716,19 +14828,7 @@ async function loadNextSmartFeedBatch() {
         saveSmartFeedSuggestionPool();
         
         // Dynamic check against active preferences/blocks on-the-fly
-        const allowedVideos = videosToRender.filter(v => {
-            const evaluation = getScoreAndMatches(v);
-            v.score = evaluation.score;
-            v.matchedTopics = evaluation.matches;
-            
-            const isBlockedChannel = isChannelBlocked(v.channelId, v.channelName);
-            const rejectedFacetHit = isRejectedByFacet(v.title || "") || isRejectedByFacet(v.discoveryTopic || v._topic || "");
-            
-            // Both scales gate here: the legacy keyword score (-10 floor) and
-            // the unified rank the slate was composed on (-5 floor).
-            const rankOk = typeof v._rankScore !== "number" || v._rankScore > -5;
-            return !isBlockedChannel && !rejectedFacetHit && v.score > -10 && rankOk;
-        });
+        const allowedVideos = videosToRender.filter(isSmartFeedCardAllowed);
         
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
         const deduplicated = allowedVideos.filter(v => !existingIds.has(v.id));
@@ -14741,7 +14841,7 @@ async function loadNextSmartFeedBatch() {
             deduplicated.forEach(video => {
                 renderCard(video, fragment);
             });
-            suggestionsGrid.appendChild(fragment);
+            appendSmartFeedCards(suggestionsGrid, fragment, deduplicated.length);
         }
         
         state.smartFeedLoading = false;
@@ -14778,6 +14878,14 @@ async function loadNextSmartFeedBatch() {
                 fragment.appendChild(skeleton);
             }
             suggestionsGrid.appendChild(fragment);
+        }
+        // Cold start: the preloader's fan is already fetching and paints the
+        // first row from absorb/finally as topics land. An on-demand topic
+        // here would queue 4 more forms behind that fan on the scraper and
+        // paint one lone card, so keep the skeletons and let it paint.
+        if (state.smartFeedPreloadLoading) {
+            state.smartFeedLoading = false;
+            return;
         }
     } else {
         const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;

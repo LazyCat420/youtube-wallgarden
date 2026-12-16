@@ -81,8 +81,8 @@ console.log("Running Feed Latency Tests...\n");
 //    fast topic while the slow topic is still pending.
 {
   const { get, state, ctx } = boot();
-  // Four forms per topic -> four pending fetches for the slow topic; keep
-  // every resolver, not just the last one.
+  // The empty-pool cold fan fetches one broad form per topic (fast mode);
+  // keep every resolver anyway, not just the last one.
   const slowResolvers = [];
   const releaseSlow = () => slowResolvers.splice(0).forEach(fn => fn());
   ctx.fetch = async (url, opts) => {
@@ -181,6 +181,208 @@ console.log("Running Feed Latency Tests...\n");
   assert.match(card.innerHTML, /data-hq="https:\/\/i\.ytimg\.com\/vi\/abc123\/hqdefault\.jpg"/, "card carries the hqdefault upgrade URL");
   assert.match(card.innerHTML, /width="320" height="180"/, "explicit dimensions reserve the thumbnail box");
   console.log("✅ cold-start fan-out 3, topic memo, and mqdefault/hqdefault card are pinned");
+}
+
+// 6. Fast mode: fetchVideosForTopic(topic, { fast: true }) is ONE broad
+//    relevance collect (same scaled limit as the default broad form) and
+//    returns mapped, ranked videos; the default stays 4 forms.
+{
+  const { get, state, ctx } = boot();
+  const bodies = [];
+  ctx.fetch = async (url, opts) => {
+    if (String(url).includes("/scraper/collect")) {
+      const body = JSON.parse(opts.body);
+      bodies.push(body);
+      return { ok: true, json: async () => items(formOf(body)) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  state.settings = { useYtdlp: true, semanticFilterEnabled: false, muteShorts: false };
+  const fetchTopic = get("fetchVideosForTopic");
+  const fastVideos = await fetchTopic("kiln", { fast: true });
+  assert.strictEqual(bodies.length, 1, `fast mode makes exactly 1 collect, got ${bodies.length}`);
+  assert.strictEqual(bodies[0].sort, "relevance", "fast collect is the broad relevance form");
+  assert.ok(!bodies[0].sp, "fast collect carries no sp token");
+  assert.strictEqual(bodies[0].query, "kiln", "fast collect queries the topic itself");
+  assert.ok(fastVideos.length > 0, "fast mode returns mapped videos");
+  assert.ok(fastVideos.every(v => v._form === "broad" && v.discoveryTopic === "kiln" && /^broad\d$/.test(v.id)),
+    "fast videos are mapped broad rows");
+  const fastLimit = bodies[0].limit;
+  bodies.length = 0;
+  await fetchTopic("kiln");
+  assert.strictEqual(bodies.length, 4, "default fetch keeps all 4 forms");
+  assert.strictEqual(bodies.find(b => formOf(b) === "broad").limit, fastLimit, "fast uses the default broad limit");
+  console.log("✅ fast mode: one broad relevance collect; default stays 4 forms");
+}
+
+// 7. Memo is fast-aware: a fast-only entry never satisfies a full ask (which
+//    refetches all 4 forms), while a fast ask reuses the cached full entry.
+{
+  const { get, state, ctx } = boot();
+  let collects = 0;
+  ctx.fetch = async (url, opts) => {
+    if (String(url).includes("/scraper/collect")) {
+      collects += 1;
+      return { ok: true, json: async () => items(formOf(JSON.parse(opts.body))) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  state.settings = { useYtdlp: true, semanticFilterEnabled: false, muteShorts: false };
+  const topicOnce = get("_preloadTopicOnce");
+  const fastP = topicOnce("Kiln Wash", true);
+  assert.strictEqual(topicOnce("kiln wash", true), fastP, "a second fast ask shares the fast entry");
+  assert.ok((await fastP).length > 0);
+  assert.strictEqual(collects, 1, "fast entry cost one collect");
+  const fullP = topicOnce("kiln wash");
+  assert.notStrictEqual(fullP, fastP, "a full ask is not satisfied by a fast-only entry");
+  assert.ok((await fullP).length > 0);
+  assert.strictEqual(collects, 5, "the full ask fetched all 4 forms");
+  assert.strictEqual(topicOnce("kiln wash", true), fullP, "a fast ask reuses the cached full entry");
+  assert.strictEqual(topicOnce("kiln wash"), fullP, "a full ask reuses the cached full entry");
+  assert.strictEqual(collects, 5, "no refetch once the full entry is cached");
+  console.log("✅ preload memo: fast-only never answers a full ask; fast reuses full");
+}
+
+// 8. Progressive first paint: the empty-pool fan fires 3 FAST fetches; each
+//    topic that lands paints its card at once (one per distinct cluster)
+//    while the others are pending; the next (full) round fills the row to
+//    exactly 6 cards with 6 distinct clusters. A pool holding two topics of
+//    one cluster paints one card for it, never two.
+{
+  const elements = new Map();
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(), children: [], parentNode: null, className: "",
+      style: {}, dataset: {}, _id: "", _attrs: new Map(),
+      classList: { _s: new Set(), add(...c){ c.forEach(x => this._s.add(x)); }, remove(...c){ c.forEach(x => this._s.delete(x)); }, contains(c){ return this._s.has(c); } },
+      get id() { return this._id; },
+      set id(v) { if (this._id) elements.delete(this._id); this._id = v; if (v) elements.set(v, this); },
+      get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.children.indexOf(this); return i >= 0 ? (this.parentNode.children[i + 1] || null) : null; },
+      setAttribute(k, v) { this._attrs.set(k, String(v)); if (k === "id") this.id = String(v); },
+      getAttribute(k) { return this._attrs.get(k) || null; },
+      appendChild(c) {
+        if (c && c._frag) { c.children.slice().forEach(x => this.appendChild(x)); c.children = []; return c; }
+        c.parentNode = this; this.children.push(c); return c;
+      },
+      insertBefore(c, ref) {
+        if (c && c._frag) { c.children.slice().forEach(x => this.insertBefore(x, ref)); c.children = []; return c; }
+        c.parentNode = this;
+        const i = this.children.indexOf(ref);
+        if (i >= 0) this.children.splice(i, 0, c); else this.children.push(c);
+        return c;
+      },
+      remove() {
+        if (this.parentNode) { const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); this.parentNode = null; }
+        if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+      },
+      querySelectorAll(sel) { return sel === ".skeleton-card" ? this.children.filter(c => /skeleton-card/.test(c.className)) : []; },
+      querySelector() { return null; },
+      addEventListener() {},
+      set innerHTML(v) { this._html = v; },
+      get innerHTML() { return this._html || ""; },
+    };
+    return el;
+  };
+  const root = makeEl("div");
+  const grid = makeEl("div"); grid.id = "suggestions-grid"; root.appendChild(grid);
+  const statusEl = makeEl("span"); statusEl.id = "dashboard-status-text"; root.appendChild(statusEl);
+  const { get, state, ctx } = boot();
+  ctx.document = {
+    getElementById: id => elements.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: makeEl,
+    createDocumentFragment: () => ({ _frag: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
+    addEventListener() {},
+  };
+  ctx.requestAnimationFrame = () => {};
+  const now = Date.now();
+  const catalog = Array.from({ length: 10 }, (_, i) => `nichealpha${i} craftbeta${i}`);
+  state.settings = { useYtdlp: true, semanticFilterEnabled: false };
+  state.currentView = "smart-feed";
+  state.topics = catalog.map(p => ({ phrase: p, weight: 8, addedAt: now, role: "core" }));
+  state.smartFeedTopicsQueue = catalog.slice();
+  get("buildTopicClusterIndex")();
+  const clusterOf = get("topicClusterOf");
+  let vidSeq = 0;
+  const makeTopicVideos = (tp) => Array.from({ length: 4 }, (_, i) => ({
+    id: `pf_${vidSeq++}`, title: `${tp} tutorial partx ${vidSeq}`,
+    channelName: `Maker_${vidSeq}`, channelId: `UC_${vidSeq}`,
+    published: now - 30 * 86400e3, discoveryTopic: tp, _rankScore: 10 - i * 0.2,
+  }));
+  get("(function(){ return (fn) => { renderCard = fn; }; })()")((v, frag) => {
+    const c = makeEl("div"); c.className = "video-card"; c.setAttribute("data-video-id", v.id); frag.appendChild(c);
+  });
+  const calls = [];
+  get("(function(){ return (fn) => { fetchVideosForTopic = fn; }; })()")((tp, opts) => new Promise(res => {
+    calls.push({ tp, fast: !!(opts && opts.fast === true), resolve: () => res(makeTopicVideos(tp)) });
+  }));
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  const cards = () => grid.children.filter(c => c.getAttribute("data-video-id"));
+  const rowClusters = () => state.smartFeedVideos.map(v => clusterOf(v._topic || v.discoveryTopic));
+
+  const skeletons = () => grid.children.filter(c => /skeleton-card/.test(c.className)).length;
+
+  // initSmartFeed order: preload fan first, then the render's batch call.
+  const round1 = get("fillSmartFeedPreloadBuffer")();
+  assert.strictEqual(calls.length, 3, `cold fan fires 3 topics, got ${calls.length}`);
+  assert.ok(calls.every(c => c.fast), "every cold-fan fetch is fast (one broad form)");
+  assert.strictEqual(state.smartFeedPreloadLoading, true);
+  await get("loadNextSmartFeedBatch")();
+  assert.strictEqual(calls.length, 3, "empty-pool batch call adds no on-demand fetch behind the cold fan");
+  assert.strictEqual(state.smartFeedLoading, false, "batch lock released so landings can paint");
+  assert.strictEqual(skeletons(), 12, "skeleton row is up");
+
+  calls[0].resolve();
+  await settle();
+  assert.strictEqual(state.smartFeedVideos.length, 1, "first topic landed -> one card painted while 2 topics pend");
+  assert.strictEqual(cards().length, 1, "the card is in the grid");
+  assert.strictEqual(skeletons(), 11, "the card replaced one skeleton");
+  assert.ok(grid.children[0].getAttribute("data-video-id"), "real card sits ahead of the remaining skeletons");
+
+  calls[1].resolve();
+  await settle();
+  assert.strictEqual(state.smartFeedVideos.length, 2, "second topic paints its own card");
+  assert.strictEqual(new Set(rowClusters()).size, 2, "no duplicate cluster in the first row");
+
+  calls[2].resolve();
+  await round1;
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  assert.strictEqual(state.smartFeedVideos.length, 3, "three cold topics -> three cards");
+  assert.strictEqual(new Set(rowClusters()).size, 3);
+
+  // Next round: pool is no longer empty -> full fetches, and the row fills
+  // to exactly 6 as the fresh clusters land.
+  const before = calls.length;
+  const round2 = get("fillSmartFeedPreloadBuffer")();
+  const round2Calls = calls.slice(before);
+  assert.ok(round2Calls.length >= 3, `round 2 fetched ${round2Calls.length} topics`);
+  assert.ok(round2Calls.every(c => !c.fast), "later rounds use full (non-fast) fetches");
+  round2Calls.forEach(c => c.resolve());
+  await round2;
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  assert.strictEqual(state.smartFeedVideos.length, 6, `first row is exactly 6 cards, got ${state.smartFeedVideos.length}`);
+  assert.strictEqual(cards().length, 6, "6 cards in the grid");
+  assert.strictEqual(new Set(rowClusters()).size, 6, "6 distinct clusters in the first row");
+  assert.strictEqual(new Set(state.smartFeedVideos.map(v => v.id)).size, 6, "no card rendered twice");
+  assert.strictEqual(skeletons(), 0, "skeletons gone once the row is full");
+
+  // Same-cluster guard: two synonym topics (one cluster) + one other topic.
+  const fams = ["hip hop", "underground hip hop", "jazz fusion"];
+  state.topics = fams.map(p => ({ phrase: p, weight: 5, addedAt: now }));
+  get("buildTopicClusterIndex")();
+  assert.strictEqual(clusterOf("hip hop"), clusterOf("underground hip hop"), "synonyms share a cluster");
+  grid.children.splice(0);
+  state.smartFeedVideos = [];
+  state.feedMix = { shown: [] };
+  state.smartFeedSuggestionPool = fams.flatMap(tp => makeTopicVideos(tp).map(v => ({ ...v, _topic: tp })));
+  state.smartFeedPreloadLoading = true;   // a round is still in flight
+  await get("loadNextSmartFeedBatch")();
+  state.smartFeedPreloadLoading = false;
+  ctx.clearTimeout(get("smartFeedPreloadTimeout"));
+  assert.strictEqual(state.smartFeedVideos.length, 2, `2 clusters -> 2 cards, got ${state.smartFeedVideos.length}`);
+  assert.strictEqual(new Set(rowClusters()).size, 2, "never two same-cluster cards in the first row");
+  console.log("✅ progressive first paint: 3 fast topics paint as they land, row fills to 6 distinct clusters");
 }
 
 console.log("\nAll feed latency tests passed.");
