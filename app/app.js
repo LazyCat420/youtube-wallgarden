@@ -866,9 +866,14 @@ function topicClusterSignature() {
     return keys.length + ":" + (h >>> 0);
 }
 
-/** Load the persisted map or rebuild it when topics/mined changed. */
+/** Load the persisted map or rebuild it when topics/mined changed. The hot
+ *  path (in-memory map already current) never touches localStorage. */
 function ensureTopicClusterIndex() {
     const sig = topicClusterSignature();
+    const live = state.topicClusters;
+    if (live && live.version === TOPIC_CLUSTER_VERSION && live.signature === sig && live.byTopic) {
+        return live;
+    }
     let stored = null;
     try {
         const raw = localStorage.getItem(getProfileKey(TOPIC_CLUSTER_STORAGE));
@@ -1346,8 +1351,37 @@ function initSmartFeed() {
     // Phase A3-4: one lateral batch per day from the top like-mined seed,
     // uncoupled from thresholds. Feed-init only (never a render loop); the
     // 24 h stamp lives in state.exploreDripAt and maybeRunExploreDrip never
-    // throws.
-    maybeRunExploreDrip();
+    // throws. Deferred a task so it never sits ahead of the first paint.
+    setTimeout(maybeRunExploreDrip, 0);
+}
+
+// Boot channel sync waits for the first smart-feed row (or this bound) so
+// /scraper/collect channel traffic never races the cold topic fan.
+const BOOT_FEED_SYNC_MAX_WAIT_MS = 5000;
+const BOOT_FEED_SYNC_POLL_MS = 250;
+
+/** Run the load-time syncFeeds once the first Discovery row is up, or after
+ *  BOOT_FEED_SYNC_MAX_WAIT_MS; any other view syncs at once. */
+function scheduleBootFeedSync() {
+    const started = Date.now();
+    const tick = () => {
+        const rowReady = state.currentView !== "smart-feed" ||
+            (state.smartFeedVideos || []).length >= SMART_FEED_BATCH_SIZE;
+        if (rowReady || Date.now() - started >= BOOT_FEED_SYNC_MAX_WAIT_MS) {
+            syncFeeds();
+            return;
+        }
+        setTimeout(tick, BOOT_FEED_SYNC_POLL_MS);
+    };
+    tick();
+}
+
+/** Boot work that must not delay the first paint: runs one task after renderFeed. */
+function runDeferredBootWork() {
+    fetchWallgardenModels();
+    renderSearchSuggestions();
+    fetchWeather();
+    fetchGoogleApiKey();
 }
 
 // Initialize Application
@@ -1361,15 +1395,13 @@ document.addEventListener("DOMContentLoaded", () => {
     pruneTopicPool();
     setupEventListeners();
     initSmartFeed();
-    fetchWallgardenModels();
     updateSubCount();
-    renderSearchSuggestions();
-    
-    fetchWeather();
-    fetchGoogleApiKey();
-    
+
     // Render cached feed immediately so the UI is active and loads discovery videos
     renderFeed();
+
+    // Models / suggestions / weather / API key are not on the first-paint path.
+    setTimeout(runDeferredBootWork, 0);
 
     // Mirror our current state to the extension so the YouTube-side Save button
     // has playlists + saved-video badges from the moment the dashboard loads.
@@ -1379,8 +1411,9 @@ document.addEventListener("DOMContentLoaded", () => {
     // browsers (likes/saves made anywhere land here, keyed by profile).
     startCrossBrowserSync();
 
-    // Unconditionally auto-sync feeds when the page is loaded/refreshed
-    syncFeeds();
+    // Auto-sync feeds on every load, but after the first Discovery row (or a
+    // 5 s bound) so channel sync never competes with the cold topic fan.
+    scheduleBootFeedSync();
 
     // NO launch brainstorm. Opening the dashboard is not a request for 100 new
     // topics; the pool that exists is served, and the queue refills it only
@@ -4039,8 +4072,28 @@ function mergeTopicSignals(local, remote) {
     return out;
 }
 
+function countPositiveTopics() {
+    return (state.topics || []).filter(t => t && t.weight > 0).length;
+}
+
+/** Fresh profile: initSmartFeed ran with no topics, so nothing was fetching.
+ *  When a sync pull gives an idle, empty Discovery feed new positive topics,
+ *  start the cold fan now instead of leaving the empty state up until
+ *  syncFeeds re-renders. Never fires once cards are on screen (in-place feed
+ *  is left alone) or while a preload is already running. */
+function wakeSmartFeedAfterSync(positiveTopicsBefore) {
+    if (state.currentView !== "smart-feed" || (state.smartFeedVideos || []).length > 0 ||
+        state.smartFeedPreloadLoading || countPositiveTopics() <= positiveTopicsBefore) return;
+    try {
+        if (state.smartFeedTopicsQueue.length === 0) state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
+        fillSmartFeedPreloadBuffer();
+        renderFeed();
+    } catch (e) { debug("[Sync] smart-feed wake failed:", e && e.message); }
+}
+
 function _wgApplyRemoteFields(fields) {
     if (!fields) return;
+    const positiveTopicsBefore = countPositiveTopics();
     _syncApplying = true;
     try {
         // A newer reset epoch voids every pre-reset signal record — locally and
@@ -4227,37 +4280,7 @@ function _wgApplyRemoteFields(fields) {
             });
             localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
         }
-        if (fields.mined) {
-            // Another browser already paid the LLM call — replay its
-            // extractions into our local topic pool. applyMinedTopics marks
-            // each id in minedVideos, so this is idempotent.
-            if (!state.minedVideos) state.minedVideos = {};
-            let applied = 0;
-            Object.entries(fields.mined).forEach(([vid, rec]) => {
-                if (!rec || !Array.isArray(rec.topics)) return;
-                const cur = state.minedVideos[vid];
-                if (cur && (cur.t || 0) >= (rec.t || 0)) return;
-                // Remote entries carry plain labels plus the miner's tier and
-                // provenance maps. Replay at the stored tier/class so a like
-                // mined in another browser keeps its weight and role; legacy
-                // records without `classes` stay primary (no mass demotion).
-                applyMinedTopics(vid, rec.topics.map(t2 => ({
-                    topic: t2,
-                    tier: (rec.tiers && rec.tiers[t2]) || "B",
-                    class: (rec.classes && rec.classes[t2]) || "primary"
-                })), { quiet: true });
-                state.minedVideos[vid] = rec; // keep the remote timestamp
-                applied++;
-            });
-            if (applied > 0) {
-                pruneTopicPool();
-                saveTopics();
-                saveLikedTopics();
-                persistField("mined_videos", state.minedVideos);
-                saveOntologyGraph();
-                debug(`[Sync] Applied ${applied} mined-video extractions from another browser.`);
-            }
-        }
+        if (fields.mined) _wgReplayMinedFields(fields.mined);
         if (fields.profile && fields.profile.generatedAt) {
             if (!state.tasteProfile || (state.tasteProfile.generatedAt || 0) < fields.profile.generatedAt) {
                 state.tasteProfile = fields.profile;
@@ -4279,10 +4302,46 @@ function _wgApplyRemoteFields(fields) {
     // Refresh views only when not in smart-feed (smart-feed reconciles in-place)
     if (state.currentView !== "smart-feed") {
         try { renderFeed(); } catch (e) { /* view may not be ready */ }
-    }
+    } else wakeSmartFeedAfterSync(positiveTopicsBefore);
     try { if (typeof renderQueueUI === "function") renderQueueUI(); } catch (e) {}
     try { if (state.currentView === "liked-videos" && typeof renderLikedVideosView === "function") renderLikedVideosView(); } catch (e) {}
     try { if (state.currentView === "playlists" && typeof renderPlaylistsView === "function") renderPlaylistsView(); } catch (e) {}
+}
+
+/** Replay another browser's like-mined extractions (sync `mined` field). */
+function _wgReplayMinedFields(mined) {
+    // Another browser already paid the LLM call — replay its
+    // extractions into our local topic pool. applyMinedTopics marks
+    // each id in minedVideos, so this is idempotent.
+    if (!state.minedVideos) state.minedVideos = {};
+    let applied = 0;
+    Object.entries(mined).forEach(([vid, rec]) => {
+        if (!rec || !Array.isArray(rec.topics)) return;
+        const cur = state.minedVideos[vid];
+        if (cur && (cur.t || 0) >= (rec.t || 0)) return;
+        // Remote entries carry plain labels plus the miner's tier and
+        // provenance maps. Replay at the stored tier/class so a like
+        // mined in another browser keeps its weight and role; legacy
+        // records without `classes` stay primary (no mass demotion).
+        applyMinedTopics(vid, rec.topics.map(t2 => ({
+            topic: t2,
+            tier: (rec.tiers && rec.tiers[t2]) || "B",
+            class: (rec.classes && rec.classes[t2]) || "primary"
+        })), { quiet: true, skipClusterIndex: true });
+        state.minedVideos[vid] = rec; // keep the remote timestamp
+        applied++;
+    });
+    if (applied > 0) {
+        pruneTopicPool();
+        // One cluster-map revalidation for the whole (pruned) replay,
+        // not one rebuild + localStorage round-trip per video.
+        try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
+        saveTopics();
+        saveLikedTopics();
+        persistField("mined_videos", state.minedVideos);
+        saveOntologyGraph();
+        debug(`[Sync] Applied ${applied} mined-video extractions from another browser.`);
+    }
 }
 
 function schedulePushRemoteState() {
@@ -5524,6 +5583,30 @@ function renderFuzzySearchResults(channels) {
 
 let isSyncingFeeds = false;
 
+/** syncFeeds' scraper-service (yt-dlp) path for one channel, at the lowest
+ *  scraper priority (2): channel sync used to bypass the gate and fill the
+ *  scraper's 3 workers before the cold topic fan. The 120 s timeout (time to
+ *  fetch the whole channel) starts once the slot is granted, not while queued. */
+function collectChannelUploads(channelId) {
+    return withScraperSlot(2, async () => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 120000);
+        try {
+            const response = await postScraperCollect({
+                source: "youtube",
+                channels: [channelId],
+                limit: 10,
+                days_back: 0,
+                require_transcript: false,
+                sort: "date"
+            }, controller.signal);
+            return { response, collectResult: response.ok ? await response.json() : null };
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    });
+}
+
 // Fetch Feeds in parallel via Nginx proxy and parse XML
 async function syncFeeds() {
     if (isSyncingFeeds) {
@@ -5650,20 +5733,8 @@ async function syncFeeds() {
             if (!success && !channel.id.startsWith("reddit:")) {
                 try {
                     debug(`Syncing channel ${channel.name} (${channel.id}) via scraper-service...`);
-                    const controller = new AbortController();
-                    // Increased timeout to 120s to allow fetching all videos from the channel
-                    const timeoutId = setTimeout(() => controller.abort(), 120000);
-                    const response = await postScraperCollect({
-                        source: "youtube",
-                        channels: [channel.id],
-                        limit: 10,
-                        days_back: 0,
-                        require_transcript: false,
-                        sort: "date"
-                    }, controller.signal);
-                    clearTimeout(timeoutId);
+                    const { response, collectResult } = await collectChannelUploads(channel.id);
                     if (response.ok) {
-                        const collectResult = await response.json();
                         if (collectResult && Array.isArray(collectResult.items)) {
                             collectResult.items.forEach(item => {
                                 videos.push({
@@ -10278,8 +10349,10 @@ function postScraperCollect(requestBody, signal) {
     });
 }
 
-// Client-side scraper concurrency gate shared across Music Feed (priority 0)
-// and Discovery Feed preload (priority 1). Capped at 4 concurrent requests so
+// Client-side scraper concurrency gate shared across Music Feed (priority 0),
+// Discovery Feed topic fetches (priority 1) and background channel work —
+// subscription sync, liked-channel uploads, grounding (priority 2) — so a
+// queued topic form always jumps ahead of channel traffic. Capped at 4 concurrent requests so
 // one 4-form topic fetch completes without self-deadlocking while preventing
 // multi-topic bursts (12-20 concurrent yt-dlp subprocesses) from overflowing
 // scraper-service's 3-worker queue.
@@ -11596,7 +11669,7 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
     // browser can replay the extraction at the right weight and provenance
     // instead of forcing tier B / primary.
     state.minedVideos[videoId] = { t: Date.now(), topics: acceptedLabels, tiers: acceptedTiers, classes: acceptedClasses };
-    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
+    if (!(opts && opts.skipClusterIndex)) try { ensureTopicClusterIndex(); } catch (e) { /* keep last map; a batch replay revalidates once */ }
 
     if (!quiet && acceptedLabels.length > 0) {
         debug(`[Mining] ${videoId}: ${acceptedLabels.join(", ")}`);
@@ -13835,7 +13908,7 @@ async function fetchLikedChannelUploads() {
                 // Stamp before the call so a failing channel cannot hot-loop
                 // every pool-fill tick.
                 state.likedChannelSupplyAt[c.channelId] = Date.now();
-                const items = await withScraperSlot(1, async () => {
+                const items = await withScraperSlot(2, async () => { // 2: yields to topic fetches (1)
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 30000);
                     try {
@@ -14237,8 +14310,9 @@ async function groundNextQueuedTopics() {
         const items = [];
         for (const topic of pending) {
             // One cheap relevance search per topic — sequential, kind to yt-dlp.
+            // Priority 2: the gate check never outranks a feed fetch (1).
             try {
-                const results = await withScraperSlot(1, async () => {
+                const results = await withScraperSlot(2, async () => {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 15000);
                     try {

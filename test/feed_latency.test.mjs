@@ -2,6 +2,7 @@
 // every topic, and a cold start held every topic's videos until the slowest
 // one answered. These pin the two fixes on the real functions.
 import fs from "node:fs";
+import vm from "node:vm";
 import assert from "node:assert";
 import { boot, plain } from "./_boot.mjs";
 
@@ -383,6 +384,165 @@ console.log("Running Feed Latency Tests...\n");
   assert.strictEqual(state.smartFeedVideos.length, 2, `2 clusters -> 2 cards, got ${state.smartFeedVideos.length}`);
   assert.strictEqual(new Set(rowClusters()).size, 2, "never two same-cluster cards in the first row");
   console.log("✅ progressive first paint: 3 fast topics paint as they land, row fills to 6 distinct clusters");
+}
+
+// 9. Channel sync queues behind topic fetches: syncFeeds' /scraper/collect
+//    goes through withScraperSlot at priority 2, so with the gate full a
+//    later priority-1 topic fetch still runs first. Liked-channel uploads and
+//    grounding sit at 2 as well.
+{
+  const { get, state, ctx } = boot();
+  const order = [];
+  ctx.fetch = async (url, opts) => {
+    if (String(url).includes("/scraper/collect")) {
+      const body = JSON.parse(opts.body);
+      order.push(body.channels ? "channel:" + body.channels[0] : "topic");
+      return { ok: true, json: async () => ({ items: [] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  state.settings = { useYtdlp: true };
+  state.channels = [{ id: "UCchan", name: "Chan" }];
+  state.currentView = "settings";
+  ctx.updateStatusText = () => {};   // no status bar / grid in this harness
+  ctx.renderFeed = () => {};
+  state.ontologyGraph = null;        // graph module is not loaded here
+  const slot = get("withScraperSlot");
+  const held = [];
+  const cap = get("SCRAPER_MAX_CONCURRENT");
+  for (let i = 0; i < cap; i++) slot(1, () => new Promise(r => held.push(r)));
+  const sync = get("syncFeeds")();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(order, [], "gate full: the channel collect waits for a slot");
+  const topic = slot(1, () => ctx.fetch("/scraper/collect", { method: "POST", body: JSON.stringify({ query: "kiln" }) }));
+  held.shift()();
+  await topic;
+  held.splice(0).forEach(r => r());
+  await sync;
+  assert.deepStrictEqual(order, ["topic", "channel:UCchan"], "priority-1 topic fetch jumps the queued channel sync");
+
+  const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
+  const likedFn = src.slice(src.indexOf("async function fetchLikedChannelUploads"), src.indexOf("async function fetchLikedChannelUploads") + 4000);
+  assert.ok(/withScraperSlot\(2,/.test(likedFn), "liked-channel uploads use scraper priority 2");
+  const grounding = src.slice(src.indexOf("// One cheap relevance search per topic"), src.indexOf("// One cheap relevance search per topic") + 400);
+  assert.ok(/withScraperSlot\(2,/.test(grounding), "grounding uses scraper priority 2");
+  console.log("✅ channel sync, liked-channel uploads and grounding queue behind topic fetches (priority 2)");
+}
+
+// 10. Boot sync is deferred: DOMContentLoaded no longer fires syncFeeds()
+//     directly; scheduleBootFeedSync waits for the first full smart-feed row
+//     (or BOOT_FEED_SYNC_MAX_WAIT_MS) and syncs at once on any other view.
+//     Non-critical boot fetches run after renderFeed.
+{
+  const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
+  const bootStart = src.indexOf("// Initialize Application");
+  const bootFn = src.slice(bootStart, src.indexOf("\n});", bootStart));
+  assert.ok(!/\bsyncFeeds\(\)/.test(bootFn), "boot never calls syncFeeds() directly");
+  assert.ok(/scheduleBootFeedSync\(\)/.test(bootFn), "boot schedules the deferred sync");
+  ["fetchWeather", "fetchGoogleApiKey", "fetchWallgardenModels", "renderSearchSuggestions"].forEach(fn =>
+    assert.ok(!new RegExp(`\\b${fn}\\(`).test(bootFn), `${fn} is off the first-paint path`));
+  assert.ok(bootFn.indexOf("renderFeed()") < bootFn.indexOf("setTimeout(runDeferredBootWork"), "deferred work queued after renderFeed");
+
+  const { get, state, ctx } = boot();
+  assert.strictEqual(get("BOOT_FEED_SYNC_MAX_WAIT_MS"), 5000);
+  let syncs = 0;
+  ctx.syncFeeds = () => { syncs += 1; };
+  const tick = () => new Promise(r => setTimeout(r, get("BOOT_FEED_SYNC_POLL_MS") + 50));
+
+  state.currentView = "subscription-feed";
+  get("scheduleBootFeedSync")();
+  assert.strictEqual(syncs, 1, "another view syncs at once");
+
+  syncs = 0;
+  state.currentView = "smart-feed";
+  state.smartFeedVideos = [];
+  get("scheduleBootFeedSync")();
+  await tick();
+  assert.strictEqual(syncs, 0, "an empty feed does not start channel sync");
+  state.smartFeedVideos = Array.from({ length: get("SMART_FEED_BATCH_SIZE") }, (_, i) => ({ id: "v" + i }));
+  await tick();
+  assert.strictEqual(syncs, 1, "first full row releases the sync");
+
+  syncs = 0;
+  state.smartFeedVideos = [];
+  get("scheduleBootFeedSync")();
+  const realNow = vm.runInContext("Date.now", ctx);
+  vm.runInContext(`Date.now = (n => () => n() + ${get("BOOT_FEED_SYNC_MAX_WAIT_MS") + 1})(Date.now)`, ctx);
+  await tick();
+  ctx.__realNow = realNow;
+  vm.runInContext("Date.now = __realNow", ctx);
+  assert.strictEqual(syncs, 1, "the bound fires the sync even with no row");
+  await tick();
+  assert.strictEqual(syncs, 1, "exactly one sync per schedule");
+  console.log("✅ boot channel sync waits for the first row (bounded); non-critical boot work deferred");
+}
+
+// 11. ensureTopicClusterIndex: an unchanged node set returns the live map
+//     without touching localStorage; a topic change still rebuilds + persists.
+{
+  const { get, state, ctx } = boot();
+  state.topics = ["raku kiln reduction", "sourdough fermentation", "eurorack granular synth"]
+    .map(p => ({ phrase: p, weight: 5 }));
+  const ensure = get("ensureTopicClusterIndex");
+  const first = ensure();
+  const ls = ctx.localStorage;
+  const io = { get: 0, set: 0 };
+  const origGet = ls.getItem, origSet = ls.setItem;
+  ls.getItem = k => { if (String(k).includes("topic_clusters")) io.get += 1; return origGet(k); };
+  ls.setItem = (k, v) => { if (String(k).includes("topic_clusters")) io.set += 1; return origSet(k, v); };
+  for (let i = 0; i < 5; i++) assert.strictEqual(ensure(), first, "same live map returned");
+  assert.deepStrictEqual(io, { get: 0, set: 0 }, "no localStorage read/parse/persist on an unchanged signature");
+  state.topics.push({ phrase: "mechanical watch repair", weight: 5 });
+  const rebuilt = ensure();
+  assert.notStrictEqual(rebuilt, first, "a topic change rebuilds");
+  assert.strictEqual(rebuilt.signature, get("topicClusterSignature")());
+  assert.strictEqual(io.set, 1, "the rebuild is persisted once");
+  ls.getItem = origGet; ls.setItem = origSet;
+  console.log("✅ cluster map hot path skips localStorage; topic change still rebuilds");
+}
+
+// 12. Fresh-profile wake: a sync pull whose mined replay brings the first
+//     topics into an idle, empty Discovery feed rebuilds the cluster map ONCE,
+//     starts the preload and renders; a feed with cards (or a running preload)
+//     is left alone.
+{
+  const { get, state, ctx } = boot();
+  let builds = 0, renders = 0, fills = 0;
+  const realBuild = get("buildTopicClusterIndex");
+  ctx.buildTopicClusterIndex = () => { builds += 1; return realBuild(); };
+  ctx.renderFeed = () => { renders += 1; };
+  ctx.fillSmartFeedPreloadBuffer = () => { fills += 1; return Promise.resolve(); };
+  const mined = (phrases) => Object.fromEntries(phrases.map((p, i) => ["vid" + p.replace(/\W/g, "") + i,
+    { t: 1000 + i, topics: [p], tiers: { [p]: "A" }, classes: { [p]: "primary" } }]));
+
+  state.currentView = "smart-feed";
+  state.exploreDripAt = Date.now();   // keep the deferred daily drip out of this test
+  get("initSmartFeed")();             // fresh profile: no topics, nothing fetching
+  assert.strictEqual(state.smartFeedPreloadLoading, false);
+  builds = 0; fills = 0;
+  get("_wgApplyRemoteFields")({ mined: mined(["raku kiln reduction", "sourdough fermentation", "eurorack granular synth"]) });
+  assert.ok(state.topics.filter(t => t.weight > 0).length >= 3, "mined replay added topics");
+  assert.strictEqual(builds, 1, `mined replay rebuilds the cluster map once, got ${builds}`);
+  assert.ok(state.smartFeedTopicsQueue.length > 0, "topic queue is populated");
+  assert.strictEqual(fills, 1, "preload started on the sync pull");
+  assert.strictEqual(renders, 1, "feed rendered on the sync pull");
+
+  // Cards already on screen: never re-rendered from a pull.
+  renders = 0; fills = 0;
+  const cards = [{ id: "a" }, { id: "b" }];
+  state.smartFeedVideos = cards.slice();
+  get("_wgApplyRemoteFields")({ mined: mined(["mechanical watch repair"]) });
+  assert.strictEqual(renders, 0, "in-place feed is not re-rendered");
+  assert.strictEqual(fills, 0, "no wake once cards exist");
+  assert.deepStrictEqual(plain(state.smartFeedVideos), cards, "existing cards untouched");
+
+  // A preload already in flight is not doubled.
+  state.smartFeedVideos = [];
+  state.smartFeedPreloadLoading = true;
+  get("_wgApplyRemoteFields")({ mined: mined(["cast iron seasoning"]) });
+  assert.strictEqual(renders + fills, 0, "running preload is left to paint");
+  state.smartFeedPreloadLoading = false;
+  console.log("✅ sync pull wakes an empty fresh-profile feed; in-place feeds are untouched");
 }
 
 console.log("\nAll feed latency tests passed.");
