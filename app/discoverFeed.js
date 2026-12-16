@@ -1793,6 +1793,7 @@
 
     function render() {
         renderChrome();
+        if (activeSearchQuery) return searchDiscover(activeSearchQuery);
         return loadCategory(state.selectedCategory, state.selectedSub, {});
     }
 
