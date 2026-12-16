@@ -1384,6 +1384,11 @@ function scheduleBootFeedSync() {
 
 /** Boot work that must not delay the first paint: runs one task after renderFeed. */
 function runDeferredBootWork() {
+    // Event wiring and cross-browser sync are not needed for the first paint;
+    // bind them on the next task after renderFeed so clicks/keyboard still
+    // work before any realistic user interaction.
+    setupEventListeners();
+    startCrossBrowserSync();
     fetchWallgardenModels();
     renderSearchSuggestions();
     fetchWeather();
@@ -1399,7 +1404,6 @@ document.addEventListener("DOMContentLoaded", () => {
     // Existing profiles carry a topic pool that has been growing unbounded
     // since day one; clear the silt before anything reads from it.
     pruneTopicPool();
-    setupEventListeners();
     initSmartFeed();
     updateSubCount();
 
@@ -1413,9 +1417,8 @@ document.addEventListener("DOMContentLoaded", () => {
     // has playlists + saved-video badges from the moment the dashboard loads.
     setTimeout(broadcastAppState, 1200);
 
-    // Pull shared state from the sync service and keep it in step with other
-    // browsers (likes/saves made anywhere land here, keyed by profile).
-    startCrossBrowserSync();
+    // setupEventListeners() and startCrossBrowserSync() run inside
+    // runDeferredBootWork (above), one task after the first paint.
 
     // Auto-sync feeds on every load, but after the first Discovery row (or a
     // 5 s bound) so channel sync never competes with the cold topic fan.
@@ -4430,6 +4433,7 @@ function flushOntologyGraphSave() {
 function flushPendingSaves() {
     if (_poolSaveTimer !== null) flushSmartFeedSuggestionPoolSave();
     if (_graphSaveTimer !== null) flushOntologyGraphSave();
+    if (_mixPersistDirty) flushMixPersist();
 }
 window.addEventListener("pagehide", flushPendingSaves);
 document.addEventListener("visibilitychange", () => {
@@ -6415,6 +6419,7 @@ function markFeedEvent(videoId, kind) {
         if (shown[i].id !== videoId) continue;
         if (!shown[i][kind]) shown[i][kind] = Date.now();
         persistField("feed_mix", state.feedMix);
+        flushMixPersist();
         return true;
     }
     return false;
@@ -12747,11 +12752,31 @@ function composeHardSlate(cand, n, o) {
     // relaxation counters are the guardrail metric, both local-only.
     state.mixDeficits = deficits;
     state.mixRelaxations = mixState.relaxations;
-    try {
-        persistField("mix_deficits", deficits);
-        persistField("mix_relaxations", mixState.relaxations);
-    } catch (e) { /* storage may be unavailable in tests */ }
+    scheduleMixPersist();
     return { chosen, relaxCounts };
+}
+
+// composeHardSlate runs on every paint; its two scheduler fields are carried
+// across batches but are local-only guardrail state, so coalesce them into one
+// debounced flush instead of two synchronous JSON.stringify + setItem writes
+// per paint. State fields are still assigned synchronously before returning.
+const MIX_PERSIST_DEBOUNCE_MS = 250;
+let _mixPersistTimer = null;
+let _mixPersistDirty = false;
+function flushMixPersist() {
+    clearTimeout(_mixPersistTimer);
+    _mixPersistTimer = null;
+    if (!_mixPersistDirty) return;
+    _mixPersistDirty = false;
+    try {
+        persistField("mix_deficits", state.mixDeficits);
+        persistField("mix_relaxations", state.mixRelaxations);
+    } catch (e) { /* storage may be unavailable in tests */ }
+}
+function scheduleMixPersist() {
+    _mixPersistDirty = true;
+    if (_mixPersistTimer !== null) return;
+    _mixPersistTimer = setTimeout(flushMixPersist, MIX_PERSIST_DEBOUNCE_MS);
 }
 
 function composeSlate(pool, n, ctx) {
@@ -13026,8 +13051,8 @@ function buildMixWindow(now) {
     return out;
 }
 
-function buildMixState(now) {
-    const window = buildMixWindow(now);
+function buildMixState(now, precomputedWindow) {
+    const window = precomputedWindow || buildMixWindow(now);
     const deficits = {};
     Object.keys(state.mixDeficits || {}).forEach(k => { deficits[k] = state.mixDeficits[k]; });
     if (!state.mixRelaxations || typeof state.mixRelaxations !== "object") {
@@ -13220,6 +13245,8 @@ function buildSlateCtx() {
     // per-channel shown counts behind composeSlate's cross-slate cap.
     const channelQuality = buildChannelQuality();
     const recentChannels = buildRecentChannelCounts(now);
+    // One window scan shared by both ctx.mixWindow and ctx.mixState.
+    const mixWindow = buildMixWindow(now);
     return {
         now,
         temperature: 0.15,
@@ -13250,8 +13277,8 @@ function buildSlateCtx() {
         // carried deficits and the hard gap rules. topicMixerEnabled defaults
         // ON; setting it to false in state.settings restores the legacy slate.
         clusterOf: (t) => topicClusterOf(t),
-        mixWindow: buildMixWindow(now),
-        mixState: buildMixState(now),
+        mixWindow,
+        mixState: buildMixState(now, mixWindow),
         hardMix: topicMixerOn(),
         minGap: MIX_MIN_GAP
     };
