@@ -2234,7 +2234,7 @@ function buildSuggestionGroups() {
         .map(take).filter(Boolean)
         .sort((a, b) => weightOf(b) - weightOf(a));
 
-    const recent = (state.searchHistory || []).slice(-8).reverse()
+    const recent = (state.searchHistory || []).slice(0, 8)
         .map(take).filter(Boolean);
 
     // Rank AI topics by the weight the backend's anchoring grade gave them, so
@@ -4553,9 +4553,11 @@ window.wgFeedDiscoverSignal = function wgFeedDiscoverSignal(payload) {
         return { ok: true, kind: "search" };
     }
     const existing = findStateTopic(key) || findNearDuplicateTopic(phrase);
+    let canonicalPhrase = phrase;
     if (existing) {
         if ((existing.weight || 0) <= 0) return { ok: false, reason: "hidden" };
         mergeNearDuplicateTopic(existing, { phrase, weight, origin: "hand" });
+        canonicalPhrase = existing.phrase;
     } else {
         state.topics.push({
             phrase,
@@ -4570,7 +4572,7 @@ window.wgFeedDiscoverSignal = function wgFeedDiscoverSignal(payload) {
     saveTopics();
     invalidateScoreCache();
     schedulePushRemoteState();
-    return { ok: true, kind, phrase };
+    return { ok: true, kind, phrase: canonicalPhrase };
 };
 
 function setupNavListeners() {

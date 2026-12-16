@@ -730,24 +730,41 @@
         return emptyBox;
     }
 
-    /* True when the grid holds at least one real card (not an empty-state
-       box or a loading skeleton). */
-    function gridHasCards(grid) {
-        if (!grid) return false;
+    function countGridCards(grid) {
+        if (!grid) return 0;
         var children = grid.children && typeof grid.children.length === "number" ? grid.children : [];
+        var count = 0;
         for (var i = 0; i < children.length; i += 1) {
             var child = children[i];
             if (!child) continue;
             var className = child.className ? String(child.className) : "";
             if (className.indexOf("discover-empty") !== -1) continue;
             if (className.indexOf("discover-skeleton") !== -1) continue;
-            return true;
+            count += 1;
         }
-        return false;
+        return count;
+    }
+
+    function clearEmptyMessages(grid) {
+        if (!grid || !grid.children || typeof grid.children.length !== "number") return;
+        for (var i = grid.children.length - 1; i >= 0; i -= 1) {
+            var child = grid.children[i];
+            var cls = child && child.className ? String(child.className) : "";
+            if (cls.indexOf("discover-empty") !== -1) {
+                try { grid.removeChild(child); } catch (e) { /* already removed */ }
+            }
+        }
+    }
+
+    /* True when the grid holds at least one real card (not an empty-state
+       box or a loading skeleton). */
+    function gridHasCards(grid) {
+        return countGridCards(grid) > 0;
     }
 
     function appendVideos(grid, videos, prepend) {
         if (!grid || !Array.isArray(videos) || !videos.length) return 0;
+        clearEmptyMessages(grid);
         var page = currentDocument();
         var fragment = page && typeof page.createDocumentFragment === "function" ? page.createDocumentFragment() : null;
         var appended = 0;
@@ -1286,15 +1303,17 @@
         }
 
         var collected = [];
+        var paging = activePaging;
         return runQueryBatch(catId, initialBatch, 0, seq, grid, renderedKeys, collected).then(function (wave1) {
             if (seq !== loadSeq) return collected;
-            activePaging.retryQueue = activePaging.retryQueue.concat(wave1.failedQueries);
+            paging.retryQueue = paging.retryQueue.concat(wave1.failedQueries);
             // Auto-backfill wave 2 when wave 1 returned sparse results and more queries exist.
-            if (collected.length < MIN_INITIAL_VIDEOS && activePaging.cursor < activePaging.queries.length) {
-                var wave2Queries = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
-                activePaging.cursor += wave2Queries.length;
+            if (collected.length < MIN_INITIAL_VIDEOS && paging.cursor < paging.queries.length) {
+                var wave2Queries = paging.queries.slice(paging.cursor, paging.cursor + MAX_FETCHES_PER_SLATE);
+                paging.cursor += wave2Queries.length;
                 return runQueryBatch(catId, wave2Queries, 0, seq, grid, renderedKeys, collected).then(function (wave2) {
-                    activePaging.retryQueue = activePaging.retryQueue.concat(wave2.failedQueries);
+                    if (seq !== loadSeq) return { failedCount: 0, totalAsked: 0 };
+                    paging.retryQueue = paging.retryQueue.concat(wave2.failedQueries);
                     return { failedCount: wave1.failedCount + wave2.failedCount, totalAsked: initialBatch.length + wave2Queries.length };
                 });
             }
@@ -1303,7 +1322,7 @@
             if (seq !== loadSeq) return collected;
             clearSkeletons(grid);
             renderDetailBar(collected.length);
-            var hasUntried = activePaging.cursor < activePaging.queries.length || activePaging.retryQueue.length > 0;
+            var hasUntried = paging.cursor < paging.queries.length || paging.retryQueue.length > 0;
             if (!collected.length || !gridHasCards(grid)) {
                 showEmptyMessage(grid, summary.failedCount === summary.totalAsked
                     ? "Could not load this category. Try again in a moment."
@@ -1316,55 +1335,75 @@
         });
     }
 
+    function nextForwardBatch(paging, maxCount) {
+        if (maxCount <= 0 || !paging.queries.length) return { batch: [], offset: 0 };
+        if (paging.cursor < paging.queries.length) {
+            var fresh = paging.queries.slice(paging.cursor, paging.cursor + maxCount);
+            paging.cursor += fresh.length;
+            return { batch: fresh, offset: 0 };
+        }
+        if (paging.page === 0) {
+            paging.page = 1;
+            paging.pageCursor = 0;
+        }
+        var batch = paging.queries.slice(paging.pageCursor, paging.pageCursor + maxCount);
+        var offset = paging.page * COLLECT_LIMIT;
+        paging.pageCursor += batch.length;
+        if (paging.pageCursor >= paging.queries.length) {
+            paging.page += 1;
+            paging.pageCursor = 0;
+        }
+        return { batch: batch, offset: offset };
+    }
+
     function loadMoreVideos() {
-        if (activePaging.loadingMore || !activePaging.queries.length) return Promise.resolve([]);
-        activePaging.loadingMore = true;
+        var paging = activePaging;
+        if (paging.loadingMore || !paging.queries.length) return Promise.resolve([]);
+        paging.loadingMore = true;
         updateLoadMoreButton(true, "Loading more\u2026", true);
         var seq = loadSeq;
         var grid = elById("discover-grid");
         var catId = activeSearchQuery ? ("__search__:" + activeSearchQuery) : state.selectedCategory;
         var added = [];
-        var work;
-        if (activePaging.retryQueue.length) {
-            var toRetry = activePaging.retryQueue.splice(0, MAX_FETCHES_PER_SLATE);
-            work = runRetryBatch(catId, toRetry, seq, grid, activePaging.seenKeys, added).then(function (res) {
+        var tasks = [];
+        var retrySlots = paging.retryQueue.length
+            ? (paging.queries.length > 1 ? 1 : Math.min(MAX_FETCHES_PER_SLATE, paging.retryQueue.length))
+            : 0;
+        var forwardSlots = paging.queries.length > 1
+            ? Math.max(0, MAX_FETCHES_PER_SLATE - retrySlots)
+            : (retrySlots > 0 ? 0 : MAX_FETCHES_PER_SLATE);
+
+        if (retrySlots > 0) {
+            var toRetry = paging.retryQueue.splice(0, retrySlots);
+            tasks.push(runRetryBatch(catId, toRetry, seq, grid, paging.seenKeys, added).then(function (res) {
+                if (seq !== loadSeq) return;
                 if (res.failedEntries.length) {
-                    activePaging.retryQueue = res.failedEntries.concat(activePaging.retryQueue);
+                    paging.retryQueue = paging.retryQueue.concat(res.failedEntries);
                 }
-            });
-        } else {
-            var batch;
-            var offset = 0;
-            if (activePaging.cursor < activePaging.queries.length) {
-                batch = activePaging.queries.slice(activePaging.cursor, activePaging.cursor + MAX_FETCHES_PER_SLATE);
-                activePaging.cursor += batch.length;
-            } else {
-                if (activePaging.page === 0) {
-                    activePaging.page = 1;
-                    activePaging.pageCursor = 0;
-                }
-                batch = activePaging.queries.slice(activePaging.pageCursor, activePaging.pageCursor + MAX_FETCHES_PER_SLATE);
-                offset = activePaging.page * COLLECT_LIMIT;
-                activePaging.pageCursor += batch.length;
-                if (activePaging.pageCursor >= activePaging.queries.length) {
-                    activePaging.page += 1;
-                    activePaging.pageCursor = 0;
-                }
-            }
-            work = runQueryBatch(catId, batch, offset, seq, grid, activePaging.seenKeys, added).then(function (res) {
-                if (res.failedQueries.length) {
-                    activePaging.retryQueue = res.failedQueries.concat(activePaging.retryQueue);
-                }
-            });
+            }));
         }
-        return work.then(function () {
-            activePaging.loadingMore = false;
+        if (forwardSlots > 0) {
+            var next = nextForwardBatch(paging, forwardSlots);
+            if (next.batch.length) {
+                tasks.push(runQueryBatch(catId, next.batch, next.offset, seq, grid, paging.seenKeys, added).then(function (res) {
+                    if (seq !== loadSeq) return;
+                    if (res.failedQueries.length) {
+                        paging.retryQueue = paging.retryQueue.concat(res.failedQueries);
+                    }
+                }));
+            }
+        }
+        return Promise.all(tasks).then(function () {
+            paging.loadingMore = false;
             if (seq !== loadSeq) return added;
-            var totalVisible = grid && grid.children ? grid.children.length : added.length;
+            var totalVisible = countGridCards(grid);
             renderDetailBar(totalVisible);
-            var btnLabel = activePaging.retryQueue.length
+            if (activeSearchQuery && added.length) {
+                setStatus(totalVisible + " videos for \u201c" + activeSearchQuery + "\u201d.");
+            }
+            var btnLabel = paging.retryQueue.length && !added.length
                 ? "Retry failed queries"
-                : (added.length ? "Load more videos" : "Load more videos");
+                : (added.length ? "Load more videos" : "No new videos in this batch \u2014 try more");
             updateLoadMoreButton(true, btnLabel, false);
             return added;
         });
@@ -1522,7 +1561,9 @@
         var hasHook = Boolean(appFunction("wgFeedDiscoverSignal"));
         (Array.isArray(phrases) ? phrases : []).forEach(function (p) {
             var res = feedHomeDiscovery({ kind: kind, phrase: p, categoryLabel: categoryLabel || "", weight: 6 });
-            if (!hasHook || (res && res.ok)) accepted.push(p);
+            if (!hasHook || (res && res.ok)) {
+                accepted.push((res && typeof res.phrase === "string" && res.phrase) ? res.phrase : p);
+            }
         });
         return accepted;
     }
