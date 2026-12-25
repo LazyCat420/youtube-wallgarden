@@ -109,14 +109,14 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(wrapper.contains(ytCalls.iframes[0]), true, "first iframe is mounted inside wrapper");
   assert.strictEqual(fetches.filter(u => u.includes("/scraper/stream/")).length, 0);
 
-  // Second video reuses mounted iframe
+ // Second video reuses mounted iframe
   h.get("playVideo")({ id: "vidBBB22222", title: "Second", channelName: "Chan B", channelId: "UCB" });
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(ytCalls.created, 1, "mounted iframe reused without recreating YT.Player");
   assert.deepStrictEqual(ytCalls.loadVideoById, ["vidBBB22222"]);
   assert.strictEqual(wrapper.contains(ytCalls.iframes[0]), true, "reused iframe remains mounted");
 
-  // If wrapper is cleared (detaching iframe), next play must recreate YT.Player
+ // If wrapper is cleared (detaching iframe), next play must recreate YT.Player
   wrapper.innerHTML = "";
   assert.strictEqual(wrapper.contains(ytCalls.iframes[0]), false, "clearing wrapper detaches iframe");
   h.get("playVideo")({ id: "vidCCC33333", title: "Third", channelName: "Chan C", channelId: "UCC" });
@@ -153,7 +153,7 @@ function bootRich({ fetchImpl } = {}) {
   await new Promise(r => setTimeout(r, 10));
   assert.ok(fetches.some(u => u.includes("/scraper/stream/vidERR15000")), "error 150 falls back to stream proxy");
 
-  // Trigger HTML5 <video> playback error -> must NOT loop back to embed; must hit New Tab fallback once
+ // Trigger HTML5 <video> playback error -> must NOT loop back to embed; must hit New Tab fallback once
   const vidEl = h.doc.querySelector("video");
   assert.ok(vidEl, "stream fallback mounted <video>");
   vidEl.dispatchEvent({ type: "error" });
@@ -163,8 +163,8 @@ function bootRich({ fetchImpl } = {}) {
   console.log("✅ embed 150 -> stream fallback -> media error breaks retry loop");
 }
 
-// 3. Rapid playVideo() seq cancellation keeps fast <video> URL even when stale response resolves with valid url,
-//    and double-clicking the same loading video does NOT cancel its own request
+// 3. Rapid playVideo seq cancellation keeps fast <video> URL even when stale response resolves with valid url,
+// and double-clicking the same loading video does NOT cancel its own request
 {
   let resolveSlow;
   let slowAborted = false;
@@ -191,7 +191,7 @@ function bootRich({ fetchImpl } = {}) {
   h.get("playVideo")({ id: "vidFAST2222", title: "Fast", channelName: "C", channelId: "U2" });
   assert.strictEqual(slowAborted, true, "superseded stream fetch aborted");
   await new Promise(r => setTimeout(r, 10));
-  // Resolve stale slow response with a VALID url -> must NOT overwrite fast video
+ // Resolve stale slow response with a VALID url -> must NOT overwrite fast video
   resolveSlow({ ok: true, status: 200, json: async () => ({ url: "https://cdn.example/stale.mp4" }) });
   await new Promise(r => setTimeout(r, 10));
   const mountedVideo = h.doc.querySelector("video");
@@ -199,7 +199,7 @@ function bootRich({ fetchImpl } = {}) {
   console.log("✅ rapid playVideo() preserves fast stream URL and same-video reselect does not self-abort");
 }
 
-// 4. Sidebar Like/Subscribe do not re-invoke playVideo() or renderFeed(); addToQueue blocks active direct stream
+// 4. Sidebar Like/Subscribe do not re-invoke playVideo or renderFeed; addToQueue blocks active direct stream
 {
   const h = bootRich();
   const inlinePlayer = h.get("ensureInlinePlayer")();
@@ -216,7 +216,7 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(h.state.videoRatings["vidSIDE1234"], 5);
   assert.strictEqual(h.get("isChannelSubscribed")("UCSIDE", "Chan Side"), true);
 
-  // addToQueue rejects currently playing direct-stream video (even with window.ytPlayer = null)
+ // addToQueue rejects currently playing direct-stream video (even with window.ytPlayer = null)
   h.ctx.ytPlayer = null;
   h.get("addToQueue")(vid, false);
   assert.strictEqual(h.state.queue.length, 0, "cannot queue currently playing direct-stream video");
@@ -244,7 +244,7 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(h.get("_deferredPreloadPending"), false);
   assert.ok(h.timeouts.length > tBefore);
 
-  // Fresh cache with ready view skips syncFeeds (and schedules no boot timer)
+ // Fresh cache with ready view skips syncFeeds (and schedules no boot timer)
   h.state.currentView = "subscription-feed";
   h.state.channels = [{ id: "UC1", name: "C1" }];
   h.state.cache = { videos: {}, lastSync: Date.now() - 5 * 60e3 };
@@ -254,12 +254,12 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(h.ctx.__syncCalls || 0, 0, "fresh cache skips syncFeeds");
   assert.strictEqual(h.timeouts.length, timersBeforeFresh, "fresh cache schedules no boot sync timer");
 
-  // Stale cache control DOES call syncFeeds immediately on ready view
+ // Stale cache control DOES call syncFeeds immediately on ready view
   h.state.cache.lastSync = Date.now() - 45 * 60e3;
   h.get("scheduleBootFeedSync")();
   assert.strictEqual(h.ctx.__syncCalls, 1, "stale cache triggers syncFeeds");
 
-  // Failed syncFeeds (real function) must NOT advance lastSync
+ // Failed syncFeeds (real function) must NOT advance lastSync
   const hFail = bootRich({ fetchImpl: async () => ({ ok: false, status: 502, text: async () => "" }) });
   hFail.state.channels = [{ id: "UC_FAIL", name: "Fail Chan" }];
   hFail.state.cache = { videos: {}, lastSync: 12345 };
@@ -269,7 +269,7 @@ function bootRich({ fetchImpl } = {}) {
 }
 
 // 6. Hot-path caches: middle-entry topic weight edit, middle-entry channel ID update, ID-aware subscribe/block,
-//    replenishSmartFeed rejected-facet filter, and appendStreamedDiscoverVideo subscription dedupe
+// replenishSmartFeed rejected-facet filter, and appendStreamedDiscoverVideo subscription dedupe
 {
   const h = bootRich();
   const { get, state } = h;
@@ -283,7 +283,7 @@ function bootRich({ fetchImpl } = {}) {
   const s2 = get("getScoreAndMatches")({ title: "A middle topic deep dive" }).score;
   assert.ok(s2 < s1, "editing a middle topic's weight immediately affects getScoreAndMatches");
 
-  // Middle-entry blocked channel ID update invalidates index
+ // Middle-entry blocked channel ID update invalidates index
   state.blockedChannels = [
     { id: "UC_A", name: "A" },
     { id: "", name: "MidChan" },
@@ -294,7 +294,7 @@ function bootRich({ fetchImpl } = {}) {
   get("saveBlocked")();
   assert.strictEqual(get("isChannelBlocked")("UC_MID", "Renamed"), true, "middle-entry block ID update invalidates cache");
 
-  // ID-aware subscription prevents same-name channel from unsubscribing a different channel ID
+ // ID-aware subscription prevents same-name channel from unsubscribing a different channel ID
   state.channels = [{ id: "UC_ONE", name: "SameName" }];
   get("saveChannels")();
   assert.strictEqual(get("isChannelSubscribed")("UC_TWO", "SameName"), false, "different channel ID with same name is not subscribed");
@@ -302,7 +302,7 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(addedSub, true);
   assert.strictEqual(state.channels.length, 2, "subscribing to second same-name channel keeps first subscription");
 
-  // appendStreamedDiscoverVideo skips already displayed subscription video ID
+ // appendStreamedDiscoverVideo skips already displayed subscription video ID
   get("_displayedSearchVideoIds = new Set(['subVid1'])");
   const beforeDrops = get("_searchDrops.length");
   get("appendStreamedDiscoverVideo")({ id: "subVid1", title: "Already In Subs", channelName: "C", channelId: "UC1" }, "test");
@@ -310,7 +310,7 @@ function bootRich({ fetchImpl } = {}) {
   console.log("✅ middle-entry cache invalidation, ID-aware subscribe, and search stream dedupe");
 }
 
-// 7. pullRemoteState() sends If-None-Match, short-circuits 304, and switchProfile() resets ETag validator
+// 7. pullRemoteState sends If-None-Match, short-circuits 304, and switchProfile resets ETag validator
 {
   const sentHeaders = [];
   let callNum = 0;
@@ -337,7 +337,7 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(sentHeaders[1]["If-None-Match"], '"2026-12-25T00:00:00Z"');
   assert.strictEqual(h.getWrites(), 0, "304 performs zero localStorage writes");
 
-  // Profile switch clears ETag validator so next pull does not send outgoing profile's ETag
+ // Profile switch clears ETag validator so next pull does not send outgoing profile's ETag
   h.state.profiles = ["default", "work"];
   h.get("switchProfile")("work");
   await new Promise(r => setTimeout(r, 10));
@@ -395,12 +395,12 @@ function bootRich({ fetchImpl } = {}) {
   const selfBtnTarget = { nodeType: 1, closest: (sel) => (sel.includes(".wg-save-wrap") ? {} : null) };
   observerCb([{ target: playerTarget, addedNodes: [] }, { target: selfBtnTarget, addedNodes: [] }]);
   assert.strictEqual(scheduledWork, before, "player and extension-owned button mutations do not schedule work");
-  // Non-player mutations on /shorts with filterComments=true schedule maintenance
+ // Non-player mutations on /shorts with filterComments=true schedule maintenance
   const commentTarget = { nodeType: 1, closest: () => null };
   observerCb([{ target: commentTarget, addedNodes: [{ nodeType: 1 }] }]);
   assert.ok(scheduledWork > before, "non-player mutations on /shorts with filterComments=true schedule maintenance");
 
-  // R1-F20: FYP card without video link is NOT marked wgFypObserved until link mounts
+ // FYP card without video link is NOT marked wgFypObserved until link mounts
   const shellCard = { dataset: {}, querySelector: () => null };
   ctx.observeFypCardElements([shellCard]);
   assert.strictEqual(shellCard.dataset.wgFypObserved, undefined, "linkless card shell not prematurely marked observed");
@@ -410,11 +410,11 @@ function bootRich({ fetchImpl } = {}) {
   console.log("✅ extension unified MutationObserver skips player/self mutations, covers Shorts comments, and defers linkless FYP cards");
 }
 
-// 9. Additional Round 1 regression checks: API load failure fallback (R1-F3), late onError after close (R1-F4),
-//    markVideoWatched push (R1-F6), failed merge validator safety (R1-F7), same-name multi-ID block (R1-F11),
-//    extension rating delegation (R1-F15), and replenishSmartFeed rejected-facet gate (R1-F32)
+// 9. Additional Playback/sync regression checks: API load failure fallback , late onError after close ,
+// markVideoWatched push , failed merge validator safety , same-name multi-ID block ,
+// extension rating delegation , and replenishSmartFeed rejected-facet gate 
 {
-  // R1-F3: loadYouTubeApi script onerror clears ytApiPromise and falls back to stream proxy
+ // loadYouTubeApi script onerror clears ytApiPromise and falls back to stream proxy
   const fetches = [];
   const h = bootRich({
     fetchImpl: async (url) => {
@@ -430,7 +430,7 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(h.get("ytApiPromise"), null, "ytApiPromise cleared after load failure");
   assert.ok(fetches.some(u => u.includes("/scraper/stream/vidAPIERR01")), "API load failure falls back to direct stream");
 
-  // R1-F4: late YT.Player onError after closePlayer() does NOT open New Tab
+ // late YT.Player onError after closePlayer does NOT open New Tab
   let lateErr = null;
   const h4 = bootRich();
   h4.ctx.YT = {
@@ -444,12 +444,12 @@ function bootRich({ fetchImpl } = {}) {
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(h4.openCalls.length, 0, "late onError after closePlayer does not open New Tab");
 
-  // R1-F6: markVideoWatched schedules a debounced remote push
+ // markVideoWatched schedules a debounced remote push
   const tBeforeWatch = h4.timeouts.length;
   h4.get("markVideoWatched")("vidWATCH999");
   assert.ok(h4.timeouts.length > tBeforeWatch, "markVideoWatched schedules remote push");
 
-  // R1-F7: failed merge does NOT commit _lastRemoteSyncUpdatedAt
+ // failed merge does NOT commit _lastRemoteSyncUpdatedAt
   const h7 = bootRich({
     fetchImpl: async () => ({
       ok: true, status: 200,
@@ -460,18 +460,18 @@ function bootRich({ fetchImpl } = {}) {
   await h7.get("pullRemoteState")();
   assert.strictEqual(h7.get("_lastRemoteSyncUpdatedAt"), null, "failed merge must not commit validator");
 
-  // R1-F11: blocking two distinct channel IDs with the same name blocks both
+ // blocking two distinct channel IDs with the same name blocks both
   assert.strictEqual(h4.get("blockChannelByInfo")("UC_DUP_1", "Shared Name"), true);
   assert.strictEqual(h4.get("blockChannelByInfo")("UC_DUP_2", "Shared Name"), true, "second distinct ID with same name is also blocked");
   assert.strictEqual(h4.get("isChannelBlocked")("UC_DUP_2", "Shared Name"), true);
 
-  // R1-F15: extension DISLIKE / UNDISLIKE delegates to applyVideoRating
+ // extension DISLIKE / UNDISLIKE delegates to applyVideoRating
   h4.get("handleExtensionSyncEvent")({ action: "DISLIKE", videoId: "vidEXT01", title: "Ext", channelName: "ExtCh", channelId: "UCEXT" });
   assert.strictEqual(h4.state.videoRatings["vidEXT01"], -5);
   h4.get("handleExtensionSyncEvent")({ action: "UNDISLIKE", videoId: "vidEXT01", title: "Ext", channelName: "ExtCh", channelId: "UCEXT" });
   assert.strictEqual(h4.state.videoRatings["vidEXT01"], undefined);
 
-  // R1-F32: replenishSmartFeed drops rejected-facet candidates via isSmartFeedCardAllowed
+ // replenishSmartFeed drops rejected-facet candidates via isSmartFeedCardAllowed
   h4.state.rejectedFacets = { forbiddenfacet: { t: Date.now() } };
   h4.state.smartFeedVideos = [];
   h4.state.smartFeedSuggestionPool = [
@@ -481,8 +481,8 @@ function bootRich({ fetchImpl } = {}) {
   await h4.get("replenishSmartFeed")(2, false);
   assert.ok(!h4.state.smartFeedVideos.some(v => v.id === "vidBADFACET"), "replenishSmartFeed drops rejected-facet candidate");
 
-  // R1-F4 (reused player stale video event), R2-codex-1 (discarded <video> error), R2-codex-2 (failed API script removed),
-  // R2-codex-3 (retry after quota failure), R1-F13 (subscribe persists lastSync=0), R2-codex-4 (>120 search cap)
+ // (reused player stale video event), (discarded <video> error), (failed API script removed),
+ // (retry after quota failure), (subscribe persists lastSync=0), (>120 search cap)
   let reusedStateCb = null;
   const hR2 = bootRich({
     fetchImpl: async (url) => {
@@ -490,7 +490,7 @@ function bootRich({ fetchImpl } = {}) {
       return { ok: true, status: 200, json: async () => ({ fields: { ratings: { vidRetry: { r: 5, t: 500 } } }, updatedAt: "2026-12-25T10:00:00Z" }) };
     }
   });
-  // R2-codex-1: discarded <video> firing error after embed fallback starts does NOT open New Tab
+ // discarded <video> firing error after embed fallback starts does NOT open New Tab
   hR2.state.settings.preferDirectStream = true;
   hR2.get("playVideo")({ id: "vidSTREAM1", title: "S1", channelName: "C", channelId: "UC1" });
   await new Promise(r => setTimeout(r, 10));
@@ -517,7 +517,7 @@ function bootRich({ fetchImpl } = {}) {
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(hR2.openCalls.length, 0, "discarded native video error after embed fallback does not trigger terminal popup");
 
-  // R1-F4 & R3-F5: disable direct stream so second play truly reuses mounted YT.Player via loadVideoById
+ // disable direct stream so second play truly reuses mounted YT.Player via loadVideoById
   let reusedLoadCalls = 0;
   let reportedVid = "vidOLD_STALE";
   hR2.ctx.ytPlayer.loadVideoById = () => { reusedLoadCalls++; };
@@ -528,15 +528,15 @@ function bootRich({ fetchImpl } = {}) {
   assert.strictEqual(reusedLoadCalls, 1, "reused mounted YT.Player via loadVideoById");
   reusedStateCb({ data: 0, target: hR2.ctx.ytPlayer });
   assert.strictEqual(hR2.state.currentlyPlayingId, "vidNEW_REUSED", "stale ENDED for old video_id ignored on reused player");
-  // Positive control: ENDED for current video_id closes player
+ // Positive control: ENDED for current video_id closes player
   reportedVid = "vidNEW_REUSED";
   reusedStateCb({ data: 0, target: hR2.ctx.ytPlayer });
   assert.strictEqual(hR2.state.currentlyPlayingId, null, "current ENDED closes idle queue player");
 
-  // R2-codex-2: failed iframe_api script is removed from DOM so retry injects a new script
+ // failed iframe_api script is removed from DOM so retry injects a new script
   assert.strictEqual(h.doc.head.children.filter(c => c.tagName === "SCRIPT").length, 0, "failed iframe_api script removed from head");
 
-  // R1-F13 & R3-F1: subscribing persists lastSync=0 and fetchChannelFeedOnDemand caches into state.cache.videos
+ // subscribing persists lastSync=0 and fetchChannelFeedOnDemand caches into state.cache.videos
   hR2.state.cache = { videos: {}, lastSync: Date.now() };
   hR2.get("toggleChannelSubscription")("UC_FRESH_SUB", "Fresh Sub");
   const persistedCache = JSON.parse(hR2.storage.get("wallgarden_default_cache") || "{}");
@@ -550,7 +550,7 @@ function bootRich({ fetchImpl } = {}) {
   onDemandCalls = hR2.ctx.__odCalls || 0;
   assert.strictEqual(onDemandCalls, 0, "newly subscribed channel uses tempChannelFeeds without infinite refetch loop");
 
-  // R2-codex-3, R3-F2 & R4-F1: quota throw on liked_videos leaves rating_states unpersisted so reload+retry recovers
+ // quota throw on liked_videos leaves rating_states unpersisted so reload+retry recovers
   let failOnce = true;
   const origSetItem = hR2.ctx.localStorage.setItem;
   hR2.ctx.localStorage.setItem = (k, v) => {
@@ -563,7 +563,7 @@ function bootRich({ fetchImpl } = {}) {
   await hR2.get("pullRemoteState")();
   assert.strictEqual(hR2.state.videoRatings["vidRetry"], 5, "retry after quota recovery applies rating");
 
-  // R4-F2: late fetchChannelFeedOnDemand does NOT overwrite richer cache populated by full sync
+ // late fetchChannelFeedOnDemand does NOT overwrite richer cache populated by full sync
   const hR4 = bootRich({
     fetchImpl: async () => ({
       ok: true, status: 200,
@@ -577,7 +577,7 @@ function bootRich({ fetchImpl } = {}) {
   await hR4.get("fetchChannelFeedOnDemand")("UC_SYNCED", "Chan");
   assert.strictEqual(hR4.state.cache.videos["UC_SYNCED"].length, 2, "late on-demand response preserves completed full sync cache");
 
-  // R2-codex-4 & R3-F3: search displays up to 120 sub cards; public result matching sub #124 survives rerender
+ // search displays up to 120 sub cards; public result matching sub #124 survives rerender
   hR2.get("renderCard = () => {}");
   hR2.state.currentView = "search_craft";
   hR2.state.cache.videos = {
