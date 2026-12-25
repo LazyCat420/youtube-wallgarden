@@ -1,11 +1,7 @@
 """Tests for ETag / If-None-Match 304 Not Modified on GET /sync/{profile}."""
 
 import os
-
-os.environ.setdefault("MONGO_URI", "mongodb://localhost:27017/?serverSelectionTimeoutMS=1")
-
-from fastapi import Response  # noqa: E402
-import main as sync_main  # noqa: E402
+from fastapi import Response
 
 
 class _FakeReq:
@@ -14,6 +10,8 @@ class _FakeReq:
 
 
 def test_get_state_etag_and_304_not_modified():
+    os.environ.setdefault("MONGO_URI", "mongodb://localhost:27017/?serverSelectionTimeoutMS=1")
+    import main as sync_main
     fake_doc = {
         "updatedAt": "2026-12-25T02:00:00+00:00",
         "ratings": {"vid1": {"r": 5, "t": 100}},
