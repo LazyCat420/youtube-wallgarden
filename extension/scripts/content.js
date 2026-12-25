@@ -254,6 +254,25 @@ const WG_POPUP_CONTAINER_SELECTOR =
     'ytd-add-to-playlist-renderer, ytd-menu-service-item-renderer, ' +
     'tp-yt-paper-item, ytd-playlist-add-to-option-renderer';
 
+function wireSaveOptionNode(opt) {
+    if (opt.dataset.wallgardenPlHooked) return;
+    opt.dataset.wallgardenPlHooked = 'true';
+    opt.addEventListener('click', () => {
+        setTimeout(() => {
+            const checkbox = opt.querySelector('tp-yt-paper-checkbox, #checkbox');
+            const checked = checkbox && (checkbox.hasAttribute('checked') || checkbox.getAttribute('aria-checked') === 'true');
+            const label = (opt.querySelector('#label')?.textContent || '').trim();
+            const ctx = pendingSaveContext || getActionContext();
+            if (!ctx) return;
+            if (label.toLowerCase() === 'watch later') {
+                sendSyncEvent(checked ? 'WATCHLIST_ADD' : 'WATCHLIST_REMOVE', ctx);
+            } else if (checked) {
+                sendSyncEvent('PLAYLIST_SAVE', { ...ctx, playlistName: label });
+            }
+        }, 150);
+    });
+}
+
 function wirePopupMenuNode(node) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
     const isPopupRelated = (node.matches && node.matches(WG_POPUP_CONTAINER_SELECTOR)) ||
@@ -265,62 +284,22 @@ function wirePopupMenuNode(node) {
         : (node.querySelectorAll ? node.querySelectorAll('ytd-menu-service-item-renderer, tp-yt-paper-item') : []);
     menuItems.forEach(item => {
         const text = item.textContent.trim().toLowerCase();
-        if (text.includes('not interested') || text.includes("don't recommend")) {
-            if (!item.dataset.wallgardenHooked) {
-                item.dataset.wallgardenHooked = 'true';
-                item.addEventListener('click', () => {
-                    handleRejection(text, lastMenuTarget);
-                });
-            }
-        } else if (text.includes('watch later')) {
-            if (!item.dataset.wallgardenSyncHooked) {
-                item.dataset.wallgardenSyncHooked = 'true';
-                item.addEventListener('click', () => {
-                    const ctx = getActionContext();
-                    wgLog("[Wallgarden Sync] WATCHLIST_ADD via menu item:", ctx);
-                    if (ctx) sendSyncEvent('WATCHLIST_ADD', ctx);
-                });
-            }
-        } else if (text.includes('save to playlist') || text.includes('save to queue')) {
-            if (!item.dataset.wallgardenSyncHooked) {
-                item.dataset.wallgardenSyncHooked = 'true';
-                item.addEventListener('click', () => {
-                    pendingSaveContext = getActionContext();
-                    wgLog("[Wallgarden Sync] Save dialog opening for:", pendingSaveContext);
-                });
-            }
+        if ((text.includes('not interested') || text.includes("don't recommend")) && !item.dataset.wallgardenHooked) {
+            item.dataset.wallgardenHooked = 'true';
+            item.addEventListener('click', () => handleRejection(text, lastMenuTarget));
+        } else if (text.includes('watch later') && !item.dataset.wallgardenSyncHooked) {
+            item.dataset.wallgardenSyncHooked = 'true';
+            item.addEventListener('click', () => { const ctx = getActionContext(); if (ctx) sendSyncEvent('WATCHLIST_ADD', ctx); });
+        } else if ((text.includes('save to playlist') || text.includes('save to queue')) && !item.dataset.wallgardenSyncHooked) {
+            item.dataset.wallgardenSyncHooked = 'true';
+            item.addEventListener('click', () => { pendingSaveContext = getActionContext(); });
         }
     });
 
     const saveOptions = node.matches && node.matches('ytd-playlist-add-to-option-renderer')
         ? [node]
         : (node.querySelectorAll ? node.querySelectorAll('ytd-playlist-add-to-option-renderer') : []);
-    saveOptions.forEach(opt => {
-        if (opt.dataset.wallgardenPlHooked) return;
-        opt.dataset.wallgardenPlHooked = 'true';
-        opt.addEventListener('click', () => {
-            setTimeout(() => {
-                const checkbox = opt.querySelector('tp-yt-paper-checkbox, #checkbox');
-                const checked = checkbox && (
-                    checkbox.hasAttribute('checked') ||
-                    checkbox.getAttribute('aria-checked') === 'true'
-                );
-                const label = (opt.querySelector('#label')?.textContent || '').trim();
-                const ctx = pendingSaveContext || getActionContext();
-                if (!ctx) {
-                    console.warn("[Wallgarden Sync] Save dialog toggle but no video context");
-                    return;
-                }
-                if (label.toLowerCase() === 'watch later') {
-                    wgLog(`[Wallgarden Sync] Watch Later ${checked ? 'ADD' : 'REMOVE'}:`, ctx);
-                    sendSyncEvent(checked ? 'WATCHLIST_ADD' : 'WATCHLIST_REMOVE', ctx);
-                } else if (checked) {
-                    wgLog(`[Wallgarden Sync] PLAYLIST_SAVE to "${label}":`, ctx);
-                    sendSyncEvent('PLAYLIST_SAVE', { ...ctx, playlistName: label });
-                }
-            }, 150);
-        });
-    });
+    saveOptions.forEach(wireSaveOptionNode);
 }
 
 // Track the video card that triggered the 3-dot menu so we can extract its data
@@ -1469,6 +1448,26 @@ function resetCommentFilterState() {
 // ============================================================
 //  Unified MutationObserver — Heuristics + Blocklist + Menus + Watch Page
 // ============================================================
+function collectMatchingElements(node, selector, out) {
+    if (node.matches && node.matches(selector)) out.push(node);
+    else if (node.querySelectorAll) node.querySelectorAll(selector).forEach(el => out.push(el));
+}
+
+function processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shelfSelectors) {
+    const newVideoNodes = [], newFypNodes = [], newShelfNodes = [];
+    for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!node.isConnected) continue;
+        wirePopupMenuNode(node);
+        collectMatchingElements(node, videoSelectors, newVideoNodes);
+        collectMatchingElements(node, fypCardSelectors, newFypNodes);
+        collectMatchingElements(node, shelfSelectors, newShelfNodes);
+    }
+    if (newVideoNodes.length > 0) processVideos(newVideoNodes);
+    if (newShelfNodes.length > 0) processShelves(newShelfNodes);
+    if (newFypNodes.length > 0 && typeof observeFypCardElements === 'function') observeFypCardElements(newFypNodes);
+}
+
 let _unifiedObserverStarted = false;
 function startObserver() {
     if (_unifiedObserverStarted) return;
@@ -1476,23 +1475,19 @@ function startObserver() {
     const videoSelectors = 'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer';
     const fypCardSelectors = 'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, yt-lockup-view-model';
     const shelfSelectors = 'ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-rich-section-renderer';
-
-    let pendingAddedNodes = [];
-    let rafId = null;
-    let watchMaintTimer = null;
+    let pendingAddedNodes = [], rafId = null, watchMaintTimer = null;
 
     const runWatchPageMaintenance = () => {
         watchMaintTimer = null;
-        if (location.pathname.startsWith('/watch')) {
-            const missingBar = COLLAPSIBLE_PANELS.some(p => {
-                const host = document.querySelector(p.hostSelector);
-                return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
-            });
-            if (missingBar) injectCollapseBars();
-            if (settings.filterComments) filterComments();
-            ensureWatchPageButton();
-            if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
-        }
+        if (!location.pathname.startsWith('/watch')) return;
+        const missingBar = COLLAPSIBLE_PANELS.some(p => {
+            const host = document.querySelector(p.hostSelector);
+            return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
+        });
+        if (missingBar) injectCollapseBars();
+        if (settings.filterComments) filterComments();
+        ensureWatchPageButton();
+        if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
     };
 
     const observer = new MutationObserver((mutations) => {
@@ -1501,87 +1496,35 @@ function startObserver() {
             const mutation = mutations[i];
             if (isIgnoredPlayerMutation(mutation.target)) continue;
             sawNonPlayerMutation = true;
-            const added = mutation.addedNodes;
-            for (let j = 0; j < added.length; j++) {
-                const node = added[j];
-                if (node && node.nodeType === Node.ELEMENT_NODE) {
-                    pendingAddedNodes.push(node);
-                }
+            for (let j = 0; j < mutation.addedNodes.length; j++) {
+                const node = mutation.addedNodes[j];
+                if (node && node.nodeType === Node.ELEMENT_NODE) pendingAddedNodes.push(node);
             }
         }
-
         if (!sawNonPlayerMutation) return;
-
         if (!rafId && pendingAddedNodes.length > 0) {
             rafId = requestAnimationFrame(() => {
                 const nodes = pendingAddedNodes;
                 pendingAddedNodes = [];
                 rafId = null;
-
-                const newVideoNodes = [];
-                const newFypNodes = [];
-                const newShelfNodes = [];
-
-                for (let i = 0; i < nodes.length; i++) {
-                    const node = nodes[i];
-                    if (!node.isConnected) continue;
-
-                    wirePopupMenuNode(node);
-
-                    if (node.matches && node.matches(videoSelectors)) {
-                        newVideoNodes.push(node);
-                    } else if (node.querySelectorAll) {
-                        node.querySelectorAll(videoSelectors).forEach(v => newVideoNodes.push(v));
-                    }
-
-                    if (node.matches && node.matches(fypCardSelectors)) {
-                        newFypNodes.push(node);
-                    } else if (node.querySelectorAll) {
-                        node.querySelectorAll(fypCardSelectors).forEach(v => newFypNodes.push(v));
-                    }
-
-                    if (node.matches && node.matches(shelfSelectors)) {
-                        newShelfNodes.push(node);
-                    } else if (node.querySelectorAll) {
-                        node.querySelectorAll(shelfSelectors).forEach(s => newShelfNodes.push(s));
-                    }
-                }
-
-                if (newVideoNodes.length > 0) processVideos(newVideoNodes);
-                if (newShelfNodes.length > 0) processShelves(newShelfNodes);
-                if (newFypNodes.length > 0 && typeof observeFypCardElements === 'function') {
-                    observeFypCardElements(newFypNodes);
-                }
+                processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shelfSelectors);
             });
         }
-
         if (!watchMaintTimer && location.pathname.startsWith('/watch')) {
             watchMaintTimer = setTimeout(runWatchPageMaintenance, 300);
         }
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
-
-    // Initial scan
     processVideos(document.querySelectorAll(videoSelectors));
     processShelves(document.querySelectorAll(shelfSelectors));
-    if (location.pathname.startsWith('/watch')) {
-        runWatchPageMaintenance();
-    }
+    if (location.pathname.startsWith('/watch')) runWatchPageMaintenance();
 
-    // Periodic rescan ONLY on homepage for lazy-loaded yt-lockup-view-model cards
     setInterval(() => {
         if (location.pathname !== '/') return;
-        const cards = document.querySelectorAll(videoSelectors);
-        const unprocessed = [];
-        cards.forEach(card => {
-            if (!evaluatedVideos.has(card) && card.style.display !== 'none') {
-                unprocessed.push(card);
-            }
-        });
-        if (unprocessed.length > 0) {
-            processVideos(unprocessed);
-        }
+        const unprocessed = Array.from(document.querySelectorAll(videoSelectors))
+            .filter(card => !evaluatedVideos.has(card) && card.style.display !== 'none');
+        if (unprocessed.length > 0) processVideos(unprocessed);
     }, 5000);
 }
 
