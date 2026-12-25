@@ -4137,9 +4137,9 @@ function _wgApplyRemoteRatings(ratings) {
     });
     if (ratingStatesMutated) {
         try {
-            persistField("rating_states", nextStates);
             state.ratingStates = nextStates;
             _wgRebuildFromRatingStates(changed);
+            persistField("rating_states", nextStates);
         } catch (err) {
             state.ratingStates = prevStates;
             throw err;
@@ -4240,7 +4240,7 @@ function _wgApplyRemoteSimpleFields(fields) {
         const prevQueue = state.queueStates || {};
         const nextQueue = { ...prevQueue };
         if (_wgMergeLwwInto(nextQueue, fields.queue)) {
-            try { persistField("queue_states", nextQueue); state.queueStates = nextQueue; _wgRebuildQueue(); }
+            try { state.queueStates = nextQueue; _wgRebuildQueue(); persistField("queue_states", nextQueue); }
             catch (err) { state.queueStates = prevQueue; throw err; }
         }
     }
@@ -7086,8 +7086,10 @@ async function fetchChannelFeedOnDemand(channelId, channelName) {
         if (isChannelSubscribed(channelId, feedTitle)) {
             if (!state.cache) state.cache = { videos: {}, lastSync: 0 };
             if (!state.cache.videos) state.cache.videos = {};
-            state.cache.videos[channelId] = videos;
-            saveCache();
+            if (!state.cache.videos[channelId] || state.cache.videos[channelId].length === 0) {
+                state.cache.videos[channelId] = videos;
+                saveCache();
+            }
         }
 
         navigateToChannel(channelId, feedTitle);

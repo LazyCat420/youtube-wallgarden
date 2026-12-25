@@ -550,17 +550,32 @@ function bootRich({ fetchImpl } = {}) {
   onDemandCalls = hR2.ctx.__odCalls || 0;
   assert.strictEqual(onDemandCalls, 0, "newly subscribed channel uses tempChannelFeeds without infinite refetch loop");
 
-  // R2-codex-3 & R3-F2: storage quota throw during derived video_ratings write rolls back ratingStates so retry recovers
+  // R2-codex-3, R3-F2 & R4-F1: quota throw on liked_videos leaves rating_states unpersisted so reload+retry recovers
   let failOnce = true;
   const origSetItem = hR2.ctx.localStorage.setItem;
   hR2.ctx.localStorage.setItem = (k, v) => {
-    if (failOnce && k.includes("video_ratings")) { failOnce = false; throw new Error("QuotaExceededError"); }
+    if (failOnce && k.includes("liked_videos")) { failOnce = false; throw new Error("QuotaExceededError"); }
     return origSetItem(k, v);
   };
   await hR2.get("pullRemoteState")();
   assert.strictEqual(hR2.state.ratingStates["vidRetry"], undefined, "failed derived write rolls back ratingStates");
+  assert.strictEqual(hR2.storage.get("wallgarden_default_rating_states"), undefined, "rating_states not persisted before derived writes succeed");
   await hR2.get("pullRemoteState")();
   assert.strictEqual(hR2.state.videoRatings["vidRetry"], 5, "retry after quota recovery applies rating");
+
+  // R4-F2: late fetchChannelFeedOnDemand does NOT overwrite richer cache populated by full sync
+  const hR4 = bootRich({
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      text: async () => "<feed><title>Chan</title><entry><id>yt:video:rss1</id><title>RSS</title></entry></feed>"
+    })
+  });
+  hR4.state.channels = [{ id: "UC_SYNCED", name: "Chan" }];
+  hR4.get("saveChannels")();
+  hR4.state.cache = { videos: { UC_SYNCED: [{ id: "full1", title: "Full 1" }, { id: "full2", title: "Full 2" }] }, lastSync: Date.now() };
+  hR4.get("navigateToChannel = () => {}");
+  await hR4.get("fetchChannelFeedOnDemand")("UC_SYNCED", "Chan");
+  assert.strictEqual(hR4.state.cache.videos["UC_SYNCED"].length, 2, "late on-demand response preserves completed full sync cache");
 
   // R2-codex-4 & R3-F3: search displays up to 120 sub cards; public result matching sub #124 survives rerender
   hR2.get("renderCard = () => {}");
