@@ -1209,13 +1209,13 @@
         return fresh;
     }
 
-    /* Fetch one batch of queries and append unseen in-range videos to the grid. */
-    function runQueryBatch(catId, queries, offset, seq, grid, seenKeys, collected) {
+    /* Shared runner for initial, load-more, and retry query batches. */
+    function executeQueryEntries(catId, entries, seq, grid, seenKeys, collected, clearSkeletonOnFirst) {
         var failedCount = 0;
-        var failedQueries = [];
-        var skeletonVisible = skeletonNodes.length > 0;
-        var fetches = queries.map(function (query) {
-            var body = buildCollectBody(query, activeRange, offset);
+        var failedEntries = [];
+        var skeletonVisible = !!clearSkeletonOnFirst && skeletonNodes.length > 0;
+        var fetches = entries.map(function (entry) {
+            var body = buildCollectBody(entry.query, activeRange, entry.offset);
             return fetchVideosForQuery(body).then(function (videos) {
                 if (seq !== loadSeq) return [];
                 if (skeletonVisible) {
@@ -1229,34 +1229,23 @@
                 return fresh;
             }).catch(function () {
                 failedCount += 1;
-                failedQueries.push({ query: query, offset: offset });
-                return [];
-            });
-        });
-        return Promise.all(fetches).then(function () {
-            return { failedCount: failedCount, failedQueries: failedQueries };
-        });
-    }
-
-    function runRetryBatch(catId, entries, seq, grid, seenKeys, collected) {
-        var failedEntries = [];
-        var fetches = entries.map(function (entry) {
-            var body = buildCollectBody(entry.query, activeRange, entry.offset);
-            return fetchVideosForQuery(body).then(function (videos) {
-                if (seq !== loadSeq) return [];
-                var fresh = takeUnseenInRange(videos, seenKeys);
-                if (fresh.length && grid) appendVideos(grid, fresh, false);
-                fresh.forEach(function (video) { collected.push(video); });
-                mergeIntoSlate(state, catId, videos || []);
-                return fresh;
-            }).catch(function () {
                 failedEntries.push(entry);
                 return [];
             });
         });
         return Promise.all(fetches).then(function () {
-            return { failedEntries: failedEntries };
+            return { failedCount: failedCount, failedQueries: failedEntries, failedEntries: failedEntries };
         });
+    }
+
+    /* Fetch one batch of queries and append unseen in-range videos to the grid. */
+    function runQueryBatch(catId, queries, offset, seq, grid, seenKeys, collected) {
+        var entries = queries.map(function (query) { return { query: query, offset: offset }; });
+        return executeQueryEntries(catId, entries, seq, grid, seenKeys, collected, true);
+    }
+
+    function runRetryBatch(catId, entries, seq, grid, seenKeys, collected) {
+        return executeQueryEntries(catId, entries, seq, grid, seenKeys, collected, false);
     }
 
     /* Fetch one category slate: initial wave of up to 3 parallel queries,

@@ -1848,36 +1848,52 @@ function sendSyncEvent(action, data = {}) {
     }
 }
 
+function scrapeWatchMusicCredits() {
+    const attributeRows = document.querySelectorAll(
+        'ytd-structured-description-content-renderer yt-video-attribute-view-model'
+    );
+    const musicCard = document.querySelector('ytd-music-card-shelf-renderer');
+    if (!attributeRows.length && !musicCard) return null;
+    const credits = { song: '', artist: '', album: '' };
+    const labels = ['song', 'artist', 'album'];
+    attributeRows.forEach(row => {
+        const parts = Array.from(row.querySelectorAll('yt-formatted-string, a, span'))
+            .map(el => (el.textContent || '').trim())
+            .filter(Boolean);
+        const labelIdx = parts.findIndex(p => labels.includes(p.toLowerCase()));
+        if (labelIdx === -1) return;
+        const value = parts.slice(labelIdx + 1).find(p => !labels.includes(p.toLowerCase())) || '';
+        if (value) credits[parts[labelIdx].toLowerCase()] = value;
+    });
+    if (musicCard) {
+        if (!credits.song) credits.song = (musicCard.querySelector('#title, .title')?.textContent || '').trim();
+        if (!credits.artist) credits.artist = (musicCard.querySelector('#subtitle, .subtitle, #byline')?.textContent || '').trim();
+    }
+    return (credits.song || credits.artist || credits.album) ? credits : null;
+}
+
 function scrapeVideoMetadata() {
-    // Which YouTube surface we're on decides both the fallback selectors and
-    // how the server classifies the video as music (ytm = definite music).
     const host = window.location.hostname || '';
     const surface = host.includes('music.youtube.com') ? 'ytm' : (window.location.pathname.startsWith('/shorts/') ? 'shorts' : 'watch');
 
-    let title = '';
     const titleEl = document.querySelector(
         'ytd-watch-metadata h1 yt-formatted-string, ' +
         'h1.ytd-watch-metadata yt-formatted-string, ' +
         'ytd-video-primary-info-renderer h1 yt-formatted-string, ' +
         'h1.title yt-formatted-string'
     );
-    if (titleEl) {
-        title = titleEl.textContent.trim();
-    }
+    let title = titleEl ? titleEl.textContent.trim() : '';
     if (!title && surface === 'ytm') {
         title = document.querySelector('ytmusic-player-bar yt-formatted-string.title')?.textContent?.trim() || '';
     }
-    if (!title) {
-        title = document.title.replace(/\s*-\s*YouTube$/, '').trim();
-    }
+    if (!title) title = document.title.replace(/\s*-\s*YouTube$/, '').trim();
 
     let channelName = '';
     let channelId = '';
     const channelEl = document.querySelector(
         'ytd-watch-metadata #channel-name a, ' +
         'ytd-video-owner-renderer #channel-name a, ' +
-        'ytd-channel-name a, ' +
-        '#owner-name a'
+        'ytd-channel-name a, #owner-name a'
     );
     if (channelEl) {
         channelName = channelEl.textContent.trim();
@@ -1887,53 +1903,18 @@ function scrapeVideoMetadata() {
         channelName = document.querySelector('ytmusic-player-bar .byline a')?.textContent?.trim() || '';
     }
 
-    // Extract duration if available
-    let duration = 0;
     const progressEl = document.querySelector('.ytp-time-duration');
-    if (progressEl) {
-        duration = parseDurationText(progressEl.textContent);
-    }
+    const duration = progressEl ? parseDurationText(progressEl.textContent) : 0;
 
-    // Extract view count if available
     let viewCount = 0;
     const viewsEl = document.querySelector('ytd-watch-metadata #info-container span, ytd-video-primary-info-renderer #info-text span');
     if (viewsEl) {
         const match = viewsEl.textContent.replace(/,/g, '').match(/(\d+)\s*views/);
-        if (match) {
-            viewCount = parseInt(match[1], 10);
-        }
+        if (match) viewCount = parseInt(match[1], 10);
     }
 
-    // YouTube's auto-generated artist channels are suffixed " - Topic", and the
-    // description of a licensed upload starts with "Provided to YouTube by".
     const descText = document.querySelector('#description-inline-expander, ytd-text-inline-expander')?.textContent || '';
     const isTopicChannel = / - Topic$/i.test(channelName) || /Provided to YouTube by/i.test(descText);
-
-    // The music attribution card lists Song / Artist / Album for licensed music.
-    let musicCredits = null;
-    const attributeRows = document.querySelectorAll(
-        'ytd-structured-description-content-renderer yt-video-attribute-view-model'
-    );
-    const musicCard = document.querySelector('ytd-music-card-shelf-renderer');
-    if (attributeRows.length || musicCard) {
-        const credits = { song: '', artist: '', album: '' };
-        const labels = ['song', 'artist', 'album'];
-        attributeRows.forEach(row => {
-            const parts = Array.from(row.querySelectorAll('yt-formatted-string, a, span'))
-                .map(el => (el.textContent || '').trim())
-                .filter(Boolean);
-            const labelIdx = parts.findIndex(p => labels.includes(p.toLowerCase()));
-            if (labelIdx === -1) return;
-            const value = parts.slice(labelIdx + 1).find(p => !labels.includes(p.toLowerCase())) || '';
-            if (!value) return;
-            credits[labels[parts[labelIdx].toLowerCase()]] = value;
-        });
-        if (musicCard) {
-            if (!credits.song) credits.song = (musicCard.querySelector('#title, .title')?.textContent || '').trim();
-            if (!credits.artist) credits.artist = (musicCard.querySelector('#subtitle, .subtitle, #byline')?.textContent || '').trim();
-        }
-        if (credits.song || credits.artist || credits.album) musicCredits = credits;
-    }
 
     return {
         id: getVideoIdFromUrl() || '',
@@ -1944,7 +1925,7 @@ function scrapeVideoMetadata() {
         viewCount,
         surface,
         isTopicChannel,
-        musicCredits
+        musicCredits: scrapeWatchMusicCredits()
     };
 }
 
@@ -2034,10 +2015,102 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 let _refreshVideoWatchTracker = null;
 
-function startSyncObservers() {
-    // 1. Watch Progress (Video Element) — attached on navigation + unified observer
+function detectWatchLikeDislike(target) {
+    if (target.closest('like-button-view-model')) return 'like';
+    if (target.closest('dislike-button-view-model')) return 'dislike';
+
+    const ariaBtn = target.closest('button[aria-label], yt-icon-button[aria-label]');
+    if (ariaBtn) {
+        const aria = (ariaBtn.getAttribute('aria-label') || '').toLowerCase();
+        if (aria.includes('dislike this video')) return 'dislike';
+        if (aria.includes('like this video')) return 'like';
+    }
+
+    const segmented = target.closest('segmented-like-dislike-button-view-model, ytd-segmented-like-dislike-button-renderer');
+    if (segmented) {
+        const btnViewModels = Array.from(segmented.querySelectorAll('yt-button-view-model'));
+        const targetVM = target.closest('yt-button-view-model');
+        if (btnViewModels.length >= 2 && targetVM) {
+            if (targetVM === btnViewModels[0]) return 'like';
+            if (targetVM === btnViewModels[1]) return 'dislike';
+        }
+    }
+
+    if ((window.location.hostname || '').includes('music.youtube.com')) {
+        const ytmBtn = target.closest(
+            'ytmusic-like-button-renderer #button-shape-like button, ' +
+            'ytmusic-like-button-renderer button[aria-label*="like" i]'
+        );
+        if (ytmBtn) {
+            const aria = (ytmBtn.getAttribute('aria-label') || '').toLowerCase();
+            return (aria.includes('dislike') || target.closest('ytmusic-like-button-renderer #button-shape-dislike')) ? 'dislike' : 'like';
+        }
+    }
+    return null;
+}
+
+function handleWatchLikeDislikeClick(target, kind) {
+    const isLike = kind === 'like';
+    const vmSelector = isLike ? 'like-button-view-model' : 'dislike-button-view-model';
+    const clickedVM = target.closest(vmSelector);
+    const clickedBtn = target.closest('button');
+    setTimeout(() => {
+        const btn = (clickedVM && clickedVM.isConnected && clickedVM.querySelector('button'))
+            || (clickedBtn && clickedBtn.isConnected && clickedBtn)
+            || document.querySelector(`ytd-watch-metadata ${vmSelector} button, ${vmSelector} button`);
+        const isSelected = btn
+            ? (btn.getAttribute('aria-pressed') === 'true' || btn.classList.contains('yt-spec-button-shape-next--selected'))
+            : true;
+        const action = isLike ? (isSelected ? 'LIKE' : 'UNLIKE') : (isSelected ? 'DISLIKE' : 'UNDISLIKE');
+        wgLog(`[Wallgarden Sync] ${action}`);
+        sendSyncEvent(action, scrapeVideoMetadata());
+    }, 250);
+}
+
+function startWatchClickObserver() {
+    const isSubscribeElement = (el) => {
+        if (!el || !el.tagName) return false;
+        const tag = el.tagName.toLowerCase();
+        return tag === 'yt-subscribe-button-view-model' || tag === 'ytd-subscribe-button-renderer';
+    };
+    const isPlaylistSaveElement = (el) => {
+        if (!el || !el.tagName) return false;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'ytd-menu-service-item-renderer' && el.querySelector && el.querySelector('yt-icon.ytd-playlist-add-icon')) return true;
+        if (tag === 'yt-button-view-model') {
+            const pathEl = el.querySelector('svg path');
+            if (pathEl && (pathEl.getAttribute('d') || '').includes('M14,10H2v2h12V10z')) return true;
+        }
+        return false;
+    };
+
+    document.addEventListener('click', (e) => {
+        if (e.target.closest('.wg-block-menu-item')) return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (WG_DEBUG) {
+            wgLog("[Wallgarden Sync] Clicked path:", path.map(el => el.tagName ? el.tagName.toLowerCase() : '').filter(Boolean));
+        }
+        const likeKind = detectWatchLikeDislike(e.target);
+        if (likeKind) {
+            handleWatchLikeDislikeClick(e.target, likeKind);
+            return;
+        }
+        const hasSub = path.some(isSubscribeElement) || !!e.target.closest('yt-subscribe-button-view-model button, ytd-subscribe-button-renderer button');
+        if (hasSub) {
+            wgLog("[Wallgarden Sync] SUBSCRIBE clicked");
+            sendSyncEvent('SUBSCRIBE', scrapeVideoMetadata());
+            return;
+        }
+        const hasPlaylist = path.some(isPlaylistSaveElement) || !!e.target.closest('ytd-menu-popup-renderer ytd-menu-service-item-renderer:has(yt-icon.ytd-playlist-add-icon)');
+        if (hasPlaylist) {
+            pendingSaveContext = getActionContext(!!e.target.closest('ytd-watch-metadata'));
+            wgLog("[Wallgarden Sync] Save dialog opening for:", pendingSaveContext);
+        }
+    }, true);
+}
+
+function startVideoWatchTracker() {
     let trackedVideoEl = null;
-    let trackedVideoId = '';
     let watchedListeners = null;
     let watchedSynced = false;
 
@@ -2062,22 +2135,19 @@ function startSyncObservers() {
         if (!videoEl) {
             detachTrackedVideo();
             trackedVideoEl = null;
-            trackedVideoId = '';
             watchedSynced = false;
             return;
         }
         if (videoEl === trackedVideoEl) return;
         detachTrackedVideo();
         trackedVideoEl = videoEl;
-        trackedVideoId = currentVideoId;
         watchedSynced = false;
 
         let observedVideoId = currentVideoId;
-        const listeners = {
+        watchedListeners = {
             ended: () => markWatched(videoEl, observedVideoId),
             timeupdate: () => {
-                if (!watchedSynced && videoEl.duration > 0 &&
-                    videoEl.currentTime / videoEl.duration > 0.9) {
+                if (!watchedSynced && videoEl.duration > 0 && videoEl.currentTime / videoEl.duration > 0.9) {
                     markWatched(videoEl, observedVideoId);
                 }
             },
@@ -2085,160 +2155,24 @@ function startSyncObservers() {
                 if (videoEl !== trackedVideoEl) return;
                 watchedSynced = false;
                 const latestVideoId = getVideoIdFromUrl() || '';
-                if (latestVideoId) {
-                    observedVideoId = latestVideoId;
-                    trackedVideoId = latestVideoId;
-                }
+                if (latestVideoId) observedVideoId = latestVideoId;
             }
         };
-        watchedListeners = listeners;
-        videoEl.addEventListener('ended', listeners.ended);
-        videoEl.addEventListener('timeupdate', listeners.timeupdate);
-        videoEl.addEventListener('loadeddata', listeners.loadeddata);
+        videoEl.addEventListener('ended', watchedListeners.ended);
+        videoEl.addEventListener('timeupdate', watchedListeners.timeupdate);
+        videoEl.addEventListener('loadeddata', watchedListeners.loadeddata);
     };
     _refreshVideoWatchTracker = refreshVideoWatchTracker;
     refreshVideoWatchTracker();
     // Lightweight fallback check (early-returns in O(1) when element is unchanged)
     // alongside yt-navigate-finish and unified observer hooks.
     setInterval(refreshVideoWatchTracker, 5000);
+}
 
-    // 2. DOM Observers for Clicks (Likes, Subscriptions, Playlists)
-    document.addEventListener('click', (e) => {
-        if (e.target.closest('.wg-block-menu-item')) return; // Never intercept our own items
-
-        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-        if (WG_DEBUG) {
-            const pathTagNames = path.map(el => el.tagName ? el.tagName.toLowerCase() : '').filter(Boolean);
-            wgLog("[Wallgarden Sync] Clicked path:", pathTagNames);
-        }
-
-        // Like/Dislike detection — layered from most to least specific.
-        let hasLike = false;
-        let hasDislike = false;
-
-        // Path 1: Modern YouTube wraps each button in a dedicated view-model
-        // element (inside segmented-like-dislike-button-view-model on watch
-        // pages, standalone on Shorts). Most reliable signal.
-        const likeVM = e.target.closest('like-button-view-model');
-        const dislikeVM = e.target.closest('dislike-button-view-model');
-        if (likeVM) hasLike = true;
-        else if (dislikeVM) hasDislike = true;
-
-        // Path 2: aria-label on the clicked button. Note "Dislike this video"
-        // contains "like this video", so dislike must be checked first.
-        if (!hasLike && !hasDislike) {
-            const ariaBtn = e.target.closest('button[aria-label], yt-icon-button[aria-label]');
-            if (ariaBtn) {
-                const aria = (ariaBtn.getAttribute('aria-label') || '').toLowerCase();
-                if (aria.includes('dislike this video')) hasDislike = true;
-                else if (aria.includes('like this video')) hasLike = true;
-            }
-        }
-
-        // Path 3: positional fallback inside the segmented container
-        // (first yt-button-view-model = Like, second = Dislike)
-        if (!hasLike && !hasDislike) {
-            const segmentedContainer = e.target.closest(
-                'segmented-like-dislike-button-view-model, ytd-segmented-like-dislike-button-renderer'
-            );
-            if (segmentedContainer) {
-                const btnViewModels = Array.from(segmentedContainer.querySelectorAll('yt-button-view-model'));
-                const targetVM = e.target.closest('yt-button-view-model');
-                if (btnViewModels.length >= 2 && targetVM) {
-                    if (targetVM === btnViewModels[0]) hasLike = true;
-                    else if (targetVM === btnViewModels[1]) hasDislike = true;
-                }
-            }
-        }
-
-        // Path 4: YouTube Music renders its own like button renderer instead of
-        // the view-model wrappers, so none of the paths above match there.
-        if (!hasLike && !hasDislike && (window.location.hostname || '').includes('music.youtube.com')) {
-            const ytmBtn = e.target.closest(
-                'ytmusic-like-button-renderer #button-shape-like button, ' +
-                'ytmusic-like-button-renderer button[aria-label*="like" i]'
-            );
-            if (ytmBtn) {
-                // "Dislike" also contains "like" — resolve which one was hit.
-                const aria = (ytmBtn.getAttribute('aria-label') || '').toLowerCase();
-                if (aria.includes('dislike') || e.target.closest('ytmusic-like-button-renderer #button-shape-dislike')) hasDislike = true;
-                else hasLike = true;
-            }
-        }
-
-        const isSubscribeElement = (el) => {
-            if (!el || !el.tagName) return false;
-            const tag = el.tagName.toLowerCase();
-            return tag === 'yt-subscribe-button-view-model' || tag === 'ytd-subscribe-button-renderer';
-        };
-
-        const isPlaylistSaveElement = (el) => {
-            if (!el || !el.tagName) return false;
-            const tag = el.tagName.toLowerCase();
-            if (tag === 'ytd-menu-service-item-renderer' && el.querySelector && el.querySelector('yt-icon.ytd-playlist-add-icon')) return true;
-            if (tag === 'yt-button-view-model') {
-                const pathEl = el.querySelector('svg path');
-                if (pathEl && (pathEl.getAttribute('d') || '').includes('M14,10H2v2h12V10z')) return true;
-            }
-            return false;
-        };
-
-        let hasSub = path.some(isSubscribeElement);
-        let hasPlaylist = path.some(isPlaylistSaveElement);
-
-        if (!hasSub) {
-            hasSub = !!e.target.closest('yt-subscribe-button-view-model button, ytd-subscribe-button-renderer button');
-        }
-        if (!hasPlaylist) {
-            hasPlaylist = !!e.target.closest('ytd-menu-popup-renderer ytd-menu-service-item-renderer:has(yt-icon.ytd-playlist-add-icon)');
-        }
-
-        if (hasLike || hasDislike) {
-            const vmSelector = hasLike ? 'like-button-view-model' : 'dislike-button-view-model';
-            const clickedVM = e.target.closest(vmSelector);
-            const clickedBtn = e.target.closest('button');
-            setTimeout(() => {
-                // Re-locate the button AFTER YouTube processes the toggle —
-                // the originally clicked node may have been re-rendered.
-                const btn = (clickedVM && clickedVM.isConnected && clickedVM.querySelector('button'))
-                    || (clickedBtn && clickedBtn.isConnected && clickedBtn)
-                    || document.querySelector(`ytd-watch-metadata ${vmSelector} button, ${vmSelector} button`);
-
-                let isSelected;
-                if (btn) {
-                    isSelected = btn.getAttribute('aria-pressed') === 'true' ||
-                        btn.classList.contains('yt-spec-button-shape-next--selected');
-                } else {
-                    // Can't read the toggle state — assume the click turned it ON.
-                    // (Dropping the event loses a like; a rare duplicate is harmless.)
-                    console.warn("[Wallgarden Sync] Could not read toggle state, assuming selected");
-                    isSelected = true;
-                }
-
-                const positive = hasLike ? 'LIKE' : 'DISLIKE';
-                const negative = hasLike ? 'UNLIKE' : 'UNDISLIKE';
-                console.log(`[Wallgarden Sync] ${positive} clicked, final selected state:`, !!isSelected);
-                const metadata = scrapeVideoMetadata();
-                sendSyncEvent(isSelected ? positive : negative, metadata);
-            }, 250);
-        } else if (hasSub) {
-            console.log("[Wallgarden Sync] SUBSCRIBE clicked");
-            sendSyncEvent('SUBSCRIBE', scrapeVideoMetadata());
-        } else if (hasPlaylist) {
-            // Opens the "Save video to..." dialog — capture context; the
-            // dialog checkbox observer sends the accurate WATCHLIST_ADD/
-            // WATCHLIST_REMOVE/PLAYLIST_SAVE event once a playlist is toggled.
-            const fromWatchPage = !!e.target.closest('ytd-watch-metadata');
-            pendingSaveContext = getActionContext(fromWatchPage);
-            console.log("[Wallgarden Sync] Save dialog opening for:", pendingSaveContext);
-        }
-    }, true); // capture phase — YouTube stopPropagation()s many button clicks,
-              // so bubble-phase listeners on document never see them
-
-    // 3. YouTube Feed / FYP Suggestion Avoidance Tracker
+function startSyncObservers() {
+    startVideoWatchTracker();
+    startWatchClickObserver();
     startFypAvoidanceTracker();
-
-    // 4. Catch likes made before the content script was watching this page.
     setTimeout(probeInitialWatchPageLikeState, 1500);
 }
 
