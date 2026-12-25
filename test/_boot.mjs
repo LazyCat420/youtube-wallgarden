@@ -23,14 +23,21 @@ export function boot(overrides = {}) {
   const store = new Map();
   const fetchCalls = [];
   const ctx = {
-    console, document: doc,
-    window: { addEventListener: () => {}, removeEventListener: () => {}, location: { href: "" } },
-    setTimeout, clearTimeout, setInterval: () => 0, clearInterval,
+    console,
+    document: overrides.document || doc,
+    window: overrides.window || { addEventListener: () => {}, removeEventListener: () => {}, location: { href: "" }, open: () => {} },
+    setTimeout: overrides.setTimeout || setTimeout,
+    clearTimeout: overrides.clearTimeout || clearTimeout,
+    setInterval: overrides.setInterval || (() => 0),
+    clearInterval: overrides.clearInterval || clearInterval,
+    requestAnimationFrame: overrides.requestAnimationFrame || ((fn) => { fn(); return 1; }),
+    cancelAnimationFrame: overrides.cancelAnimationFrame || (() => {}),
+    requestIdleCallback: overrides.requestIdleCallback || ((fn) => { fn({ didTimeout: false, timeRemaining: () => 50 }); return 1; }),
     fetch: overrides.fetch || (async (url, opts) => { fetchCalls.push({ url, opts }); return { ok: true, json: async () => ({}) }; }),
     IntersectionObserver: class { observe(){} unobserve(){} disconnect(){} },
     AbortSignal: { timeout: () => null },
-    AbortController: class { constructor(){ this.signal = {}; } abort(){} },
-    localStorage: {
+    AbortController: overrides.AbortController || AbortController,
+    localStorage: overrides.localStorage || {
       getItem: k => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v)),
       removeItem: k => store.delete(k),
@@ -38,7 +45,9 @@ export function boot(overrides = {}) {
     graphUpsertNode: () => "n", graphUpsertEdge: () => "e",
     graphPropagateNegative: () => {}, graphProcessRating: () => {},
     graphProcessWatch: () => {}, graphScoreVideo: () => 0,
+    ...(overrides.globals || {}),
   };
+  if (overrides.selfWindow) { ctx.window = ctx; ctx.self = ctx; }
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(src, ctx);
@@ -54,6 +63,7 @@ export function boot(overrides = {}) {
     ontologyGraph: { nodes: {}, edges: {} }, settings: {}, videoRatings: {},
     feedMix: { shown: [] }, blockedChannels: [], watchedHistory: {},
     candidateClassificationCache: {}, topicPolicies: {}, likedVideos: [],
+    channels: [], queue: [], playlists: {}, profiles: ["default"], currentProfile: "default",
   });
   return { get, state, store, fetchCalls, ctx };
 }

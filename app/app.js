@@ -1402,12 +1402,16 @@ function ensureSmartFeedGrid(grid) {
     return suggestionsGrid;
 }
 
+function isSubscriptionCacheFresh() {
+    const lastSync = (state.cache && state.cache.lastSync) || 0;
+    return lastSync > 0 && (Date.now() - lastSync) < BOOT_FEED_SYNC_FRESH_MS;
+}
+
 /** Run the load-time syncFeeds once the first Discovery row is up, or after
  *  BOOT_FEED_SYNC_MAX_WAIT_MS; skips when the cached subscriptions are fresh
  *  (<30 min) and defers if actively watching in Watch Mode. */
 function scheduleBootFeedSync() {
-    const lastSync = (state.cache && state.cache.lastSync) || 0;
-    if (lastSync > 0 && (Date.now() - lastSync) < BOOT_FEED_SYNC_FRESH_MS) {
+    if (isSubscriptionCacheFresh()) {
         debug("[Boot Sync] Subscription cache is fresh; skipping boot syncFeeds.");
         return;
     }
@@ -2620,7 +2624,8 @@ function hydrateBootSettingsUI() {
 
 function loadStoredJson(key, fallback) {
     const raw = getProfileStoredItem(key);
-    return raw ? JSON.parse(raw) : fallback;
+    if (!raw || raw === "undefined") return fallback;
+    try { return JSON.parse(raw); } catch (e) { return fallback; }
 }
 
 function loadState() {
@@ -2755,6 +2760,7 @@ function persistField(key, value) {
 function saveSettings() { persistField("settings", state.settings); }
 
 function saveBlocked() {
+    _blockedChannelsVer += 1;
     // Every entry carries `t` so the sync merge is LWW; a (re)block newer
     // than an unblock tombstone retires that tombstone.
     const now = Date.now();
@@ -2838,6 +2844,7 @@ function blockedChannelSyncMap() {
 
 // Save helpers
 function saveChannels() {
+    _subscribedChannelsVer += 1;
     persistField("channels", state.channels);
     document.getElementById("subscribed-count").textContent = state.channels.length;
 }
@@ -4193,6 +4200,7 @@ function _wgApplyRemoteBlockedChannels(blockedChannels) {
         if (res.tombsChanged) tombsChanged = true;
     });
     if (blockedChanged) {
+        _blockedChannelsVer += 1;
         persistField("blocked_channels", state.blockedChannels);
         const countEl = typeof document !== "undefined" && document.getElementById("blocked-count");
         if (countEl) countEl.textContent = state.blockedChannels.length;
@@ -4356,54 +4364,48 @@ function schedulePushRemoteState() {
 
 let _lastRemoteSyncUpdatedAt = null;
 let _initialSyncPushDone = false;
+let _syncProfileGen = 0;
 
 async function pushRemoteState() {
     if (!WG_SYNC_ENABLED) return;
+    const gen = _syncProfileGen;
     try {
         const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ fields: _wgSyncSnapshot() })
         });
-        if (syncResponse.ok) {
-            const syncPayload = await syncResponse.json();
-            if (syncPayload && syncPayload.updatedAt) {
-                _lastRemoteSyncUpdatedAt = syncPayload.updatedAt;
-            }
-            _wgApplyRemoteFields(syncPayload.fields);  // pick up other browsers' merged changes
-        }
+        if (!syncResponse.ok || gen !== _syncProfileGen) return;
+        const syncPayload = await syncResponse.json();
+        if (gen !== _syncProfileGen) return;
+        _wgApplyRemoteFields(syncPayload.fields);
+        if (syncPayload && syncPayload.updatedAt) _lastRemoteSyncUpdatedAt = syncPayload.updatedAt;
     } catch (e) {
+        _lastRemoteSyncUpdatedAt = null;
         debug("[Sync] push failed:", e && e.message);
     }
 }
 
 async function pullRemoteState() {
     if (!WG_SYNC_ENABLED) return;
+    const gen = _syncProfileGen;
     try {
         const headers = {};
-        if (_lastRemoteSyncUpdatedAt) {
-            headers["If-None-Match"] = `"${_lastRemoteSyncUpdatedAt}"`;
-        }
+        if (_lastRemoteSyncUpdatedAt) headers["If-None-Match"] = `"${_lastRemoteSyncUpdatedAt}"`;
         const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`, { headers });
-        if (syncResponse.status === 304) {
-            return;
-        }
-        if (syncResponse.ok) {
-            const syncPayload = await syncResponse.json();
-            const remoteUpdatedAt = (syncPayload && syncPayload.updatedAt) || null;
-            if (remoteUpdatedAt && remoteUpdatedAt === _lastRemoteSyncUpdatedAt) {
-                return;
-            }
-            _lastRemoteSyncUpdatedAt = remoteUpdatedAt;
-            _wgApplyRemoteFields(syncPayload.fields);
-            // Upload local-only decisions once after initial pull so the server
-            // has the full picture without bouncing a PUT on every 45s poll.
-            if (!_initialSyncPushDone) {
-                _initialSyncPushDone = true;
-                schedulePushRemoteState();
-            }
+        if (syncResponse.status === 304 || !syncResponse.ok || gen !== _syncProfileGen) return;
+        const syncPayload = await syncResponse.json();
+        if (gen !== _syncProfileGen) return;
+        const remoteUpdatedAt = (syncPayload && syncPayload.updatedAt) || null;
+        if (remoteUpdatedAt && remoteUpdatedAt === _lastRemoteSyncUpdatedAt) return;
+        _wgApplyRemoteFields(syncPayload.fields);
+        _lastRemoteSyncUpdatedAt = remoteUpdatedAt;
+        if (!_initialSyncPushDone) {
+            _initialSyncPushDone = true;
+            schedulePushRemoteState();
         }
     } catch (e) {
+        _lastRemoteSyncUpdatedAt = null;
         debug("[Sync] pull failed:", e && e.message);
     }
 }
@@ -4622,8 +4624,7 @@ function setupNavListeners() {
                     WGDiscover.mount();
                 }
             } else if (state.currentView === "subscription-feed" || state.currentView === "subscriptions") {
-                const lastSync = (state.cache && state.cache.lastSync) || 0;
-                if (!isSyncingFeeds && (!lastSync || (Date.now() - lastSync) >= BOOT_FEED_SYNC_FRESH_MS)) {
+                if (!isSyncingFeeds && !isSubscriptionCacheFresh()) {
                     syncFeeds();
                 }
             }
@@ -5374,8 +5375,11 @@ function switchProfile(profileName) {
     }
 
     // Re-sync against the new profile's shared state (cancel any push still
-    // queued from the outgoing profile's flush first).
+    // queued from the outgoing profile's flush and reset ETag validator).
     clearTimeout(_wgPushTimer);
+    _lastRemoteSyncUpdatedAt = null;
+    _initialSyncPushDone = false;
+    _syncProfileGen += 1;
     pullRemoteState();
 }
 
@@ -5749,9 +5753,10 @@ async function syncFeeds() {
     if (btnSync) btnSync.classList.add("spinning");
     updateStatusText("Syncing RSS Feeds...");
     
-    let activeSyncs = 0;
     const maxConcurrency = 4;
     const channelsToSync = [...state.channels];
+    const totalChannelsToSync = channelsToSync.length;
+    let succeededChannels = 0;
     const results = {};
     
     // Dynamic parallel chunks worker
@@ -5854,6 +5859,7 @@ async function syncFeeds() {
             }
 
             if (success) {
+                succeededChannels += 1;
                 const existing = state.cache.videos[channel.id] || [];
                 const merged = [...videos];
                 existing.forEach(ev => {
@@ -5905,11 +5911,13 @@ async function syncFeeds() {
             autoBlockedNames.forEach(name => recordChannelNegative(name, "", "block", []));
         }
 
-        state.cache.lastSync = Date.now();
+        if (succeededChannels > 0 || totalChannelsToSync === 0) {
+            state.cache.lastSync = Date.now();
+        }
         saveCache();
         saveChannels(); // Updates names if they changed
         
-        updateStatusText("Synced successfully just now");
+        updateStatusText(succeededChannels > 0 || totalChannelsToSync === 0 ? "Synced successfully just now" : "Sync failed (retaining cache)");
         
         renderFeed();
     } catch (err) {
@@ -6030,56 +6038,50 @@ function parseYtAgeText(text) {
  *   name path the moment an id was recorded, which is what made auto-blocked
  *   entries (written with id === name) match nothing at all.
  */
-function getChannelListIndex(list, cache) {
+let _blockedChannelsVer = 0;
+let _subscribedChannelsVer = 0;
+
+function isSameChannelIdentity(entry, cid, cnameLower) {
+    if (!entry) return false;
+    if (cid && entry.id) return entry.id === cid;
+    return Boolean(cnameLower && entry.name && entry.name.toLowerCase() === cnameLower);
+}
+
+function getChannelListIndex(list, cache, ver) {
     const arr = list || [];
     const len = arr.length;
-    const first = len ? arr[0] : null;
-    const last = len ? arr[len - 1] : null;
-    const firstKey = first ? `${first.id || ""}:${first.name || ""}` : "";
-    const lastKey = last ? `${last.id || ""}:${last.name || ""}` : "";
-    if (cache.ref === arr && cache.len === len && cache.firstKey === firstKey && cache.lastKey === lastKey) {
-        return cache;
-    }
-    const ids = new Set();
-    const allNames = new Set();
-    const nameOnlyNames = new Set();
+    if (cache.ref === arr && cache.len === len && cache.ver === ver) return cache;
+    const ids = new Set(), allNames = new Set(), nameOnlyNames = new Set();
     for (let i = 0; i < len; i++) {
         const entry = arr[i];
         if (!entry) continue;
         if (entry.id) ids.add(entry.id);
         const nm = entry.name ? entry.name.toLowerCase() : "";
-        if (nm) {
-            allNames.add(nm);
-            if (!entry.id) nameOnlyNames.add(nm);
-        }
+        if (nm) { allNames.add(nm); if (!entry.id) nameOnlyNames.add(nm); }
     }
-    cache.ref = arr;
-    cache.len = len;
-    cache.firstKey = firstKey;
-    cache.lastKey = lastKey;
-    cache.ids = ids;
-    cache.allNames = allNames;
-    cache.nameOnlyNames = nameOnlyNames;
+    cache.ref = arr; cache.len = len; cache.ver = ver;
+    cache.ids = ids; cache.allNames = allNames; cache.nameOnlyNames = nameOnlyNames;
     return cache;
 }
 
-const _blockedChannelIndex = { ref: null, len: -1, firstKey: "", lastKey: "", ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
-const _subscribedChannelIndex = { ref: null, len: -1, firstKey: "", lastKey: "", ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
+const _blockedChannelIndex = { ref: null, len: -1, ver: -1, ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
+const _subscribedChannelIndex = { ref: null, len: -1, ver: -1, ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
 
-function isChannelBlocked(channelId, channelName) {
-    const idx = getChannelListIndex(state.blockedChannels, _blockedChannelIndex);
+function isChannelInList(list, cache, ver, channelId, channelName) {
+    const idx = getChannelListIndex(list, cache, ver);
     if (channelId && idx.ids.has(channelId)) return true;
     const nameLower = (channelName || "").toLowerCase();
     if (!nameLower) return false;
     return channelId ? idx.nameOnlyNames.has(nameLower) : idx.allNames.has(nameLower);
 }
 
-/** O(1) cached subscription check by channelId or case-insensitive channelName. */
+function isChannelBlocked(channelId, channelName) {
+    return isChannelInList(state.blockedChannels, _blockedChannelIndex, _blockedChannelsVer, channelId, channelName);
+}
+
+/** O(1) cached subscription check with ID-aware identity (mirrors isChannelBlocked). */
 function isChannelSubscribed(channelId, channelName) {
-    const idx = getChannelListIndex(state.channels, _subscribedChannelIndex);
-    if (channelId && idx.ids.has(channelId)) return true;
-    const nameLower = (channelName || "").toLowerCase();
-    return !!(nameLower && idx.allNames.has(nameLower));
+    return isChannelInList(state.channels, _subscribedChannelIndex, _subscribedChannelsVer, channelId, channelName);
 }
 
 /** Shared subscription toggle used by cards, channel view, and player sidebar. */
@@ -6089,14 +6091,10 @@ function toggleChannelSubscription(channelId, channelName) {
     const cnameLower = cname.toLowerCase();
     const subscribed = isChannelSubscribed(cid, cname);
     if (subscribed) {
-        state.channels = (state.channels || []).filter(ch =>
-            ch && !(
-                (ch.id && cid && ch.id === cid) ||
-                (ch.name && cnameLower && ch.name.toLowerCase() === cnameLower)
-            )
-        );
+        state.channels = (state.channels || []).filter(ch => !isSameChannelIdentity(ch, cid, cnameLower));
     } else {
         state.channels.push({ id: cid, name: cname });
+        if (state.cache) state.cache.lastSync = 0;
     }
     saveChannels();
     updateSubCount();
@@ -6108,24 +6106,16 @@ function toggleChannelSubscription(channelId, channelName) {
 function blockChannelByInfo(channelId, channelName, opts) {
     const cid = channelId || "";
     const cname = channelName || "";
-    const cnameLower = cname.toLowerCase();
     if (!cid && !cname) return false;
-    const already = (state.blockedChannels || []).some(bc =>
-        bc && (
-            (cid && bc.id && bc.id === cid) ||
-            (cnameLower && bc.name && bc.name.toLowerCase() === cnameLower)
-        )
-    );
-    if (!already) {
-        const entry = { name: cname, id: cid };
-        if (opts && opts.autoBlocked) entry.autoBlocked = true;
-        state.blockedChannels.push(entry);
-        saveBlocked();
-        const titles = (opts && opts.titles) || (opts && opts.video && opts.video.title ? [opts.video.title] : []);
-        recordChannelNegative(cname, cid, "block", titles);
-        if (typeof renderBlockedList === "function") renderBlockedList();
-    }
-    return !already;
+    if (isChannelBlocked(cid, cname)) return false;
+    const entry = { name: cname, id: cid };
+    if (opts && opts.autoBlocked) entry.autoBlocked = true;
+    state.blockedChannels.push(entry);
+    saveBlocked();
+    const titles = (opts && opts.titles) || (opts && opts.video && opts.video.title ? [opts.video.title] : []);
+    recordChannelNegative(cname, cid, "block", titles);
+    if (typeof renderBlockedList === "function") renderBlockedList();
+    return true;
 }
 
 /** Shared YouTube Atom RSS XML parser used by syncFeeds and fetchChannelFeedOnDemand. */
@@ -6599,13 +6589,15 @@ function deriveEraPrior(likes, now) {
 
 // KL(p || q) in nats over p's keys; q is floored so a missing bucket is a
 // large finite cost, not Infinity.
-function klDivergence(p, q, eps) {
+function klDivergence(p, q, eps, keys) {
     const floor = eps || 1e-6;
+    const bucketKeys = keys || Object.keys(p);
     let kl = 0;
-    Object.keys(p).forEach(k => {
+    for (let i = 0; i < bucketKeys.length; i++) {
+        const k = bucketKeys[i];
         const pk = p[k] || 0;
         if (pk > 0) kl += pk * Math.log(pk / Math.max(q[k] || 0, floor));
-    });
+    }
     return kl;
 }
 
@@ -6972,30 +6964,21 @@ function countAsciiCase(str) {
 }
 
 let _compiledTopicsCache = { ref: null, len: -1, sig: "", items: [] };
+const _topicPatternCache = new Map();
 function getCompiledTopicMatchers() {
     const topics = state.topics || [];
-    const len = topics.length;
-    const first = len ? topics[0] : null;
-    const last = len ? topics[len - 1] : null;
-    const sig = `${len}:${first ? first.phrase + "=" + first.weight : ""}:${last ? last.phrase + "=" + last.weight : ""}`;
-    if (_compiledTopicsCache.ref === topics && _compiledTopicsCache.len === len && _compiledTopicsCache.sig === sig) {
-        return _compiledTopicsCache.items;
-    }
     const items = [];
-    for (let i = 0; i < len; i++) {
+    for (let i = 0; i < topics.length; i++) {
         const t = topics[i];
         if (!t || !t.phrase) continue;
         const phrase = t.phrase.toLowerCase();
-        const norm = normalizeTopic(phrase);
-        items.push({
-            phrase,
-            norm,
-            weight: t.weight,
-            mult: t.origin === "like-mined" ? 1.5 : 1,
-            regex: phrase.length <= 3 ? new RegExp(`\\b${escapeRegExp(phrase)}\\b`, "i") : null
-        });
+        let pat = _topicPatternCache.get(phrase);
+        if (!pat) {
+            pat = { phrase, norm: normalizeTopic(phrase), regex: phrase.length <= 3 ? new RegExp(`\\b${escapeRegExp(phrase)}\\b`, "i") : null };
+            _topicPatternCache.set(phrase, pat);
+        }
+        items.push({ phrase: pat.phrase, norm: pat.norm, regex: pat.regex, weight: t.weight, mult: t.origin === "like-mined" ? 1.5 : 1 });
     }
-    _compiledTopicsCache = { ref: topics, len, sig, items };
     return items;
 }
 
@@ -7389,6 +7372,7 @@ function wireCardActionMenu(card, video, isSubscribed) {
         document.querySelectorAll(".card-action-dropdown").forEach(d => d.remove());
         
         const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
+        const currentSub = isChannelSubscribed(video.channelId || "", video.channelName || "");
         const dropdown = document.createElement("div");
         dropdown.className = "card-action-dropdown";
         
@@ -7397,7 +7381,7 @@ function wireCardActionMenu(card, video, isSubscribed) {
             <button data-action="add-to-queue">${icon("plus", 14)} Add to Queue</button>
             <button data-action="add-to-playlist">${icon("folder", 14)} Add to Playlist</button>
             <button data-action="play-inline">${icon("monitor", 14)} Play Inline</button>
-            <button data-action="subscribe">${isSubscribed ? `${icon("userMinus", 14)} Unsubscribe` : `${icon("userPlus", 14)} Subscribe to Channel`}</button>
+            <button data-action="subscribe">${currentSub ? `${icon("userMinus", 14)} Unsubscribe` : `${icon("userPlus", 14)} Subscribe to Channel`}</button>
             <button class="danger" data-action="block">${icon("ban", 14)} Block Channel</button>
             <button data-action="remove-topic"${videoTopic ? '' : ' disabled'}>${icon("trash", 14)} Remove Topic${videoTopic ? ': ' + capitalizePhrase(videoTopic) : ''}</button>
             ${videoTopic ? `<button data-action="exclude-niche">${icon("xCircle", 14)} Exclude Niche Keywords</button>` : ''}
@@ -7908,6 +7892,7 @@ function renderSearchView(grid, shortsShelf, shortsGrid, emptyState) {
         allVideos = allVideos.filter(v => !isShortVideo(v));
         discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
     }
+    _displayedSearchVideoIds = new Set([...allVideos, ...discoverVideos, ...allShorts].map(v => v.id));
 
     const isSearchLoading = topicSearchLoading[queryTerm];
     if (allVideos.length === 0 && discoverVideos.length === 0 && isSearchLoading) {
@@ -8195,6 +8180,10 @@ function renderPlayerSidebar(inlinePlayer, video) {
     renderQueueUI();
 }
 
+let _playAttemptFailed = false;
+let _playTriedMethods = new Set();
+let _ytActiveSeq = 0;
+
 // Display Video in Inline Player (above feed, no overlay)
 function playVideo(video) {
     // Get or create the inline player element
@@ -8208,33 +8197,30 @@ function playVideo(video) {
 
     if (titleEl) titleEl.textContent = video.title;
     if (channelEl) channelEl.textContent = video.channelName;
-    if (statsEl) statsEl.textContent = "";
 
-    const isSameVideo = state.currentlyPlayingId === video.id;
-    const reqSeq = ++_playRequestSeq;
-    if (_playStreamAbort) {
-        try { _playStreamAbort.abort(); } catch (e) {}
-        _playStreamAbort = null;
-    }
-
+    const isSameVideo = state.currentlyPlayingId === video.id && !_playAttemptFailed;
     state.currentlyPlayingId = video.id;
     state.currentlyPlayingVideo = video;
 
-    fetchAndRenderVideoStats(video, statsEl, reqSeq);
-
-    if (playerWrapper && !isSameVideo) {
-        if (state.settings && state.settings.preferDirectStream === true) {
-            playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; background: #000; color: var(--text-muted); font-size: 0.9rem;">Loading player...</div>';
-            playViaStreamProxy(video.id, playerWrapper, reqSeq).catch(() => {
-                if (reqSeq !== _playRequestSeq) return;
-                debug("[Player] Stream proxy failed, falling back to YouTube embed");
+    if (!isSameVideo) {
+        if (statsEl) statsEl.textContent = "";
+        const reqSeq = ++_playRequestSeq;
+        _playAttemptFailed = false;
+        _playTriedMethods = new Set();
+        if (_playStreamAbort) {
+            try { _playStreamAbort.abort(); } catch (e) {}
+            _playStreamAbort = null;
+        }
+        fetchAndRenderVideoStats(video, statsEl, reqSeq);
+        if (playerWrapper) {
+            if (state.settings && state.settings.preferDirectStream === true) {
+                playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; background: #000; color: var(--text-muted); font-size: 0.9rem;">Loading player...</div>';
+                playViaStreamProxy(video.id, playerWrapper, reqSeq).catch(() => {
+                    fallbackFromFailedPlayback(video.id, playerWrapper, reqSeq, "stream");
+                });
+            } else {
                 playViaYouTubeEmbed(video.id, playerWrapper, reqSeq);
-            });
-        } else {
-            // Default: YouTube native adaptive embed first (fast start + ABR,
-            // reuses existing YT.Player iframe); restricted videos (101/150/152)
-            // fall back automatically to /scraper/stream inside onError.
-            playViaYouTubeEmbed(video.id, playerWrapper, reqSeq);
+            }
         }
     }
 
@@ -8294,7 +8280,10 @@ function wireInlinePlayerResizer(resizer) {
         if (!isDragging) return;
         isDragging = false;
         resizer.classList.remove("dragging");
+        if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = 0; }
         if (pendingRightWidth !== null) {
+            const mainContent = document.querySelector(".main-content");
+            if (mainContent) mainContent.style.gridTemplateColumns = `1fr 6px ${pendingRightWidth}px`;
             localStorage.setItem("watch-sidebar-width", String(pendingRightWidth));
             pendingRightWidth = null;
         }
@@ -8508,6 +8497,7 @@ function buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml
 // ── Stream Proxy Player (bypasses age/embed restrictions) ─────────
 async function playViaStreamProxy(videoId, playerWrapper, reqSeq) {
     const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
+    _playTriedMethods.add("stream");
     debug(`[Stream Proxy] Attempting direct stream for ${videoId}...`);
 
     const controller = new AbortController();
@@ -8556,32 +8546,29 @@ async function playViaStreamProxy(videoId, playerWrapper, reqSeq) {
 
         const videoEl = playerWrapper.querySelector("video");
         if (videoEl) {
+            const isActiveStream = () => expectedSeq === _playRequestSeq && state.currentlyPlayingId === videoId;
             videoEl.addEventListener("play", () => {
+                if (!isActiveStream()) return;
                 state.isVideoPlaying = true;
                 updateMiniplayerPlayButton(true);
             });
             videoEl.addEventListener("pause", () => {
+                if (!isActiveStream()) return;
                 state.isVideoPlaying = false;
                 updateMiniplayerPlayButton(false);
                 onPlaybackInactive();
             });
-
-            // Handle video end -> play next from queue
             videoEl.addEventListener("ended", () => {
+                if (!isActiveStream()) return;
                 state.isVideoPlaying = false;
                 onPlaybackInactive();
                 playNextFromQueue();
             });
-
-            // Handle playback errors (likely CORS / 403) -> fall back to YouTube embed
             videoEl.addEventListener("error", (e) => {
-                if (expectedSeq !== _playRequestSeq) return;
+                if (!isActiveStream()) return;
                 console.warn(`[Stream Proxy] Video playback error for ${videoId}:`, e);
-                debug("[Stream Proxy] Falling back to YouTube embed due to playback error");
-                playViaYouTubeEmbed(videoId, playerWrapper, expectedSeq);
+                fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, "stream");
             });
-
-            // Attempt to start playback
             videoEl.play().catch(err => {
                 console.warn(`[Stream Proxy] Autoplay blocked for ${videoId}:`, err.message);
             });
@@ -8616,21 +8603,36 @@ function renderRestrictedVideoFallback(videoId, playerWrapper) {
     window.open(`https://www.youtube.com/watch?v=${videoId}`, '_blank');
 }
 
+function fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, failedMethod) {
+    if (expectedSeq !== _playRequestSeq || !state.currentlyPlayingId) return;
+    _playTriedMethods.add(failedMethod);
+    if (failedMethod === "embed" && !_playTriedMethods.has("stream")) {
+        showToast("Embed restricted — trying direct stream...", "info");
+        playViaStreamProxy(videoId, playerWrapper, expectedSeq).catch(() => {
+            fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, "stream");
+        });
+        return;
+    }
+    if (failedMethod === "stream" && !_playTriedMethods.has("embed")) {
+        debug("[Player] Stream proxy failed, falling back to YouTube embed");
+        playViaYouTubeEmbed(videoId, playerWrapper, expectedSeq);
+        return;
+    }
+    _playAttemptFailed = true;
+    showToast("YouTube embed restricted. Opening popup...", "warning");
+    renderRestrictedVideoFallback(videoId, playerWrapper);
+}
+
 // ── YouTube IFrame API Embed (primary adaptive player, reused in-place) ──
 function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
     const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
     if (expectedSeq !== _playRequestSeq) return;
+    _playTriedMethods.add("embed");
     debug(`[Player] Using YouTube IFrame embed for ${videoId}`);
 
-    // Clean up any HTML5 video element from a previous direct-stream fallback
     const existingVideo = playerWrapper.querySelector("video");
-    if (existingVideo) {
-        existingVideo.pause();
-        existingVideo.src = "";
-    }
+    if (existingVideo) { existingVideo.pause(); existingVideo.src = ""; }
 
-    // Reuse existing YT.Player iframe via loadVideoById() instead of destroying
-    // and recreating the entire YouTube iframe on every video switch.
     if (
         !existingVideo &&
         window.ytPlayer &&
@@ -8639,9 +8641,13 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
     ) {
         try {
             const iframe = window.ytPlayer.getIframe();
-            const isMounted = iframe && (!playerWrapper.contains || playerWrapper.contains(iframe) || iframe.parentNode === playerWrapper);
+            const isMounted = iframe && (
+                (typeof playerWrapper.contains === "function" && playerWrapper.contains(iframe)) ||
+                iframe.parentNode === playerWrapper
+            );
             if (isMounted) {
                 _ytCurrentVideoId = videoId;
+                _ytActiveSeq = expectedSeq;
                 window.ytPlayer.loadVideoById(videoId);
                 return;
             }
@@ -8657,25 +8663,21 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
         const playerEl = document.getElementById("yt-player-element");
         if (!playerEl) return;
 
-        // Clean up old player if it existed
         if (window.ytPlayer) {
             try { window.ytPlayer.destroy(); } catch (e) {}
             window.ytPlayer = null;
         }
 
         _ytCurrentVideoId = videoId;
-        window.ytPlayer = new YT.Player('yt-player-element', {
+        _ytActiveSeq = expectedSeq;
+        const playerInstance = new YT.Player('yt-player-element', {
             height: '100%',
             width: '100%',
             videoId: videoId,
-            playerVars: {
-                autoplay: 1,
-                rel: 0,
-                modestbranding: 1,
-                playsinline: 1
-            },
+            playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1 },
             events: {
                 onStateChange: (event) => {
+                    if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return;
                     if (event.data === YT.PlayerState.ENDED) {
                         state.isVideoPlaying = false;
                         onPlaybackInactive();
@@ -8690,26 +8692,23 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
                     }
                 },
                 onError: (event) => {
+                    if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return;
                     const activeId = _ytCurrentVideoId || videoId;
                     const code = event && event.data;
                     console.warn(`[Player] YouTube embed failed with error code ${code} for ${activeId}`);
-                    // Codes 101 / 150 / 152 indicate owner embed restriction or age gate:
-                    // fall back to /scraper/stream automatically before opening a new tab.
                     if (code === 101 || code === 150 || code === 152) {
-                        const fallbackSeq = _playRequestSeq;
-                        showToast("Embed restricted — trying direct stream...", "info");
-                        playViaStreamProxy(activeId, playerWrapper, fallbackSeq).catch(() => {
-                            if (fallbackSeq !== _playRequestSeq) return;
-                            showToast("YouTube embed restricted. Opening popup...", "warning");
-                            renderRestrictedVideoFallback(activeId, playerWrapper);
-                        });
+                        fallbackFromFailedPlayback(activeId, playerWrapper, _ytActiveSeq, "embed");
                         return;
                     }
+                    _playAttemptFailed = true;
                     showToast("YouTube embed restricted. Opening popup...", "warning");
                     renderRestrictedVideoFallback(activeId, playerWrapper);
                 }
             }
         });
+        window.ytPlayer = playerInstance;
+    }).catch(() => {
+        fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, "embed");
     });
 }
 
@@ -8760,39 +8759,32 @@ function closePlayer() {
 
 let ytApiPromise = null;
 function loadYouTubeApi() {
+    if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
     if (ytApiPromise) return ytApiPromise;
-    ytApiPromise = new Promise((resolve) => {
-        if (window.YT && window.YT.Player) {
-            resolve(window.YT);
-            return;
-        }
-        
-        // Define or chain window.onYouTubeIframeAPIReady
+    ytApiPromise = new Promise((resolve, reject) => {
+        let settled = false;
+        const finishOk = (yt) => { if (!settled) { settled = true; clearTimeout(timer); resolve(yt); } };
+        const finishErr = (err) => { if (!settled) { settled = true; clearTimeout(timer); ytApiPromise = null; reject(err); } };
+        const timer = setTimeout(() => finishErr(new Error("YouTube IFrame API timeout")), 8000);
+
         const previousCallback = window.onYouTubeIframeAPIReady;
         window.onYouTubeIframeAPIReady = function() {
             if (previousCallback) previousCallback();
-            resolve(window.YT);
+            finishOk(window.YT);
         };
 
-        // Check if script already exists
         const scripts = document.getElementsByTagName('script');
         let exists = false;
         for (let i = 0; i < scripts.length; i++) {
-            if (scripts[i].src === 'https://www.youtube.com/iframe_api') {
-                exists = true;
-                break;
-            }
+            if (scripts[i].src === 'https://www.youtube.com/iframe_api') { exists = true; break; }
         }
-        
         if (!exists) {
             const tag = document.createElement('script');
             tag.src = 'https://www.youtube.com/iframe_api';
-            const firstScriptTag = document.getElementsByTagName('script')[0];
-            if (firstScriptTag && firstScriptTag.parentNode) {
-                firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-            } else {
-                document.head.appendChild(tag);
-            }
+            tag.onerror = () => finishErr(new Error("YouTube IFrame API script failed"));
+            const firstScriptTag = scripts[0];
+            if (firstScriptTag && firstScriptTag.parentNode) firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+            else document.head.appendChild(tag);
         }
     });
     return ytApiPromise;
@@ -8816,9 +8808,12 @@ function addToQueue(video, playNext = false) {
         return;
     }
     
-    // Check if the video is currently playing
+    // Check if the video is currently playing (works for both embed and direct stream)
     const inlinePlayer = document.getElementById("inline-player");
-    const isPlayingCurrent = inlinePlayer && !inlinePlayer.classList.contains("hidden") && window.ytPlayer && window.ytPlayer.getVideoData && window.ytPlayer.getVideoData().video_id === video.id;
+    const isPlayingCurrent = inlinePlayer && !inlinePlayer.classList.contains("hidden") && (
+        state.currentlyPlayingId === video.id ||
+        (window.ytPlayer && window.ytPlayer.getVideoData && window.ytPlayer.getVideoData().video_id === video.id)
+    );
     if (isPlayingCurrent) {
         showToast("Currently playing this video", "info");
         return;
@@ -8988,8 +8983,10 @@ function triggerGlobalSearch(query) {
     // times — see recordTopicSignal.
     recordTopicSignal(query, "open", undefined, "search");
 
-    // Auto-sync feeds on search
-    syncFeeds();
+    // Auto-sync feeds on search only when subscription cache is stale
+    if (!isSubscriptionCacheFresh()) {
+        scheduleIdleTask(() => { if (!isWatchModePlaying()) syncFeeds(); }, 1500);
+    }
 }
 
 // Parse OPML uploaded file and import channels
@@ -9615,6 +9612,8 @@ function finishDiscoverBatch(cacheKey, offset) {
     }
 }
 
+let _displayedSearchVideoIds = new Set();
+
 function appendStreamedDiscoverVideo(video, topicPhrase) {
     const grid = document.getElementById("video-grid");
     const emptyState = document.getElementById("empty-state");
@@ -9626,6 +9625,11 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
     if (spinnerDiv && spinnerDiv.innerHTML.includes("Searching YouTube")) {
         grid.innerHTML = "";
     }
+    if (video && video.id && _displayedSearchVideoIds.has(video.id)) {
+        _searchDrops.push({ id: video.id, why: "duplicate_subscription" });
+        return;
+    }
+    if (video && video.id) _displayedSearchVideoIds.add(video.id);
     
     // Evaluate video score and matched topics
     const evaluation = getScoreAndMatches(video);
@@ -12401,19 +12405,17 @@ function composeHardSlate(cand, n, o) {
         if (opts && opts.enforceStem && c.stems && c.stems.some(st => withinGap(lastStem, st, pos, gap))) return false;
         return !(opts && opts.enforceChannelCap && channelOver24h(c));
     };
-    // Inline 4-bucket KL divergence without allocating objects or Object.keys per candidate.
+    // Reuse shared klDivergence with a preallocated buffer (zero per-candidate allocations).
+    const qBuf = { recent: 0, mid: 0, classic: 0, vintage: 0 };
     const itemScore = (c) => {
         const total = chosen.length + 1;
-        let kl = 0;
         for (let bi = 0; bi < ERA_BUCKETS.length; bi++) {
             const b = ERA_BUCKETS[bi];
             const pk = targetEra[b] || 0;
-            if (pk > 0) {
-                const q = ((eraCount[b] || 0) + (b === c.era ? 1 : 0)) / total;
-                const mixed = (1 - o.beta) * q + o.beta * pk;
-                kl += pk * Math.log(pk / Math.max(mixed, 1e-6));
-            }
+            const q = ((eraCount[b] || 0) + (b === c.era ? 1 : 0)) / total;
+            qBuf[b] = (1 - o.beta) * q + o.beta * pk;
         }
+        const kl = klDivergence(targetEra, qBuf, 1e-6, ERA_BUCKETS);
         const repeat = (topicSeen.get(c.topic) || 0) + (channelSeen.get(c.channel) || 0);
         return (1 - o.lambda) * c.relN - o.lambda * kl - o.repeatPenalty * repeat;
     };
@@ -14988,19 +14990,7 @@ async function replenishSmartFeed(count, appendToDom = true) {
         const videosToRender = takeSlate(pool, count);
         saveSmartFeedSuggestionPool();
         
-        // Filter allowed videos on-the-fly
-        const allowedVideos = videosToRender.filter(v => {
-            const evaluation = getScoreAndMatches(v);
-            v.score = evaluation.score;
-            v.matchedTopics = evaluation.matches;
-            
-            const isBlockedChannel = isChannelBlocked(v.channelId, v.channelName);
-            
-            // Both scales gate here: the legacy keyword score (-10 floor) and
-            // the unified rank the slate was composed on (-5 floor).
-            const rankOk = typeof v._rankScore !== "number" || v._rankScore > -5;
-            return !isBlockedChannel && v.score > -10 && rankOk;
-        });
+        const allowedVideos = videosToRender.filter(isSmartFeedCardAllowed);
         
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
         const deduplicated = allowedVideos.filter(v => !existingIds.has(v.id));
@@ -16133,6 +16123,7 @@ function markVideoWatched(videoId) {
     if (!state.watchedHistory) state.watchedHistory = {};
     state.watchedHistory[videoId] = Date.now();
     localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+    schedulePushRemoteState();
 }
 
 /** The subscription-cache copy of a video, or null. */
@@ -16283,46 +16274,24 @@ const EXTENSION_SYNC_HANDLERS = {
         if (typeof showToast === "function") showToast(`Blocked channel ${payload.channelName} (synced)`, "info");
     },
     LIKE(payload) {
-        state.videoRatings[payload.videoId] = 5;
-        const likedVideo = findVideoById(payload.videoId) ||
-            syncedVideoStub(payload, "Liked Video (Synced)", payload.description || "Synced from YouTube Likes.");
-        if (!state.likedVideos.some(v => v.id === likedVideo.id)) state.likedVideos.push(likedVideo);
-        recordPositiveGraphRating(likedVideo);
-        persistAndRerenderSyncedRating(true);
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Liked Video (Synced)", payload.description || "Synced from YouTube Likes.");
+        applyVideoRating(video, 5, { fromExtension: true });
         showToast("Synced Like from YouTube", "success");
-        syncPlayerSidebarRatingUI(payload.videoId);
     },
     UNLIKE(payload) {
-        delete state.videoRatings[payload.videoId];
-        state.likedVideos = state.likedVideos.filter(v => v.id !== payload.videoId);
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, { id: payload.videoId }, -1);
-            saveOntologyGraph();
-        }
-        persistAndRerenderSyncedRating(true);
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Liked Video (Synced)", "");
+        applyVideoRating(video, 0, { fromExtension: true });
         showToast("Removed Like synced from YouTube", "info");
-        syncPlayerSidebarRatingUI(payload.videoId);
     },
     DISLIKE(payload) {
-        state.videoRatings[payload.videoId] = -5;
-        state.likedVideos = state.likedVideos.filter(v => v.id !== payload.videoId);
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, { id: payload.videoId }, -1);
-            saveOntologyGraph();
-        }
-        persistAndRerenderSyncedRating(true);
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Disliked Video (Synced)", "");
+        applyVideoRating(video, -5, { fromExtension: true });
         showToast("Synced Dislike from YouTube", "info");
-        syncPlayerSidebarRatingUI(payload.videoId);
     },
     UNDISLIKE(payload) {
-        delete state.videoRatings[payload.videoId];
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, { id: payload.videoId }, 1);
-            saveOntologyGraph();
-        }
-        persistAndRerenderSyncedRating(false);
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Disliked Video (Synced)", "");
+        applyVideoRating(video, 0, { fromExtension: true });
         showToast("Removed Dislike synced from YouTube", "info");
-        syncPlayerSidebarRatingUI(payload.videoId);
     },
     WATCHED(payload) {
         markVideoWatched(payload.videoId);

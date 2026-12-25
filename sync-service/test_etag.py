@@ -42,6 +42,20 @@ def test_get_state_etag_and_304_not_modified():
         )
         assert isinstance(r304_weak, Response) and r304_weak.status_code == 304
 
+        r304_list = sync_main.get_state(
+            "global",
+            request=_FakeReq({"if-none-match": '"old-tag", W/"2026-12-25T02:00:00+00:00"'}),
+            response=Response(),
+        )
+        assert isinstance(r304_list, Response) and r304_list.status_code == 304
+
+        r304_star = sync_main.get_state(
+            "global",
+            request=_FakeReq({"if-none-match": "*"}),
+            response=Response(),
+        )
+        assert isinstance(r304_star, Response) and r304_star.status_code == 304
+
         fake_doc = {
             "updatedAt": "2026-12-25T02:05:00+00:00",
             "ratings": {"vid1": {"r": 5, "t": 200}},

@@ -392,6 +392,25 @@ def post_feed_candidates(body: dict = Body(default={})):
     return record_candidates(rows)
 
 
+def _if_none_match_matches(header_value: str, current_etag: str) -> bool:
+    """RFC 9110 §13.1.2 weak comparison for If-None-Match (handles '*' and comma lists)."""
+    raw = (header_value or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = current_etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    for token in raw.split(","):
+        cand = token.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target or (cand.strip('"') and cand.strip('"') == target.strip('"')):
+            return True
+    return False
+
+
 # The {profile} segment is accepted for URL/nginx compatibility but ignored:
 # there is one global document. Old per-profile clients therefore all converge
 # onto the same shared state.
@@ -401,15 +420,11 @@ def get_state(profile: str = "global", request: Request = None, response: Respon
     updated_at = doc.get("updatedAt")
     if updated_at:
         etag = f'"{updated_at}"'
-        if request is not None:
-            inm = (request.headers.get("if-none-match") or "").strip()
-            if inm.startswith("W/"):
-                inm = inm[2:].strip()
-            if inm == etag or inm.strip('"') == str(updated_at):
-                return Response(
-                    status_code=304,
-                    headers={"ETag": etag, "Cache-Control": "no-cache"},
-                )
+        if request is not None and _if_none_match_matches(request.headers.get("if-none-match") or "", etag):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "no-cache"},
+            )
         if response is not None:
             response.headers["ETag"] = etag
             response.headers["Cache-Control"] = "no-cache"

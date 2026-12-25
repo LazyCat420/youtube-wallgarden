@@ -11,7 +11,7 @@ WORKDIR /build
 COPY app/ app/
 RUN npx --yes terser@5.27.0 app/app.js -o app/app.min.js --compress --mangle \
     && for f in ontology.js ontologyRenderer.js taxonomy.js eraWindow.js discoverPersonalize.js discoverFeed.js; do \
-         npx --yes terser@5.27.0 "app/$f" -o "app/$f" --compress --mangle; \
+         npx --yes terser@5.27.0 "app/$f" -o "app/$f" --compress --mangle || exit 1; \
        done \
     && npx --yes clean-css-cli@5.6.3 app/app.css -o app/app.min.css
 

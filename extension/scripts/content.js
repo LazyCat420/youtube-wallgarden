@@ -279,9 +279,8 @@ function wirePopupMenuNode(node) {
         (node.closest && node.closest('ytd-popup-container, tp-yt-iron-dropdown, ytd-add-to-playlist-renderer'));
     if (!isPopupRelated) return;
 
-    const menuItems = node.matches && node.matches('ytd-menu-service-item-renderer, tp-yt-paper-item')
-        ? [node]
-        : (node.querySelectorAll ? node.querySelectorAll('ytd-menu-service-item-renderer, tp-yt-paper-item') : []);
+    const menuItems = [];
+    collectMatchingElements(node, 'ytd-menu-service-item-renderer, tp-yt-paper-item', menuItems);
     menuItems.forEach(item => {
         const text = item.textContent.trim().toLowerCase();
         if ((text.includes('not interested') || text.includes("don't recommend")) && !item.dataset.wallgardenHooked) {
@@ -296,9 +295,8 @@ function wirePopupMenuNode(node) {
         }
     });
 
-    const saveOptions = node.matches && node.matches('ytd-playlist-add-to-option-renderer')
-        ? [node]
-        : (node.querySelectorAll ? node.querySelectorAll('ytd-playlist-add-to-option-renderer') : []);
+    const saveOptions = [];
+    collectMatchingElements(node, 'ytd-playlist-add-to-option-renderer', saveOptions);
     saveOptions.forEach(wireSaveOptionNode);
 }
 
@@ -1461,6 +1459,8 @@ function processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shel
         wirePopupMenuNode(node);
         collectMatchingElements(node, videoSelectors, newVideoNodes);
         collectMatchingElements(node, fypCardSelectors, newFypNodes);
+        const parentCard = node.closest && node.closest(fypCardSelectors);
+        if (parentCard && (!parentCard.dataset || !parentCard.dataset.wgFypObserved)) newFypNodes.push(parentCard);
         collectMatchingElements(node, shelfSelectors, newShelfNodes);
     }
     if (newVideoNodes.length > 0) processVideos(newVideoNodes);
@@ -1477,15 +1477,15 @@ function startObserver() {
     const shelfSelectors = 'ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-rich-section-renderer';
     let pendingAddedNodes = [], rafId = null, watchMaintTimer = null;
 
-    const runWatchPageMaintenance = () => {
+    const runPageMaintenance = () => {
         watchMaintTimer = null;
+        if (settings.filterComments) filterComments();
         if (!location.pathname.startsWith('/watch')) return;
         const missingBar = COLLAPSIBLE_PANELS.some(p => {
             const host = document.querySelector(p.hostSelector);
             return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
         });
         if (missingBar) injectCollapseBars();
-        if (settings.filterComments) filterComments();
         ensureWatchPageButton();
         if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
     };
@@ -1495,6 +1495,7 @@ function startObserver() {
         for (let i = 0; i < mutations.length; i++) {
             const mutation = mutations[i];
             if (isIgnoredPlayerMutation(mutation.target)) continue;
+            if (mutation.target && mutation.target.closest && mutation.target.closest('.wg-save-wrap, .wg-collapse-bar')) continue;
             sawNonPlayerMutation = true;
             for (let j = 0; j < mutation.addedNodes.length; j++) {
                 const node = mutation.addedNodes[j];
@@ -1510,15 +1511,15 @@ function startObserver() {
                 processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shelfSelectors);
             });
         }
-        if (!watchMaintTimer && location.pathname.startsWith('/watch')) {
-            watchMaintTimer = setTimeout(runWatchPageMaintenance, 300);
+        if (!watchMaintTimer && (location.pathname.startsWith('/watch') || settings.filterComments)) {
+            watchMaintTimer = setTimeout(runPageMaintenance, 300);
         }
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
     processVideos(document.querySelectorAll(videoSelectors));
     processShelves(document.querySelectorAll(shelfSelectors));
-    if (location.pathname.startsWith('/watch')) runWatchPageMaintenance();
+    if (location.pathname.startsWith('/watch') || settings.filterComments) runPageMaintenance();
 
     setInterval(() => {
         if (location.pathname !== '/') return;
@@ -2139,10 +2140,11 @@ function rememberFypTerminal(videoId) {
 function observeFypCardElements(cards) {
     if (!_fypObserver || !cards) return;
     cards.forEach(card => {
-        if (card && card.dataset && !card.dataset.wgFypObserved) {
-            card.dataset.wgFypObserved = 'true';
-            _fypObserver.observe(card);
-        }
+        if (!card || !card.dataset || card.dataset.wgFypObserved) return;
+        const link = card.querySelector && card.querySelector('a#thumbnail, a#video-title-link, a[href*="/watch?v="]');
+        if (!link || !/[?&]v=[a-zA-Z0-9_-]{11}/.test(link.getAttribute('href') || '')) return;
+        card.dataset.wgFypObserved = 'true';
+        _fypObserver.observe(card);
     });
 }
 
@@ -2405,10 +2407,15 @@ function refreshWatchButtonState() {
     const main = wrap.querySelector('.wg-save-main');
     if (!main) return;
     const videoId = getVideoIdFromUrl();
-    const saved = videoId && appState.savedVideoIds.has(videoId);
-    main.querySelector('.wg-save-label').textContent = saved ? 'Saved' : 'Save';
-    main.style.background = saved ? 'rgba(46,125,70,0.35)' : 'rgba(255,255,255,0.1)';
-    wrap.querySelector('.wg-save-icon').textContent = saved ? '✓' : '🌿';
+    const saved = !!(videoId && appState.savedVideoIds.has(videoId));
+    const nextLabel = saved ? 'Saved' : 'Save';
+    const nextIcon = saved ? '✓' : '🌿';
+    const nextBg = saved ? 'rgba(46,125,70,0.35)' : 'rgba(255,255,255,0.1)';
+    const labelEl = main.querySelector('.wg-save-label');
+    const iconEl = wrap.querySelector('.wg-save-icon');
+    if (labelEl && labelEl.textContent !== nextLabel) labelEl.textContent = nextLabel;
+    if (iconEl && iconEl.textContent !== nextIcon) iconEl.textContent = nextIcon;
+    if (main.style.background !== nextBg) main.style.background = nextBg;
 }
 
 /** Inject the split "Save to Wallgarden" pill next to the Subscribe button. */
