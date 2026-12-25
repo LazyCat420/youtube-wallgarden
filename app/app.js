@@ -4122,20 +4122,21 @@ function wakeSmartFeedAfterSync(positiveTopicsBefore) {
 }
 
 function _wgApplyRemoteRatings(ratings) {
-    if (!state.ratingStates) state.ratingStates = {};
+    const nextStates = { ...(state.ratingStates || {}) };
     const changed = new Set();
     let ratingStatesMutated = false;
     Object.entries(ratings).forEach(([id, rec]) => {
         if (!rec || typeof rec.t !== "number") return;
-        const cur = state.ratingStates[id];
+        const cur = nextStates[id];
         if (!cur || rec.t > (cur.t || 0)) {
             if (!cur || cur.r !== rec.r) changed.add(id);
-            state.ratingStates[id] = rec;
+            nextStates[id] = rec;
             ratingStatesMutated = true;
         }
     });
     if (ratingStatesMutated) {
-        persistField("rating_states", state.ratingStates);
+        persistField("rating_states", nextStates);
+        state.ratingStates = nextStates;
         _wgRebuildFromRatingStates(changed);
     }
     if (changed.size > 0 && typeof document !== "undefined") {
@@ -4230,9 +4231,10 @@ function _wgApplyRemoteSimpleFields(fields) {
         }
     }
     if (fields.queue) {
-        if (!state.queueStates) state.queueStates = {};
-        if (_wgMergeLwwInto(state.queueStates, fields.queue)) {
-            persistField("queue_states", state.queueStates);
+        const nextQueue = { ...(state.queueStates || {}) };
+        if (_wgMergeLwwInto(nextQueue, fields.queue)) {
+            persistField("queue_states", nextQueue);
+            state.queueStates = nextQueue;
             _wgRebuildQueue();
         }
     }
@@ -5757,6 +5759,7 @@ async function syncFeeds() {
     const channelsToSync = [...state.channels];
     const totalChannelsToSync = channelsToSync.length;
     let succeededChannels = 0;
+    _channelsChangedDuringSync = false;
     const results = {};
     
     // Dynamic parallel chunks worker
@@ -5911,7 +5914,7 @@ async function syncFeeds() {
             autoBlockedNames.forEach(name => recordChannelNegative(name, "", "block", []));
         }
 
-        if (succeededChannels > 0 || totalChannelsToSync === 0) {
+        if ((succeededChannels > 0 || totalChannelsToSync === 0) && !_channelsChangedDuringSync) {
             state.cache.lastSync = Date.now();
         }
         saveCache();
@@ -6084,6 +6087,8 @@ function isChannelSubscribed(channelId, channelName) {
     return isChannelInList(state.channels, _subscribedChannelIndex, _subscribedChannelsVer, channelId, channelName);
 }
 
+let _channelsChangedDuringSync = false;
+
 /** Shared subscription toggle used by cards, channel view, and player sidebar. */
 function toggleChannelSubscription(channelId, channelName) {
     const cid = channelId || "";
@@ -6094,7 +6099,8 @@ function toggleChannelSubscription(channelId, channelName) {
         state.channels = (state.channels || []).filter(ch => !isSameChannelIdentity(ch, cid, cnameLower));
     } else {
         state.channels.push({ id: cid, name: cname });
-        if (state.cache) state.cache.lastSync = 0;
+        _channelsChangedDuringSync = true;
+        if (state.cache) { state.cache.lastSync = 0; saveCache(); }
     }
     saveChannels();
     updateSubCount();
@@ -7735,6 +7741,10 @@ function renderChannelDetailView(grid, shortsShelf, shortsGrid, emptyState) {
         channelVideos = state.cache.videos[channelId] || [];
         const channel = state.channels.find(ch => ch.id === channelId);
         if (channel) channelName = channel.name;
+        if (!state.cache.videos[channelId]) {
+            fetchChannelFeedOnDemand(channelId, channelName);
+            return;
+        }
     } else {
         const tempFeed = state.tempChannelFeeds && state.tempChannelFeeds[channelId];
         if (tempFeed) {
@@ -7893,7 +7903,7 @@ function renderSearchView(grid, shortsShelf, shortsGrid, emptyState) {
         allVideos = allVideos.filter(v => !isShortVideo(v));
         discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
     }
-    _displayedSearchVideoIds = new Set([...allVideos, ...discoverVideos, ...allShorts].map(v => v.id));
+    _displayedSearchVideoIds = new Set([...allVideos.slice(0, 120), ...discoverVideos, ...allShorts].map(v => v.id));
 
     const isSearchLoading = topicSearchLoading[queryTerm];
     if (allVideos.length === 0 && discoverVideos.length === 0 && isSearchLoading) {
@@ -8184,6 +8194,7 @@ function renderPlayerSidebar(inlinePlayer, video) {
 let _playAttemptFailed = false;
 let _playTriedMethods = new Set();
 let _ytActiveSeq = 0;
+let _playMethodGen = 0;
 
 // Display Video in Inline Player (above feed, no overlay)
 function playVideo(video) {
@@ -8547,7 +8558,8 @@ async function playViaStreamProxy(videoId, playerWrapper, reqSeq) {
 
         const videoEl = playerWrapper.querySelector("video");
         if (videoEl) {
-            const isActiveStream = () => expectedSeq === _playRequestSeq && state.currentlyPlayingId === videoId;
+            const methodGen = ++_playMethodGen;
+            const isActiveStream = () => expectedSeq === _playRequestSeq && methodGen === _playMethodGen && state.currentlyPlayingId === videoId;
             videoEl.addEventListener("play", () => {
                 if (!isActiveStream()) return;
                 state.isVideoPlaying = true;
@@ -8629,10 +8641,11 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
     const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
     if (expectedSeq !== _playRequestSeq) return;
     _playTriedMethods.add("embed");
+    _playMethodGen += 1;
     debug(`[Player] Using YouTube IFrame embed for ${videoId}`);
 
     const existingVideo = playerWrapper.querySelector("video");
-    if (existingVideo) { existingVideo.pause(); existingVideo.src = ""; }
+    if (existingVideo) { existingVideo.pause(); existingVideo.removeAttribute("src"); }
 
     if (
         !existingVideo &&
@@ -8679,6 +8692,8 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
             events: {
                 onStateChange: (event) => {
                     if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return;
+                    const evVid = event && event.target && typeof event.target.getVideoData === "function" && event.target.getVideoData()?.video_id;
+                    if (evVid && _ytCurrentVideoId && evVid !== _ytCurrentVideoId) return;
                     if (event.data === YT.PlayerState.ENDED) {
                         state.isVideoPlaying = false;
                         onPlaybackInactive();
@@ -8694,6 +8709,8 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
                 },
                 onError: (event) => {
                     if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return;
+                    const evVid = event && event.target && typeof event.target.getVideoData === "function" && event.target.getVideoData()?.video_id;
+                    if (evVid && _ytCurrentVideoId && evVid !== _ytCurrentVideoId) return;
                     const activeId = _ytCurrentVideoId || videoId;
                     const code = event && event.data;
                     console.warn(`[Player] YouTube embed failed with error code ${code} for ${activeId}`);
@@ -8764,8 +8781,17 @@ function loadYouTubeApi() {
     if (ytApiPromise) return ytApiPromise;
     ytApiPromise = new Promise((resolve, reject) => {
         let settled = false;
+        let createdTag = null;
         const finishOk = (yt) => { if (!settled) { settled = true; clearTimeout(timer); resolve(yt); } };
-        const finishErr = (err) => { if (!settled) { settled = true; clearTimeout(timer); ytApiPromise = null; reject(err); } };
+        const finishErr = (err) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                ytApiPromise = null;
+                if (createdTag && createdTag.parentNode) createdTag.remove();
+                reject(err);
+            }
+        };
         const timer = setTimeout(() => finishErr(new Error("YouTube IFrame API timeout")), 8000);
 
         const previousCallback = window.onYouTubeIframeAPIReady;
@@ -8781,6 +8807,7 @@ function loadYouTubeApi() {
         }
         if (!exists) {
             const tag = document.createElement('script');
+            createdTag = tag;
             tag.src = 'https://www.youtube.com/iframe_api';
             tag.onerror = () => finishErr(new Error("YouTube IFrame API script failed"));
             const firstScriptTag = scripts[0];
@@ -9630,7 +9657,6 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
         _searchDrops.push({ id: video.id, why: "duplicate_subscription" });
         return;
     }
-    if (video && video.id) _displayedSearchVideoIds.add(video.id);
     
     // Evaluate video score and matched topics
     const evaluation = getScoreAndMatches(video);
@@ -9660,6 +9686,7 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
         // Show up to 30 streaming short results
         if (shortsGrid.querySelectorAll(".discover-card").length < DISCOVER_BATCH_SIZE) {
             renderCard(enrichedVideo, shortsGrid);
+            if (enrichedVideo.id) _displayedSearchVideoIds.add(enrichedVideo.id);
         }
     } else {
         // Ensure discovery divider exists
@@ -9679,6 +9706,7 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
         }
 
         renderCard(enrichedVideo, grid);
+        if (enrichedVideo.id) _displayedSearchVideoIds.add(enrichedVideo.id);
     }
 }
 

@@ -56,6 +56,14 @@ def test_get_state_etag_and_304_not_modified():
         )
         assert isinstance(r304_star, Response) and r304_star.status_code == 304
 
+        # Comma inside a distinct quoted entity tag must NOT cause a false 304
+        r200_comma = sync_main.get_state(
+            "global",
+            request=_FakeReq({"if-none-match": '"other,2026-12-25T02:00:00+00:00"'}),
+            response=Response(),
+        )
+        assert isinstance(r200_comma, dict) and r200_comma["updatedAt"] == "2026-12-25T02:00:00+00:00"
+
         fake_doc = {
             "updatedAt": "2026-12-25T02:05:00+00:00",
             "ratings": {"vid1": {"r": 5, "t": 200}},

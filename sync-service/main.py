@@ -31,6 +31,7 @@ Merge model — signals are EVENTS, not a set:
 
 import json
 import os
+import re
 import threading
 import urllib.request
 from datetime import datetime, timezone
@@ -393,21 +394,24 @@ def post_feed_candidates(body: dict = Body(default={})):
 
 
 def _if_none_match_matches(header_value: str, current_etag: str) -> bool:
-    """RFC 9110 §13.1.2 weak comparison for If-None-Match (handles '*' and comma lists)."""
+    """RFC 9110 §13.1.2 weak comparison for If-None-Match (handles '*' and quoted lists)."""
     raw = (header_value or "").strip()
     if not raw:
         return False
     if raw == "*":
         return True
-    target = current_etag.strip()
-    if target.startswith("W/"):
-        target = target[2:].strip()
-    for token in raw.split(","):
-        cand = token.strip()
-        if cand.startswith("W/"):
-            cand = cand[2:].strip()
-        if cand == target or (cand.strip('"') and cand.strip('"') == target.strip('"')):
+    target_match = re.fullmatch(r'(?:W/)?"([^"]*)"', current_etag.strip())
+    target_opaque = target_match.group(1) if target_match else current_etag.strip().strip('"')
+    pos = 0
+    for m in re.finditer(r'(?:W/)?"([^"]*)"', raw):
+        between = raw[pos:m.start()].strip()
+        if pos > 0 and between != ",":
+            return False
+        if pos == 0 and between:
+            return False
+        if m.group(1) == target_opaque:
             return True
+        pos = m.end()
     return False
 
 
