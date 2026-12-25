@@ -15,6 +15,19 @@ const ICONS = {
     minimize: '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="10" y1="14" x2="3" y2="21"/>',
     play: '<polygon points="5 3 19 12 5 21 5 3" fill="currentColor"/>',
     pause: '<rect x="6" y="4" width="4" height="16" fill="currentColor"/><rect x="14" y="4" width="4" height="16" fill="currentColor"/>',
+    thumbsUp: '<path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/>',
+    thumbsDown: '<path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm12-3h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"/>',
+    userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>',
+    userMinus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="23" y1="11" x2="17" y2="11"/>',
+    folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+    ban: '<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>',
+    eyeOff: '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>',
+    helpCircle: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    xCircle: '<circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/>',
+    monitor: '<rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
 };
 
 function icon(name, size = 14, extraClass = "") {
@@ -156,6 +169,7 @@ let state = {
     currentlyPlayingId: null, // ID of currently playing video to avoid restarts on state updates
     currentlyPlayingVideo: null, // Full metadata object of currently playing video
     isMiniplayer: false, // Whether the player is in floating bottom-right miniplayer mode
+    isVideoPlaying: false, // True while inline HTML5/YouTube video is actively playing
     brainstormTopics: [], // Brainstormed topics from LLM
     brainstormLoading: false,
     lastBrainstormTime: 0,
@@ -185,6 +199,7 @@ let state = {
         useGoogleApiSearch: false,
         useYtdlp: true,
         muteShorts: false,
+        preferDirectStream: false,
         altPlayerInstance: "https://yewtu.be",
         weatherCity: "",
         llmEndpoint: "/agent/",
@@ -915,193 +930,60 @@ function adaptiveExploreShare(topics, likeCounts) {
     return { share, hits, expired, adapted: true };
 }
 
-/**
- * Compose the next slate of topics to fetch. Returns phrases (the queue stays
- * string[] for its .shift() consumers). Pure apart from Math.random inside
- * the weighted sampler and the ledger/like reads.
- */
-function composeTopicQueue(topics, n) {
-    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
-    const mixerOn = topicMixerOn();
-    const size = Math.max(1, n || QUEUE_COMPOSE.slate);
-    const likeCounts = buildTopicLikeCounts();
-    const now = Date.now();
-    // Probe cadence: every probeEvery-th composition drafts one retired or
-    // gated-but-unearned label, so a guess the gate shut out can still earn a
-    // play. The counter counts composition ATTEMPTS, not live slates: a feed
-    // with nothing live composes no slates at all, so a slate-only counter
-    // would never reach a due point and the pool could never be probed again.
-    // The per-label cooldown (7 d) is the real rate limit, so retries cannot
-    // multiply probes on a healthy feed — they only advance a dead one.
-    state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
-    // Persist with every attempt: a reload between probes must not forget how
-    // many have gone by since the last one. If storage is unavailable the
-    // in-memory sequence still governs this session; a reload then resumes from
-    // the last good value, so the cadence slips, never breaks.
-    try { persistField("topic_probe_seq", state.topicProbeSeq); }
-    catch (e) { debug(`[Topics] probe counter not persisted: ${e && e.message}`); }
-    const probeDue = (state.topicProbeSeq % TOPIC_RETIRE.probeEvery) === 0;
-    // Only a no-specific-token label is gated here: the single-token rule
-    // misfires on niche vocabulary ("aquascaping"), so those stay eligible in
-    // the adjacent band (topicRole) and are never retired.
-    const eligible = (topics || []).filter(t => t && t.weight > 0 && !isTopicRetired(t, now) &&
-        !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
-        (!isRetirableBroadTopic(t.phrase) || isBroadTopicEarned(t.phrase, likeCounts, t)));
-    if (!eligible.length) {
-        // Nothing live left: a due composition serves at most ONE probe label.
-        // The fill loop recomposes every 1.5 s on an empty queue, so the per-label
-        // cooldown is what keeps a dead feed from probing every few seconds.
-        if (!probeDue) return [];
-        let served = pickProbeCandidate(topics, now);
-        // Every candidate is cooling down: the least recently probed one is a
-        // last resort, at most once per day. The daily window is stamped by every
-        // dead-feed probe, so the fallback can only fire on a day without one.
-        // A label leaving cooldown is served regardless of this window: its own
-        // cooldown is the rate limit, so the window can never starve a feed.
-        const lastAt = Number(state.topicProbeLastResortAt);
-        const lastResortOpen = !(Number.isFinite(lastAt) && lastAt > 0 && now - lastAt < TOPIC_PROBE_LAST_RESORT_MS);
-        if (!served && lastResortOpen) {
-            served = (topics || []).filter(t => isProbeCandidate(t, now, likeCounts))
-                .sort((a, b) => topicProbeStamp(normalizeTopic(a.phrase)) - topicProbeStamp(normalizeTopic(b.phrase)))[0] || null;
-        }
-        if (!served) return [];
-        const phrase = served.phrase.toLowerCase();
-        state.topicProbeLastResortAt = now;
-        recordTopicProbe(phrase, now);
-        return [phrase];
+function pickDeadFeedProbe(topics, now, likeCounts) {
+    let served = pickProbeCandidate(topics, now);
+    const lastAt = Number(state.topicProbeLastResortAt);
+    const lastResortOpen = !(Number.isFinite(lastAt) && lastAt > 0 && now - lastAt < TOPIC_PROBE_LAST_RESORT_MS);
+    if (!served && lastResortOpen) {
+        served = (topics || []).filter(t => isProbeCandidate(t, now, likeCounts))
+            .sort((a, b) => topicProbeStamp(normalizeTopic(a.phrase)) - topicProbeStamp(normalizeTopic(b.phrase)))[0] || null;
     }
+    if (!served) return [];
+    const phrase = served.phrase.toLowerCase();
+    state.topicProbeLastResortAt = now;
+    recordTopicProbe(phrase, now);
+    return [phrase];
+}
 
-    const byRole = { core: [], adjacent: [], explore: [] };
-    eligible.forEach(t => byRole[topicRole(t, likeCounts)].push(t));
-
-    const explore = adaptiveExploreShare(topics, likeCounts);
-    const share = { ...QUEUE_COMPOSE.mix, explore: explore.share };
-    share.core += QUEUE_COMPOSE.mix.explore - explore.share;   // the delta stays with core
-    const quota = largestRemainderSlots(Math.min(size, eligible.length), share);
-
-    // Recency of success: use lastPlayAt (never rec.t, which updates on every
-    // passive impression and used to grant a permanent +50% bonus forever).
-    const lastSuccess = t => {
-        const k = normalizeTopic(t.phrase);
-        const rec = (state.topicSignals || {})[k];
-        const playAt = (rec && typeof rec.lastPlayAt === "number" && topicSignalTotal(k, "play") > 0)
-            ? rec.lastPlayAt : 0;
-        return Math.max(t.graduatedAt || 0, playAt);
-    };
-    // Recent-exposure cooldown against feedMix.shown (24 h) and the live pool
-    // so reloading the page drafts unseen topics from the catalog first.
+function buildRecentQueueExposure(now) {
     const recentClustersNear = new Set();
     const recentClustersWin = new Set();
     const recentStemsNear = new Set();
     const inPoolClusters = new Set();
-    if (mixerOn) {
-        const shownRows = (state.feedMix && Array.isArray(state.feedMix.shown))
-            ? state.feedMix.shown.slice(-MIX_WINDOW_SIZE) : [];
-        const nearStart = Math.max(0, shownRows.length - MIX_MIN_GAP);
-        shownRows.forEach((r, idxRow) => {
-            if (!r) return;
-            const age = now - (r.t || 0);
-            if (age < 0 || age > RECENT_SLATE_HORIZON_MS) return;
-            const rt = normalizeTopic(r.topic || "");
-            const rcl = rt ? topicClusterOf(rt) : (r.cluster || "");
-            if (rcl) {
-                recentClustersWin.add(rcl);
-                if (idxRow >= nearStart) recentClustersNear.add(rcl);
-            }
-            if (idxRow >= nearStart && rt) {
-                topicDistinctiveStems(rt).forEach(s => recentStemsNear.add(s));
-            }
-        });
-        (state.smartFeedSuggestionPool || []).forEach(v => {
-            const vt = normalizeTopic(v && (v._topic || v.discoveryTopic || ""));
-            if (vt) inPoolClusters.add(topicClusterOf(vt));
-        });
-    }
-    const score = t => {
-        const ls = lastSuccess(t);
-        const bonus = ls ? 0.5 * Math.exp(-(now - ls) / QUEUE_COMPOSE.successHalfLifeMs) : 0;
-        let s = Math.max(0.1, t.weight) * (1 + bonus);
-        if (mixerOn) {
-            const k = normalizeTopic(t.phrase);
-            const cl = topicClusterOf(k);
-            if (recentClustersNear.has(cl)) s *= 0.15;
-            else if (recentClustersWin.has(cl)) s *= 0.35;
-            if (inPoolClusters.has(cl)) s *= 0.25;
-            if (!recentClustersNear.has(cl) && topicDistinctiveStems(k).some(st => recentStemsNear.has(st))) {
-                s *= 0.5;
-            }
+    const shownRows = (state.feedMix && Array.isArray(state.feedMix.shown))
+        ? state.feedMix.shown.slice(-MIX_WINDOW_SIZE) : [];
+    const nearStart = Math.max(0, shownRows.length - MIX_MIN_GAP);
+    shownRows.forEach((r, idxRow) => {
+        if (!r) return;
+        const age = now - (r.t || 0);
+        if (age < 0 || age > RECENT_SLATE_HORIZON_MS) return;
+        const rt = normalizeTopic(r.topic || "");
+        const rcl = rt ? topicClusterOf(rt) : (r.cluster || "");
+        if (rcl) {
+            recentClustersWin.add(rcl);
+            if (idxRow >= nearStart) recentClustersNear.add(rcl);
         }
-        return Math.max(0.01, s);
-    };
-    const pick = (list, k, taken) => {
-        if (k <= 0 || !list.length) return [];
-        const fresh = list.filter(t => !taken.has(normalizeTopic(t.phrase)));
-        if (!fresh.length) return [];
-        return getWeightedRandomTopics(fresh, score).slice(0, k);
-    };
+        if (idxRow >= nearStart && rt) {
+            topicDistinctiveStems(rt).forEach(s => recentStemsNear.add(s));
+        }
+    });
+    (state.smartFeedSuggestionPool || []).forEach(v => {
+        const vt = normalizeTopic(v && (v._topic || v.discoveryTopic || ""));
+        if (vt) inPoolClusters.add(topicClusterOf(vt));
+    });
+    return { recentClustersNear, recentClustersWin, recentStemsNear, inPoolClusters };
+}
 
-    const taken = new Set();
-    const picked = { core: [], adjacent: [], explore: [] };
-    const takeAll = (role, phrases) => { phrases.forEach(p => { taken.add(p); picked[role].push(p); }); };
-
-    // Core, calibrated across liked clusters by like share. Half the core band
-    // is reserved for like/hand-earned topics so a brainstorm batch cannot
-    // crowd out the evidence the feed is supposed to follow.
-    const idx = buildLikedClusterShareIndex();
-    const clusterNames = Object.keys(idx.share).filter(k => idx.share[k] > 0);
-    const coreLiked = byRole.core.filter(t => isLikeEarnedTopic(t, likeCounts));
-    const coreOther = byRole.core.filter(t => !isLikeEarnedTopic(t, likeCounts));
-    const likedQuota = Math.min(coreLiked.length, Math.max(0, Math.ceil(quota.core / 2)));
-    // Calibrate over the like-earned core when there is one; legacy pools with
-    // no provenance still calibrate the whole core band, as before.
-    const calibPool = coreLiked.length ? coreLiked : byRole.core;
-    const calibQuota = coreLiked.length ? likedQuota : quota.core;
-    if (clusterNames.length && calibQuota > 0) {
-        const perCluster = largestRemainderSlots(calibQuota, idx.share);
-        clusterNames.forEach(name => {
-            const pool = calibPool.filter(t => likedClusterOfTopic(t, idx) === name);
-            takeAll("core", pick(pool, perCluster[name] || 0, taken));
-        });
-    }
-    takeAll("core", pick(coreLiked, likedQuota - picked.core.length, taken));
-    takeAll("core", pick(coreOther, quota.core - picked.core.length, taken));
-    takeAll("core", pick(byRole.core, quota.core - picked.core.length, taken));
-    takeAll("adjacent", pick(byRole.adjacent, quota.adjacent, taken));
-    takeAll("explore", pick(byRole.explore, quota.explore, taken));
-
-    // Shortfall in any role fills from core, then adjacent, then explore.
-    let want = Math.min(size, eligible.length) - taken.size;
-    for (const role of ["core", "adjacent", "explore"]) {
-        if (want <= 0) break;
-        const more = pick(byRole[role], want, taken);
-        takeAll(role, more);
-        want -= more.length;
-    }
-
-    // The cap must use the SAME key calibration used: a topic's stored
-    // `cluster` stamp wins; only unstamped topics fall back to the phrase map.
-    const clusterKeyOf = (p) => {
-        const k = normalizeTopic(p);
-        const t = (topics || []).find(x => normalizeTopic(x.phrase) === k);
-        if (t && t.cluster) return t.cluster;
-        return topicClusterOf(p);
-    };
-    let nClusters = 1;
-    let capQ = Infinity;
-    if (mixerOn) {
-    // ── Cluster caps (§4.5, tightened for gap-15) ──
-    // When at least `size` distinct clusters are present, allow at most 1 topic
-    // per cluster so the queue spans maximum breadth; otherwise cap at 10%
-    // (water-filled so small 2-cluster catalogs stay satisfiable and calibrated).
+function enforceQueueClusterCaps(picked, eligible, byRole, size, taken, clusterKeyOf, pick, takeAll) {
     const allPicked = [...picked.core, ...picked.adjacent, ...picked.explore];
     const clusterCount = {};
     allPicked.forEach(p => { const cl = clusterKeyOf(p); clusterCount[cl] = (clusterCount[cl] || 0) + 1; });
     const eligibleClusterCount = Math.max(1, new Set(eligible.map(t => clusterKeyOf(t.phrase))).size);
-    nClusters = Math.max(1, new Set(allPicked.map(p => clusterKeyOf(p))).size);
-    capQ = eligibleClusterCount >= size
+    const nClusters = Math.max(1, new Set(allPicked.map(p => clusterKeyOf(p))).size);
+    const capQ = eligibleClusterCount >= size
         ? 1
         : Math.max(Math.ceil(size * 0.1), Math.ceil(size / Math.max(nClusters, eligibleClusterCount)));
-    const deferred = []; // { p, role } so short-supply re-adds keep their band
+    const deferred = [];
     ["core", "adjacent", "explore"].forEach(role => {
         const rolePicks = picked[role];
         for (let i = rolePicks.length - 1; i >= 0; i--) {
@@ -1112,9 +994,6 @@ function composeTopicQueue(topics, n) {
             }
         }
     });
-    // Refill the freed slots from eligible topics that stay under the cap,
-    // prioritizing each role's own deferred count before spilling across roles
-    // so cluster-cap deferrals never drain adjacent/explore seats into core.
     const fillUnderCap = (role, want) => {
         if (want <= 0) return;
         const underCapCandidates = byRole[role].filter(t => {
@@ -1147,121 +1026,214 @@ function composeTopicQueue(topics, n) {
         fillUnderCap(role, freed);
         freed -= picked[role].length - before;
     }
-    // Genuinely short supply: put back only the slots still unfilled (freed),
-    // not every deferred topic — refills already consumed some of them.
     if (freed > 0) deferred.slice(0, freed).forEach(({ p, role }) => picked[role].push(p));
+    return { nClusters, capQ };
+}
+
+function spaceQueueByClusterAndStem(queue, nClusters, clusterKeyOf) {
+    const localDf = {};
+    queue.forEach(p => new Set(subjectTokens(p)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; }));
+    const stemsOf = new Map(queue.map(p => [p, topicDistinctiveStems(p, localDf, queue.length)]));
+    const targetGap = Math.min(MIX_MIN_GAP, Math.max(1, nClusters - 1));
+    const fitsAt = (pos, phrase, gap, checkStems) => {
+        const cl = clusterKeyOf(phrase);
+        const st = checkStems ? (stemsOf.get(phrase) || []) : [];
+        const start = Math.max(0, pos - gap);
+        for (let k = start; k < pos; k++) {
+            if (clusterKeyOf(queue[k]) === cl) return false;
+            if (st.length) {
+                const prevSt = stemsOf.get(queue[k]) || [];
+                if (st.some(w => prevSt.includes(w))) return false;
+            }
+        }
+        return true;
+    };
+    const fitsWindow = (pos, phrase, gap, checkStems, ignorePos) => {
+        const cl = clusterKeyOf(phrase);
+        const st = checkStems ? (stemsOf.get(phrase) || []) : [];
+        const lo = Math.max(0, pos - gap);
+        const hi = Math.min(queue.length - 1, pos + gap);
+        for (let nearPos = lo; nearPos <= hi; nearPos++) {
+            if (nearPos === pos || nearPos === ignorePos) continue;
+            if (clusterKeyOf(queue[nearPos]) === cl) return false;
+            if (st.length) {
+                const nearStems = stemsOf.get(queue[nearPos]) || [];
+                if (st.some(w => nearStems.includes(w))) return false;
+            }
+        }
+        return true;
+    };
+    const steps = [[targetGap, true], [targetGap, false], [Math.min(6, targetGap), false], [1, false]];
+    for (let i = 1; i < queue.length; i++) {
+        if (fitsAt(i, queue[i], targetGap, true)) continue;
+        let swapIdx = -1;
+        for (const [g, cs] of steps) {
+            if (g < 1) continue;
+            for (let j = i + 1; j < queue.length; j++) {
+                if (fitsAt(i, queue[j], g, cs)) { swapIdx = j; break; }
+            }
+            if (swapIdx !== -1) break;
+        }
+        if (swapIdx !== -1) {
+            [queue[i], queue[swapIdx]] = [queue[swapIdx], queue[i]];
+        } else {
+            const clI = clusterKeyOf(queue[i]);
+            const stI = stemsOf.get(queue[i]) || [];
+            for (let k = Math.max(0, i - targetGap); k < i; k++) {
+                const sameCl = clusterKeyOf(queue[k]) === clI;
+                const sameSt = stI.length && (stemsOf.get(queue[k]) || []).some(w => stI.includes(w));
+                if (!sameCl && !sameSt) continue;
+                let moved = false;
+                for (let m = 0; m < Math.max(0, i - targetGap); m++) {
+                    if (fitsWindow(m, queue[k], targetGap, true, k) && fitsWindow(k, queue[m], targetGap, true, m)) {
+                        [queue[k], queue[m]] = [queue[m], queue[k]];
+                        moved = true;
+                        break;
+                    }
+                }
+                if (moved) break;
+            }
+        }
+    }
+}
+
+function insertDueQueueProbe(queue, picked, topics, taken, size, now) {
+    const exclude = new Set(queue.map(p => normalizeTopic(p)));
+    taken.forEach(p => exclude.add(normalizeTopic(p)));
+    const probeT = pickProbeCandidate(topics, now, exclude);
+    if (!probeT) return 0;
+    let placed = true;
+    if (queue.length >= size) {
+        placed = false;
+        for (const role of ["explore", "adjacent"]) {
+            const band = new Set(picked[role]);
+            let at = -1;
+            for (let i = queue.length - 1; i >= 0; i--) if (band.has(queue[i])) { at = i; break; }
+            if (at === -1) continue;
+            const gone = queue.splice(at, 1)[0];
+            picked[role].splice(picked[role].indexOf(gone), 1);
+            placed = true;
+            break;
+        }
+    }
+    if (!placed) return 0;
+    const probe = probeT.phrase.toLowerCase();
+    queue.unshift(probe);
+    recordTopicProbe(probe, now);
+    return 1;
+}
+
+/**
+ * Compose the next slate of topics to fetch. Returns phrases (the queue stays
+ * string[] for its .shift() consumers).
+ */
+function composeTopicQueue(topics, n) {
+    try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
+    const mixerOn = topicMixerOn();
+    const size = Math.max(1, n || QUEUE_COMPOSE.slate);
+    const likeCounts = buildTopicLikeCounts();
+    const now = Date.now();
+    state.topicProbeSeq = Number(state.topicProbeSeq || 0) + 1;
+    try { persistField("topic_probe_seq", state.topicProbeSeq); }
+    catch (e) { debug(`[Topics] probe counter not persisted: ${e && e.message}`); }
+    const probeDue = (state.topicProbeSeq % TOPIC_RETIRE.probeEvery) === 0;
+
+    const eligible = (topics || []).filter(t => t && t.weight > 0 && !isTopicRetired(t, now) &&
+        !isBurned(t.phrase) && !isIgnoredTopic(t.phrase, likeCounts) &&
+        (!isRetirableBroadTopic(t.phrase) || isBroadTopicEarned(t.phrase, likeCounts, t)));
+    if (!eligible.length) {
+        return probeDue ? pickDeadFeedProbe(topics, now, likeCounts) : [];
     }
 
-    // Interleave so explore is spread through the slate, not clumped at the end.
+    const byRole = { core: [], adjacent: [], explore: [] };
+    eligible.forEach(t => byRole[topicRole(t, likeCounts)].push(t));
+
+    const explore = adaptiveExploreShare(topics, likeCounts);
+    const share = { ...QUEUE_COMPOSE.mix, explore: explore.share };
+    share.core += QUEUE_COMPOSE.mix.explore - explore.share;
+    const quota = largestRemainderSlots(Math.min(size, eligible.length), share);
+
+    const exposure = mixerOn ? buildRecentQueueExposure(now) : null;
+    const score = t => {
+        const k = normalizeTopic(t.phrase);
+        const rec = (state.topicSignals || {})[k];
+        const playAt = (rec && typeof rec.lastPlayAt === "number" && topicSignalTotal(k, "play") > 0) ? rec.lastPlayAt : 0;
+        const ls = Math.max(t.graduatedAt || 0, playAt);
+        const bonus = ls ? 0.5 * Math.exp(-(now - ls) / QUEUE_COMPOSE.successHalfLifeMs) : 0;
+        let s = Math.max(0.1, t.weight) * (1 + bonus);
+        if (exposure) {
+            const cl = topicClusterOf(k);
+            if (exposure.recentClustersNear.has(cl)) s *= 0.15;
+            else if (exposure.recentClustersWin.has(cl)) s *= 0.35;
+            if (exposure.inPoolClusters.has(cl)) s *= 0.25;
+            if (!exposure.recentClustersNear.has(cl) && topicDistinctiveStems(k).some(st => exposure.recentStemsNear.has(st))) {
+                s *= 0.5;
+            }
+        }
+        return Math.max(0.01, s);
+    };
+    const pick = (list, k, taken) => {
+        if (k <= 0 || !list.length) return [];
+        const fresh = list.filter(t => !taken.has(normalizeTopic(t.phrase)));
+        return fresh.length ? getWeightedRandomTopics(fresh, score).slice(0, k) : [];
+    };
+
+    const taken = new Set();
+    const picked = { core: [], adjacent: [], explore: [] };
+    const takeAll = (role, phrases) => { phrases.forEach(p => { taken.add(p); picked[role].push(p); }); };
+
+    const idx = buildLikedClusterShareIndex();
+    const clusterNames = Object.keys(idx.share).filter(k => idx.share[k] > 0);
+    const coreLiked = byRole.core.filter(t => isLikeEarnedTopic(t, likeCounts));
+    const coreOther = byRole.core.filter(t => !isLikeEarnedTopic(t, likeCounts));
+    const likedQuota = Math.min(coreLiked.length, Math.max(0, Math.ceil(quota.core / 2)));
+    const calibPool = coreLiked.length ? coreLiked : byRole.core;
+    const calibQuota = coreLiked.length ? likedQuota : quota.core;
+    if (clusterNames.length && calibQuota > 0) {
+        const perCluster = largestRemainderSlots(calibQuota, idx.share);
+        clusterNames.forEach(name => {
+            const pool = calibPool.filter(t => likedClusterOfTopic(t, idx) === name);
+            takeAll("core", pick(pool, perCluster[name] || 0, taken));
+        });
+    }
+    takeAll("core", pick(coreLiked, likedQuota - picked.core.length, taken));
+    takeAll("core", pick(coreOther, quota.core - picked.core.length, taken));
+    takeAll("core", pick(byRole.core, quota.core - picked.core.length, taken));
+    takeAll("adjacent", pick(byRole.adjacent, quota.adjacent, taken));
+    takeAll("explore", pick(byRole.explore, quota.explore, taken));
+
+    let want = Math.min(size, eligible.length) - taken.size;
+    for (const role of ["core", "adjacent", "explore"]) {
+        if (want <= 0) break;
+        const more = pick(byRole[role], want, taken);
+        takeAll(role, more);
+        want -= more.length;
+    }
+
+    // Pre-build O(1) phrase -> cluster map instead of linear topics.find() inside O(Q^2) loops.
+    const phraseToCluster = new Map();
+    (topics || []).forEach(x => {
+        if (x && x.phrase && x.cluster) {
+            const k = normalizeTopic(x.phrase);
+            if (!phraseToCluster.has(k)) phraseToCluster.set(k, x.cluster);
+        }
+    });
+    const clusterKeyOf = (p) => {
+        const k = normalizeTopic(p);
+        return phraseToCluster.get(k) || topicClusterOf(k);
+    };
+
+    let nClusters = 1;
+    let capQ = Infinity;
+    if (mixerOn) {
+        ({ nClusters, capQ } = enforceQueueClusterCaps(picked, eligible, byRole, size, taken, clusterKeyOf, pick, takeAll));
+    }
+
     const queue = interleaveArrays(picked.core, picked.adjacent, picked.explore);
-
-    // Windowed cluster + distinctive-stem spacing pass across the queue.
-    // Skipped when the queue only spans two clusters so 2-cluster calibration
-    // order stays intact.
     if (mixerOn && nClusters >= 3) {
-        const localDf = {};
-        queue.forEach(p => new Set(subjectTokens(p)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; }));
-        const stemsOf = new Map(queue.map(p => [p, topicDistinctiveStems(p, localDf, queue.length)]));
-        const targetGap = Math.min(MIX_MIN_GAP, Math.max(1, nClusters - 1));
-        const fitsAt = (pos, phrase, gap, checkStems) => {
-            const cl = clusterKeyOf(phrase);
-            const st = checkStems ? (stemsOf.get(phrase) || []) : [];
-            const start = Math.max(0, pos - gap);
-            for (let k = start; k < pos; k++) {
-                if (clusterKeyOf(queue[k]) === cl) return false;
-                if (st.length) {
-                    const prevSt = stemsOf.get(queue[k]) || [];
-                    if (st.some(w => prevSt.includes(w))) return false;
-                }
-            }
-            return true;
-        };
-        for (let i = 1; i < queue.length; i++) {
-            if (fitsAt(i, queue[i], targetGap, true)) continue;
-            let swapIdx = -1;
-            const steps = [
-                [targetGap, true],
-                [targetGap, false],
-                [Math.min(6, targetGap), false],
-                [1, false]
-            ];
-            for (const [g, cs] of steps) {
-                if (g < 1) continue;
-                for (let j = i + 1; j < queue.length; j++) {
-                    if (fitsAt(i, queue[j], g, cs)) { swapIdx = j; break; }
-                }
-                if (swapIdx !== -1) break;
-            }
-            if (swapIdx !== -1) {
-                [queue[i], queue[swapIdx]] = [queue[swapIdx], queue[i]];
-            } else {
-                // Tail collision (no j > i available): try moving the earlier
-                // colliding item k toward index 0 so both end up >= targetGap apart.
-                const clI = clusterKeyOf(queue[i]);
-                const stI = stemsOf.get(queue[i]) || [];
-                const fitsWindow = (pos, phrase, gap, checkStems, ignorePos) => {
-                    const cl = clusterKeyOf(phrase);
-                    const st = checkStems ? (stemsOf.get(phrase) || []) : [];
-                    const lo = Math.max(0, pos - gap);
-                    const hi = Math.min(queue.length - 1, pos + gap);
-                    for (let nearPos = lo; nearPos <= hi; nearPos++) {
-                        if (nearPos === pos || nearPos === ignorePos) continue;
-                        if (clusterKeyOf(queue[nearPos]) === cl) return false;
-                        if (st.length) {
-                            const nearStems = stemsOf.get(queue[nearPos]) || [];
-                            if (st.some(w => nearStems.includes(w))) return false;
-                        }
-                    }
-                    return true;
-                };
-                for (let k = Math.max(0, i - targetGap); k < i; k++) {
-                    const sameCl = clusterKeyOf(queue[k]) === clI;
-                    const sameSt = stI.length && (stemsOf.get(queue[k]) || []).some(w => stI.includes(w));
-                    if (!sameCl && !sameSt) continue;
-                    let moved = false;
-                    for (let m = 0; m < Math.max(0, i - targetGap); m++) {
-                        if (fitsWindow(m, queue[k], targetGap, true, k) && fitsWindow(k, queue[m], targetGap, true, m)) {
-                            [queue[k], queue[m]] = [queue[m], queue[k]];
-                            moved = true;
-                            break;
-                        }
-                    }
-                    if (moved) break;
-                }
-            }
-        }
+        spaceQueueByClusterAndStem(queue, nClusters, clusterKeyOf);
     }
-    let probed = 0;
-    if (probeDue && queue.length) {
-        const exclude = new Set(queue.map(p => normalizeTopic(p)));
-        taken.forEach(p => exclude.add(normalizeTopic(p)));
-        const probeT = pickProbeCandidate(topics, now, exclude);
-        if (probeT) {
-            // The probe leads the slate so the next fetch round retrieves it.
-            // A full slate gives up its last explore (else adjacent) seat; a
-            // slate of core evidence only is never displaced.
-            let placed = true;
-            if (queue.length >= size) {
-                placed = false;
-                for (const role of ["explore", "adjacent"]) {
-                    const band = new Set(picked[role]);
-                    let at = -1;
-                    for (let i = queue.length - 1; i >= 0; i--) if (band.has(queue[i])) { at = i; break; }
-                    if (at === -1) continue;
-                    const gone = queue.splice(at, 1)[0];
-                    picked[role].splice(picked[role].indexOf(gone), 1);
-                    placed = true;
-                    break;
-                }
-            }
-            if (placed) {
-                const probe = probeT.phrase.toLowerCase();
-                queue.unshift(probe);
-                probed = 1;
-                recordTopicProbe(probe, now);
-            }
-        }
-    }
+    const probed = (probeDue && queue.length) ? insertDueQueueProbe(queue, picked, topics, taken, size, now) : 0;
     debug(`[Topics] composed queue of ${queue.length}: core ${picked.core.length}, adjacent ${picked.adjacent.length}, explore ${picked.explore.length}, probe ${probed} (explore share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? ", adapted" : ""}; cluster cap ${capQ})`);
     return queue;
 }
@@ -1365,15 +1337,93 @@ function initSmartFeed() {
 // /scraper/collect channel traffic never races the cold topic fan.
 const BOOT_FEED_SYNC_MAX_WAIT_MS = 5000;
 const BOOT_FEED_SYNC_POLL_MS = 250;
+const BOOT_FEED_SYNC_FRESH_MS = 30 * 60e3;
+let _deferredBootSyncPending = false;
+let _deferredPreloadPending = false;
+
+/** True while a video is actively playing in full Watch Mode (not Miniplayer). */
+function isWatchModePlaying() {
+    return !!(state.currentlyPlayingId && state.isVideoPlaying && !state.isMiniplayer);
+}
+
+/** Resume background work deferred while a video was playing in Watch Mode. */
+function onPlaybackInactive() {
+    if (isWatchModePlaying()) return;
+    if (_deferredBootSyncPending) {
+        _deferredBootSyncPending = false;
+        syncFeeds();
+    }
+    if (_deferredPreloadPending) {
+        _deferredPreloadPending = false;
+        if (state.currentView === "smart-feed" && !state.smartFeedPreloadLoading) {
+            armSmartFeedPreloadRetry();
+        }
+    }
+}
+
+/** Schedule low-priority work when the main thread is idle. */
+function scheduleIdleTask(fn, timeoutMs) {
+    if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(() => fn(), { timeout: timeoutMs || 300 });
+    } else {
+        setTimeout(fn, 50);
+    }
+}
+
+/** Ensure the Discovery Feed header + #suggestions-grid exist inside #video-grid. */
+function ensureSmartFeedGrid(grid) {
+    const targetGrid = grid || (typeof document !== "undefined" ? document.getElementById("video-grid") : null);
+    if (!targetGrid) return null;
+    let suggestionsHeader = targetGrid.querySelector(".suggestions-section-header");
+    let suggestionsGrid = document.getElementById("suggestions-grid");
+    if (!suggestionsHeader || !suggestionsGrid) {
+        targetGrid.innerHTML = "";
+        suggestionsHeader = document.createElement("div");
+        suggestionsHeader.className = "suggestions-section-header";
+        suggestionsHeader.style.gridColumn = "1 / -1";
+        suggestionsHeader.innerHTML = `
+                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
+                    <div style="display: flex; align-items: center; gap: 0.5rem;">
+                        <h2 class="discover-section-title" style="font-size: 1.15rem; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 0.5rem;">
+                            <span>Discovery Feed</span>
+                        </h2>
+                        <span class="suggestions-badge">AI Discovery</span>
+                    </div>
+                    <span style="font-size: 0.8rem; color: var(--text-muted);">Based on your topics & interests</span>
+                </div>
+            `;
+        targetGrid.appendChild(suggestionsHeader);
+
+        suggestionsGrid = document.createElement("div");
+        suggestionsGrid.id = "suggestions-grid";
+        suggestionsGrid.className = "video-grid";
+        targetGrid.appendChild(suggestionsGrid);
+    }
+    return suggestionsGrid;
+}
+
+function isSubscriptionCacheFresh() {
+    const lastSync = (state.cache && state.cache.lastSync) || 0;
+    return lastSync > 0 && (Date.now() - lastSync) < BOOT_FEED_SYNC_FRESH_MS;
+}
 
 /** Run the load-time syncFeeds once the first Discovery row is up, or after
- *  BOOT_FEED_SYNC_MAX_WAIT_MS; any other view syncs at once. */
+ *  BOOT_FEED_SYNC_MAX_WAIT_MS; skips when the cached subscriptions are fresh
+ *  (<30 min) and defers if actively watching in Watch Mode. */
 function scheduleBootFeedSync() {
+    if (isSubscriptionCacheFresh()) {
+        debug("[Boot Sync] Subscription cache is fresh; skipping boot syncFeeds.");
+        return;
+    }
     const started = Date.now();
     const tick = () => {
         const rowReady = state.currentView !== "smart-feed" ||
             (state.smartFeedVideos || []).length >= SMART_FEED_BATCH_SIZE;
         if (rowReady || Date.now() - started >= BOOT_FEED_SYNC_MAX_WAIT_MS) {
+            if (isWatchModePlaying()) {
+                _deferredBootSyncPending = true;
+                return;
+            }
             syncFeeds();
             return;
         }
@@ -1384,15 +1434,17 @@ function scheduleBootFeedSync() {
 
 /** Boot work that must not delay the first paint: runs one task after renderFeed. */
 function runDeferredBootWork() {
-    // Event wiring and cross-browser sync are not needed for the first paint;
-    // bind them on the next task after renderFeed so clicks/keyboard still
-    // work before any realistic user interaction.
+    // Event wiring and suggestions run right away so the UI is interactive;
+    // low-priority background network calls yield to idle time so they never
+    // compete with the cold-start 3-topic fan and initial thumbnails.
     setupEventListeners();
-    startCrossBrowserSync();
-    fetchWallgardenModels();
     renderSearchSuggestions();
-    fetchWeather();
-    fetchGoogleApiKey();
+    scheduleIdleTask(() => {
+        startCrossBrowserSync();
+        fetchWallgardenModels();
+        fetchWeather();
+        fetchGoogleApiKey();
+    }, 300);
 }
 
 // Initialize Application
@@ -1404,6 +1456,12 @@ document.addEventListener("DOMContentLoaded", () => {
     // Existing profiles carry a topic pool that has been growing unbounded
     // since day one; clear the silt before anything reads from it.
     pruneTopicPool();
+    // Pre-create #suggestions-grid before initSmartFeed() so synchronous
+    // fast-fan cache hits paint directly into it instead of being wiped and
+    // rebuilt by renderFeed() a millisecond later.
+    if (state.currentView === "smart-feed" && (state.topics || []).some(t => t && t.weight > 0)) {
+        ensureSmartFeedGrid();
+    }
     initSmartFeed();
     updateSubCount();
 
@@ -1764,27 +1822,55 @@ function extractRejectedFacets(burnedPhrase) {
     return { protectedAnchors, extracted };
 }
 
+let _rejectedFacetRegexCache = { ref: null, sig: "", entries: [] };
+
+function getCompiledRejectedFacets() {
+    const map = state.rejectedFacets;
+    if (!map || typeof map !== "object") return [];
+    const keys = Object.keys(map);
+    if (!keys.length) return [];
+    let sig = String(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const rec = map[k];
+        const del = rec && rec.deleted ? "1" : "0";
+        const alLen = rec && Array.isArray(rec.aliases) ? rec.aliases.length : 0;
+        sig += "|" + k + ":" + del + ":" + alLen;
+    }
+    if (_rejectedFacetRegexCache.ref === map && _rejectedFacetRegexCache.sig === sig) {
+        return _rejectedFacetRegexCache.entries;
+    }
+    const entries = [];
+    for (let i = 0; i < keys.length; i++) {
+        const facet = keys[i];
+        const rec = map[facet];
+        if (!rec || rec.deleted) continue;
+        const aliases = Array.isArray(rec.aliases) && rec.aliases.length ? rec.aliases : [facet];
+        for (let j = 0; j < aliases.length; j++) {
+            const alNorm = normalizeTopic(String(aliases[j] || ""));
+            if (!alNorm) continue;
+            const escaped = alNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            entries.push({
+                facet,
+                regex: new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i")
+            });
+        }
+    }
+    _rejectedFacetRegexCache = { ref: map, sig, entries };
+    return entries;
+}
+
 /**
  * Returns the rejected facet key if `text` contains any active rejected facet
  * or one of its association aliases on word boundaries; otherwise null.
  */
 function isRejectedByFacet(text) {
-    if (!text || !state.rejectedFacets || typeof state.rejectedFacets !== "object") return null;
+    if (!text) return null;
     const norm = normalizeTopic(text);
     if (!norm) return null;
-    const facets = Object.entries(state.rejectedFacets);
-    if (facets.length === 0) return null;
-
-    for (const [facet, rec] of facets) {
-        if (!rec || rec.deleted) continue;
-        const aliases = Array.isArray(rec.aliases) && rec.aliases.length ? rec.aliases : [facet];
-        for (const al of aliases) {
-            const alNorm = normalizeTopic(String(al || ""));
-            if (!alNorm) continue;
-            const escaped = alNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i");
-            if (re.test(norm)) return facet;
-        }
+    const entries = getCompiledRejectedFacets();
+    for (let i = 0; i < entries.length; i++) {
+        if (entries[i].regex.test(norm)) return entries[i].facet;
     }
     return null;
 }
@@ -2368,8 +2454,11 @@ function initProfiles() {
         state.profiles.unshift("default");
     }
     
-    // Save sanitized list back to storage
-    localStorage.setItem("wallgarden_profiles", JSON.stringify(state.profiles));
+    // Save sanitized list back to storage only when it actually changed
+    const serializedProfiles = JSON.stringify(state.profiles);
+    if (rawProfiles !== serializedProfiles) {
+        localStorage.setItem("wallgarden_profiles", serializedProfiles);
+    }
     
     const rawCurrentProfile = localStorage.getItem("wallgarden_current_profile");
     state.currentProfile = rawCurrentProfile || "default";
@@ -2381,251 +2470,97 @@ function initProfiles() {
 }
 
 // Load variables from Local Storage
-function loadState() {
-    initProfiles();
-    
-    // Migration helper
-    function getStoredItem(key) {
-        const prefixedKey = getProfileKey(key);
-        let storedValue = localStorage.getItem(prefixedKey);
-        if (storedValue === null && state.currentProfile === "default") {
-            // Check legacy un-prefixed key
-            const legacyVal = localStorage.getItem(`wallgarden_${key}`);
-            if (legacyVal !== null) {
-                debug(`[Profile Migration] Migrating legacy key wallgarden_${key} to ${prefixedKey}`);
-                localStorage.setItem(prefixedKey, legacyVal);
-                storedValue = legacyVal;
-            }
+function getProfileStoredItem(key) {
+    const prefixedKey = getProfileKey(key);
+    let storedValue = localStorage.getItem(prefixedKey);
+    if (storedValue === null && state.currentProfile === "default") {
+        // Check legacy un-prefixed key
+        const legacyVal = localStorage.getItem(`wallgarden_${key}`);
+        if (legacyVal !== null) {
+            debug(`[Profile Migration] Migrating legacy key wallgarden_${key} to ${prefixedKey}`);
+            localStorage.setItem(prefixedKey, legacyVal);
+            storedValue = legacyVal;
         }
-        return storedValue;
     }
+    return storedValue;
+}
 
-    const rawChannels = getStoredItem("channels");
-    const rawTopics = getStoredItem("topics");
-    const rawBlocked = getStoredItem("blocked_channels");
-    const rawCache = getStoredItem("cache");
-    const rawSettings = getStoredItem("settings");
-    const rawSearchHistory = getStoredItem("search_history");
-    const rawBrainstorm = getStoredItem("brainstorm_topics");
-    const rawVideoRatings = getStoredItem("video_ratings");
-    const rawDiscovered = getStoredItem("discovered_channels");
-    const rawPool = getStoredItem("smart_feed_pool");
-    const rawLiked = getStoredItem("liked_topics");
-    const rawDisliked = getStoredItem("disliked_topics");
-    const rawBurned = getStoredItem("burned_queries");
-    const rawPlaylists = getStoredItem("playlists");
-    const rawLikedVideos = getStoredItem("liked_videos");
-    const rawNewsRatings = getStoredItem("news_ratings");
-    const rawQueue = getStoredItem("queue");
-    const rawGraph = getStoredItem("ontology_graph");
+function parseStoredObjectField(key) {
+    try {
+        const parsed = JSON.parse(getProfileStoredItem(key) || "{}");
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (e) { return {}; }
+}
 
-    // Standard profile initialization - a fresh profile has NO topics and NO channels!
-    state.channels = rawChannels ? JSON.parse(rawChannels) : (state.currentProfile === "default" ? [...DEFAULT_CHANNELS] : []);
-    state.topics = rawTopics ? JSON.parse(rawTopics) : (state.currentProfile === "default" ? [...DEFAULT_TOPICS] : []);
-    // Topics from before addedAt existed (and hand-added ones, which never set
-    // it) must not read as instantly stale — their clock starts now.
-    state.topics.forEach(t => { if (!t.addedAt) t.addedAt = Date.now(); });
-    state.blockedChannels = rawBlocked ? JSON.parse(rawBlocked) : [];
-    state.likedTopics = rawLiked ? JSON.parse(rawLiked) : [];
-    state.dislikedTopics = rawDisliked ? JSON.parse(rawDisliked) : [];
-    state.settings = rawSettings ? JSON.parse(rawSettings) : { useYtdlp: true, muteShorts: false, altPlayerInstance: "https://yewtu.be", discoverySortOrder: "relevance" };
-    if (!state.settings.altPlayerInstance) {
-        state.settings.altPlayerInstance = "https://yewtu.be";
-    }
-    if (!state.settings.discoverySortOrder) {
-        state.settings.discoverySortOrder = "relevance";
-    }
+function hydrateBootSettingsDefaults() {
+    if (!state.settings.altPlayerInstance) state.settings.altPlayerInstance = "https://yewtu.be";
+    if (!state.settings.discoverySortOrder) state.settings.discoverySortOrder = "relevance";
     if (!state.settings.llmEndpoint || state.settings.llmEndpoint === "/prism/") {
         // prism-service was retired 2026-10-15; the gateway is lazy-agent-service.
         state.settings.llmEndpoint = "/agent/";
     }
-    if (!state.settings.llmModel) {
-        state.settings.llmModel = "";
-    }
-    state.searchHistory = rawSearchHistory ? JSON.parse(rawSearchHistory) : [];
-    // watchedHistory was WRITE-ONLY: three writers, zero readers of the
-    // stored key, so the anti-resurface guard in fetchVideosForTopic was dead
-    // on every cold load until the sync pull happened to rehydrate it. Note
-    // the key is deliberately unprefixed (shared across profiles), matching
-    // its writers.
-    try {
-        state.watchedHistory = JSON.parse(localStorage.getItem("wallgarden_watched") || "{}");
-    } catch (e) { state.watchedHistory = {}; }
-    state.topicSignals = JSON.parse(getStoredItem("topic_signals") || "{}");
-    // Server-visible discovery reset epoch: signal records older than this are
-    // void (see resetDiscoveryFeed).
-    state.resetAt = Number(getStoredItem("reset_at") || 0) || 0;
-    state.agentQueue = JSON.parse(getStoredItem("agent_queue") || "[]");
-    state.llmCallStats = JSON.parse(getStoredItem("llm_call_stats") || "{}");
-    try {
-        state.feedMix = JSON.parse(getStoredItem("feed_mix") || '{"shown":[]}');
-    } catch (e) { state.feedMix = null; }
-    if (!state.feedMix || !Array.isArray(state.feedMix.shown)) state.feedMix = { shown: [] };
-    // Stream mixer state: the persisted cluster map is validated against the
-    // current node set (version + signature) and rebuilt when topics changed.
-    try {
-        state.mixDeficits = JSON.parse(getStoredItem("mix_deficits") || "{}") || {};
-    } catch (e) { state.mixDeficits = {}; }
-    try {
-        const rel = JSON.parse(getStoredItem("mix_relaxations") || "null");
-        if (rel && typeof rel === "object") state.mixRelaxations = rel;
-    } catch (e) { /* keep defaults */ }
-    // Channel-quality layer: daily explore drip stamp, liked-channel supply
-    // cache, subscriber/verified stats (see buildChannelQuality / B4 / B5).
-    state.exploreDripAt = Number(getStoredItem("explore_drip_at") || 0) || 0;
-    // Probe cooldowns are per label and must survive a reload: a transient map
-    // would reset every cooldown on refresh and re-probe dead labels at once.
-    // Values are user data: anything that is not a positive finite stamp reads
-    // as "never probed" instead of poisoning the cooldown arithmetic.
-    try {
-        state.topicProbeLog = sanitizeTopicProbeLog(JSON.parse(getStoredItem("topic_probe_log") || "{}"));
-    } catch (e) { state.topicProbeLog = {}; }
-    state.topicProbeSeq = Math.max(0, Number(getStoredItem("topic_probe_seq") || 0) || 0);
-    // Dead-feed last-resort stamp: anything but a positive finite epoch reads
-    // as "never", so a corrupt value cannot freeze the last resort.
-    const lastResortAt = Number(getStoredItem("topic_probe_last_resort_at") || 0);
-    state.topicProbeLastResortAt = Number.isFinite(lastResortAt) && lastResortAt > 0 ? lastResortAt : 0;
-    try {
-        state.likedChannelSupplyAt = JSON.parse(getStoredItem("liked_channel_supply_at") || "{}");
-    } catch (e) { state.likedChannelSupplyAt = null; }
-    if (!state.likedChannelSupplyAt || typeof state.likedChannelSupplyAt !== "object") state.likedChannelSupplyAt = {};
-    try {
-        state.channelStats = JSON.parse(getStoredItem("channel_stats") || "{}");
-    } catch (e) { state.channelStats = null; }
-    if (!state.channelStats || typeof state.channelStats !== "object") state.channelStats = {};
-    // Gossip-channel gate: cached channel profiles, learned negative
-    // signatures, and unblock tombstones (all synced LWW by `t`).
-    const parseObjectField = (key) => {
-        try {
-            const parsed = JSON.parse(getStoredItem(key) || "{}");
-            return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-        } catch (e) { return {}; }
-    };
-    state.channelProfiles = parseObjectField("channel_profiles");
-    state.channelNegatives = parseObjectField("channel_negatives");
-    state.blockedChannelTombstones = parseObjectField("blocked_channel_tombstones");
-    state.brainstormTopics = rawBrainstorm ? JSON.parse(rawBrainstorm) : [];
-    state.videoRatings = rawVideoRatings ? JSON.parse(rawVideoRatings) : {};
-    const rawRatingStates = getStoredItem("rating_states");
-    state.ratingStates = rawRatingStates ? JSON.parse(rawRatingStates) : {};
-    const rawQueueStates = getStoredItem("queue_states");
-    state.queueStates = rawQueueStates ? JSON.parse(rawQueueStates) : {};
-    const rawPlaylistStates = getStoredItem("playlist_states");
-    state.playlistStates = rawPlaylistStates ? JSON.parse(rawPlaylistStates) : {};
-    const rawAvoided = getStoredItem("avoided_videos");
-    state.avoidedVideos = rawAvoided ? JSON.parse(rawAvoided) : {};
-    const rawRejectedFacets = getStoredItem("rejected_facets");
-    state.rejectedFacets = rawRejectedFacets ? JSON.parse(rawRejectedFacets) : {};
-    state.discoveredChannels = rawDiscovered ? JSON.parse(rawDiscovered) : [];
-    state.smartFeedSuggestionPool = rawPool ? JSON.parse(rawPool) : [];
-    // Canonicalise legacy bare-string burns into {q,t,strikes} records. The
-    // conservative choice for an undated legacy burn is "sentence starts now".
-    state.burnedQueries = (rawBurned ? JSON.parse(rawBurned) : []).map(burnRecord);
-    state.dislikedTopicsMeta = JSON.parse(getStoredItem("disliked_topics_meta") || "{}");
-    // Parole sweep for dislikes that came in via a burn: they expire with the
-    // burn's base sentence. Hand-typed dislikes have no meta and never expire.
-    {
-        const now = Date.now();
-        const expired = Object.entries(state.dislikedTopicsMeta)
-            .filter(([, m]) => m && m.viaBurn && (now - (m.t || 0)) >= BURN_PAROLE_BASE_MS)
-            .map(([ph]) => ph);
-        if (expired.length) {
-            const gone = new Set(expired);
-            state.dislikedTopics = (state.dislikedTopics || []).filter(t => !gone.has(normalizeTopic(t)));
-            expired.forEach(ph => delete state.dislikedTopicsMeta[ph]);
-            persistField("disliked_topics_meta", state.dislikedTopicsMeta);
-            saveDislikedTopics();
-            debug(`[Learn] Paroled ${expired.length} burn-added disliked topic(s): ${expired.join(", ")}`);
-        }
-    }
-    state.playlists = rawPlaylists ? JSON.parse(rawPlaylists) : {};
-    if (state.playlists) {
-        Object.values(state.playlists).forEach(pl => {
-            if (pl && !pl.videos) pl.videos = [];
-        });
-    }
-    state.likedVideos = rawLikedVideos ? JSON.parse(rawLikedVideos) : [];
-    state.newsSourceRatings = rawNewsRatings ? JSON.parse(rawNewsRatings) : {};
-    state.queue = rawQueue ? JSON.parse(rawQueue) : [];
-    state.ontologyGraph = rawGraph ? JSON.parse(rawGraph) : { nodes: {}, edges: {}, clusters: {} };
-    const rawMined = getStoredItem("mined_videos");
-    state.minedVideos = rawMined ? JSON.parse(rawMined) : {};
-    // Build the cluster map only after topics, mined videos and the suggestion
-    // pool are loaded; topicClusterOf also revalidates the signature lazily.
-    try { ensureTopicClusterIndex(); } catch (e) { state.topicClusters = null; }
-    const rawTasteProfile = getStoredItem("taste_profile");
-    state.tasteProfile = rawTasteProfile ? JSON.parse(rawTasteProfile) : null;
-    const rawPolicies = getStoredItem("topic_policies");
-    state.topicPolicies = rawPolicies ? JSON.parse(rawPolicies) : {};
-    const rawClassifications = getStoredItem("candidate_classifications");
-    state.candidateClassificationCache = rawClassifications ? JSON.parse(rawClassifications) : {};
-    // 30-day TTL, mirroring the grounding-verdict sweep below. This cache had
-    // NO expiry: verdicts accumulated in localStorage forever, and the `t`
-    // stamp was written but never read.
-    {
-        const classCutoff = Date.now() - 30 * 86400e3;
-        let swept = 0;
-        Object.keys(state.candidateClassificationCache).forEach(k => {
-            if ((state.candidateClassificationCache[k].t || 0) < classCutoff) {
-                delete state.candidateClassificationCache[k]; swept++;
-            }
-        });
-        if (swept) saveCandidateClassificationCache();
-    }
-    const rawVerdicts = getStoredItem("grounding_verdicts");
-    state.groundingVerdicts = rawVerdicts ? JSON.parse(rawVerdicts) : {};
-    // Expire verdicts on their per-verdict TTLs (REAL 30d, others 7d) — the
-    // same sweep the grounding interval runs, so expiry no longer waits for a
-    // page load.
-    sweepGroundingVerdicts();
-    if (state.settings.statsPromptEnabled === undefined) {
-        state.settings.statsPromptEnabled = true;
-    }
-    if (state.settings.groundingEnabled === undefined) {
-        state.settings.groundingEnabled = true;
-    }
+    if (!state.settings.llmModel) state.settings.llmModel = "";
+    if (state.settings.statsPromptEnabled === undefined) state.settings.statsPromptEnabled = true;
+    if (state.settings.groundingEnabled === undefined) state.settings.groundingEnabled = true;
     // Candidate LLM classification is disabled by default so the Jetson is
     // reserved for topic generation/mining instead of per-fetch video spam.
-    if (state.settings.semanticFilterEnabled === undefined) {
-        state.settings.semanticFilterEnabled = false;
+    if (state.settings.semanticFilterEnabled === undefined) state.settings.semanticFilterEnabled = false;
+}
+
+function sweepExpiredCachesOnBoot(rawChannels, rawTopics, rawBlocked) {
+    // Parole sweep for dislikes that came in via a burn: they expire with the
+    // burn's base sentence. Hand-typed dislikes have no meta and never expire.
+    const now = Date.now();
+    const expiredParole = Object.entries(state.dislikedTopicsMeta)
+        .filter(([, m]) => m && m.viaBurn && (now - (m.t || 0)) >= BURN_PAROLE_BASE_MS)
+        .map(([ph]) => ph);
+    if (expiredParole.length) {
+        const gone = new Set(expiredParole);
+        state.dislikedTopics = (state.dislikedTopics || []).filter(t => !gone.has(normalizeTopic(t)));
+        expiredParole.forEach(ph => delete state.dislikedTopicsMeta[ph]);
+        persistField("disliked_topics_meta", state.dislikedTopicsMeta);
+        saveDislikedTopics();
+        debug(`[Learn] Paroled ${expiredParole.length} burn-added disliked topic(s): ${expiredParole.join(", ")}`);
     }
-    const rawMusicSeeds = getStoredItem("music_player_seeds");
-    if (rawMusicSeeds) {
-        try { state.musicPlayerSeeds = JSON.parse(rawMusicSeeds); } catch (e) { state.musicPlayerSeeds = null; }
-    }
-    clearFailedLikeExtractionsOnce();
-    
-    if (rawCache) {
-        state.cache = JSON.parse(rawCache);
-    } else {
-        state.cache = { videos: {}, lastSync: 0 };
-    }
-    
-    // One-time migration when the ranking/pool contract changes:
-    // "4": flush stale 1,000-item reservoir (e.g. decayed "oklo stock" cards).
-    // "6": non-destructively trim cached topics down to POOL_KEEP_PER_TOPIC (4)
-    //      so existing rows paint immediately while opening reservoir headroom
-    //      for ~50 distinct topics instead of ~25.
-    const WG_POOL_VERSION = "6";
-    const storedPoolVer = getStoredItem("pool_version");
-    if (storedPoolVer !== JSON.stringify(WG_POOL_VERSION) && state.smartFeedSuggestionPool.length > 0) {
-        if (storedPoolVer === JSON.stringify("5")) {
-            const beforeTrim = state.smartFeedSuggestionPool.length;
-            state.smartFeedSuggestionPool = trimPoolPerTopic(state.smartFeedSuggestionPool, POOL_KEEP_PER_TOPIC);
-            debug(`[Smart Feed] Pool version -> 6: trimmed pool per-topic (${beforeTrim} -> ${state.smartFeedSuggestionPool.length}).`);
-        } else {
-            debug(`[Smart Feed] Pool version changed — flushing ${state.smartFeedSuggestionPool.length} pre-ranking suggestions.`);
-            state.smartFeedSuggestionPool = [];
+
+    // 30-day TTL, mirroring the grounding-verdict sweep below.
+    const classCutoff = now - 30 * 86400e3;
+    let swept = 0;
+    Object.keys(state.candidateClassificationCache).forEach(k => {
+        if ((state.candidateClassificationCache[k].t || 0) < classCutoff) {
+            delete state.candidateClassificationCache[k];
+            swept++;
         }
-        saveSmartFeedSuggestionPool();
+    });
+    if (swept) saveCandidateClassificationCache();
+
+    // Expire verdicts on their per-verdict TTLs (REAL 30d, others 7d).
+    sweepGroundingVerdicts();
+    clearFailedLikeExtractionsOnce();
+
+    // One-time migration when the ranking/pool contract changes:
+    // "4": flush stale 1,000-item reservoir.
+    // "6": non-destructively trim cached topics down to POOL_KEEP_PER_TOPIC (4).
+    const WG_POOL_VERSION = "6";
+    const storedPoolVer = getProfileStoredItem("pool_version");
+    if (storedPoolVer !== JSON.stringify(WG_POOL_VERSION)) {
+        if (state.smartFeedSuggestionPool.length > 0) {
+            if (storedPoolVer === JSON.stringify("5")) {
+                const beforeTrim = state.smartFeedSuggestionPool.length;
+                state.smartFeedSuggestionPool = trimPoolPerTopic(state.smartFeedSuggestionPool, POOL_KEEP_PER_TOPIC);
+                debug(`[Smart Feed] Pool version -> 6: trimmed pool per-topic (${beforeTrim} -> ${state.smartFeedSuggestionPool.length}).`);
+            } else {
+                debug(`[Smart Feed] Pool version changed — flushing ${state.smartFeedSuggestionPool.length} pre-ranking suggestions.`);
+                state.smartFeedSuggestionPool = [];
+            }
+            saveSmartFeedSuggestionPool();
+        }
+        persistField("pool_version", WG_POOL_VERSION);
     }
-    persistField("pool_version", WG_POOL_VERSION);
 
     // Discard expired cached suggestions older than 3 days or belonging to ignored topics.
-    // Pools saved by the old code carry frozen _score values — strip them so
-    // every entry re-scores against CURRENT preferences at render time.
     (state.smartFeedSuggestionPool || []).forEach(v => { delete v._score; delete v._matchedTopics; });
-    const threeDaysAgo = Date.now() - (3 * 24 * 60 * 60 * 1000);
+    const threeDaysAgo = now - (3 * 24 * 60 * 60 * 1000);
     const poolLikeCounts = buildTopicLikeCounts();
     const initialPoolSize = state.smartFeedSuggestionPool.length;
     state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => {
@@ -2640,38 +2575,35 @@ function loadState() {
     }
 
     // Migrate old bad default channel IDs if present
+    const LEGACY_CHANNEL_FIXES = {
+        "UCsBjURrdUwzDMc21q5cEQcA": { name: "Fireship", id: "UCsBjURrPoezykLs9EqgamOA" },
+        "UCuzc7nC_G-Ssp-kK1335T4Q": { name: "The Primeagen", id: "UC8ENHE5xdFSwx71u3fDH5Xw" },
+        "UCSHZKyawb77KJmFMK23ORVg": { name: "Lex Fridman", id: "UCSHZKyawb77ixDdsGog4iWA" }
+    };
     let migrated = false;
     state.channels = state.channels.map(ch => {
-        if (ch.id === "UCsBjURrdUwzDMc21q5cEQcA") { // old Fireship
+        if (LEGACY_CHANNEL_FIXES[ch.id]) {
             migrated = true;
-            return { name: "Fireship", id: "UCsBjURrPoezykLs9EqgamOA" };
-        }
-        if (ch.id === "UCuzc7nC_G-Ssp-kK1335T4Q") { // old The Primeagen
-            migrated = true;
-            return { name: "The Primeagen", id: "UC8ENHE5xdFSwx71u3fDH5Xw" };
-        }
-        if (ch.id === "UCSHZKyawb77KJmFMK23ORVg") { // old Lex Fridman
-            migrated = true;
-            return { name: "Lex Fridman", id: "UCSHZKyawb77ixDdsGog4iWA" };
+            return { ...LEGACY_CHANNEL_FIXES[ch.id] };
         }
         return ch;
     });
-
     if (migrated) {
         saveChannels();
         state.cache = { videos: {}, lastSync: 0 };
         saveCache();
     }
-    
-    // Save defaults back to storage if they were missing (only for default profile or custom profile with values)
+
+    // Save defaults back to storage if they were missing (default profile only)
     if (!rawChannels && state.currentProfile === "default") saveChannels();
     if (!rawTopics && state.currentProfile === "default") saveTopics();
     if (!rawBlocked && state.currentProfile === "default") saveBlocked();
+}
 
+function hydrateBootSettingsUI() {
     document.getElementById("subscribed-count").textContent = state.channels.length;
     document.getElementById("blocked-count").textContent = state.blockedChannels.length;
 
-    // Set settings toggles UI
     const googleApiToggle = document.getElementById("toggle-use-google-api-search");
     if (googleApiToggle) googleApiToggle.checked = state.settings.useGoogleApiSearch;
     document.getElementById("toggle-use-ytdlp").checked = state.settings.useYtdlp;
@@ -2680,18 +2612,90 @@ function loadState() {
     if (groundingToggle) groundingToggle.checked = state.settings.groundingEnabled !== false;
     const statsToggle = document.getElementById("toggle-stats-prompt");
     if (statsToggle) statsToggle.checked = state.settings.statsPromptEnabled !== false;
+    const directStreamToggle = document.getElementById("toggle-prefer-direct-stream");
+    if (directStreamToggle) directStreamToggle.checked = state.settings.preferDirectStream === true;
     const altPlayerInput = document.getElementById("input-alt-player-instance");
-    if (altPlayerInput) {
-        altPlayerInput.value = state.settings.altPlayerInstance || "https://yewtu.be";
-    }
+    if (altPlayerInput) altPlayerInput.value = state.settings.altPlayerInstance || "https://yewtu.be";
     const weatherCityInput = document.getElementById("input-weather-city");
-    if (weatherCityInput) {
-        weatherCityInput.value = state.settings.weatherCity || "";
-    }
-    
-    // Update profiles settings UI dropdowns
-    renderProfileDropdowns();
+    if (weatherCityInput) weatherCityInput.value = state.settings.weatherCity || "";
 
+    renderProfileDropdowns();
+}
+
+function loadStoredJson(key, fallback) {
+    const raw = getProfileStoredItem(key);
+    if (!raw || raw === "undefined") return fallback;
+    try { return JSON.parse(raw); } catch (e) { return fallback; }
+}
+
+function loadState() {
+    initProfiles();
+
+    const rawChannels = getProfileStoredItem("channels");
+    const rawTopics = getProfileStoredItem("topics");
+    const rawBlocked = getProfileStoredItem("blocked_channels");
+    const isDef = state.currentProfile === "default";
+
+    state.channels = rawChannels ? JSON.parse(rawChannels) : (isDef ? [...DEFAULT_CHANNELS] : []);
+    state.topics = rawTopics ? JSON.parse(rawTopics) : (isDef ? [...DEFAULT_TOPICS] : []);
+    state.topics.forEach(t => { if (!t.addedAt) t.addedAt = Date.now(); });
+    state.blockedChannels = rawBlocked ? JSON.parse(rawBlocked) : [];
+    state.likedTopics = loadStoredJson("liked_topics", []);
+    state.dislikedTopics = loadStoredJson("disliked_topics", []);
+    state.settings = loadStoredJson("settings", { useYtdlp: true, muteShorts: false, altPlayerInstance: "https://yewtu.be", discoverySortOrder: "relevance" });
+    hydrateBootSettingsDefaults();
+
+    state.searchHistory = loadStoredJson("search_history", []);
+    try { state.watchedHistory = JSON.parse(localStorage.getItem("wallgarden_watched") || "{}"); } catch (e) { state.watchedHistory = {}; }
+    state.topicSignals = loadStoredJson("topic_signals", {});
+    state.resetAt = Number(getProfileStoredItem("reset_at") || 0) || 0;
+    state.agentQueue = loadStoredJson("agent_queue", []);
+    state.llmCallStats = loadStoredJson("llm_call_stats", {});
+    try { state.feedMix = JSON.parse(getProfileStoredItem("feed_mix") || '{"shown":[]}'); } catch (e) { state.feedMix = null; }
+    if (!state.feedMix || !Array.isArray(state.feedMix.shown)) state.feedMix = { shown: [] };
+    state.mixDeficits = parseStoredObjectField("mix_deficits");
+    try { const rel = JSON.parse(getProfileStoredItem("mix_relaxations") || "null"); if (rel && typeof rel === "object") state.mixRelaxations = rel; } catch (e) {}
+    state.exploreDripAt = Number(getProfileStoredItem("explore_drip_at") || 0) || 0;
+    try { state.topicProbeLog = sanitizeTopicProbeLog(JSON.parse(getProfileStoredItem("topic_probe_log") || "{}")); } catch (e) { state.topicProbeLog = {}; }
+    state.topicProbeSeq = Math.max(0, Number(getProfileStoredItem("topic_probe_seq") || 0) || 0);
+    const lastResortAt = Number(getProfileStoredItem("topic_probe_last_resort_at") || 0);
+    state.topicProbeLastResortAt = Number.isFinite(lastResortAt) && lastResortAt > 0 ? lastResortAt : 0;
+    state.likedChannelSupplyAt = parseStoredObjectField("liked_channel_supply_at");
+    state.channelStats = parseStoredObjectField("channel_stats");
+    state.channelProfiles = parseStoredObjectField("channel_profiles");
+    state.channelNegatives = parseStoredObjectField("channel_negatives");
+    state.blockedChannelTombstones = parseStoredObjectField("blocked_channel_tombstones");
+
+    state.brainstormTopics = loadStoredJson("brainstorm_topics", []);
+    state.videoRatings = loadStoredJson("video_ratings", {});
+    state.ratingStates = loadStoredJson("rating_states", {});
+    state.queueStates = loadStoredJson("queue_states", {});
+    state.playlistStates = loadStoredJson("playlist_states", {});
+    state.avoidedVideos = loadStoredJson("avoided_videos", {});
+    state.rejectedFacets = loadStoredJson("rejected_facets", {});
+    state.discoveredChannels = loadStoredJson("discovered_channels", []);
+    state.smartFeedSuggestionPool = loadStoredJson("smart_feed_pool", []);
+    state.burnedQueries = loadStoredJson("burned_queries", []).map(burnRecord);
+    state.dislikedTopicsMeta = loadStoredJson("disliked_topics_meta", {});
+
+    state.playlists = loadStoredJson("playlists", {});
+    if (state.playlists) Object.values(state.playlists).forEach(pl => { if (pl && !pl.videos) pl.videos = []; });
+    state.likedVideos = loadStoredJson("liked_videos", []);
+    state.newsSourceRatings = loadStoredJson("news_ratings", {});
+    state.queue = loadStoredJson("queue", []);
+    state.ontologyGraph = loadStoredJson("ontology_graph", { nodes: {}, edges: {}, clusters: {} });
+    state.minedVideos = loadStoredJson("mined_videos", {});
+    try { ensureTopicClusterIndex(); } catch (e) { state.topicClusters = null; }
+    state.tasteProfile = loadStoredJson("taste_profile", null);
+    state.topicPolicies = loadStoredJson("topic_policies", {});
+    state.candidateClassificationCache = loadStoredJson("candidate_classifications", {});
+    state.groundingVerdicts = loadStoredJson("grounding_verdicts", {});
+    const rawMusicSeeds = getProfileStoredItem("music_player_seeds");
+    if (rawMusicSeeds) { try { state.musicPlayerSeeds = JSON.parse(rawMusicSeeds); } catch (e) { state.musicPlayerSeeds = null; } }
+    state.cache = loadStoredJson("cache", { videos: {}, lastSync: 0 });
+
+    sweepExpiredCachesOnBoot(rawChannels, rawTopics, rawBlocked);
+    hydrateBootSettingsUI();
     migrateTopicsToGraph();
 }
 
@@ -2756,6 +2760,7 @@ function persistField(key, value) {
 function saveSettings() { persistField("settings", state.settings); }
 
 function saveBlocked() {
+    _blockedChannelsVer += 1;
     // Every entry carries `t` so the sync merge is LWW; a (re)block newer
     // than an unblock tombstone retires that tombstone.
     const now = Date.now();
@@ -2839,6 +2844,7 @@ function blockedChannelSyncMap() {
 
 // Save helpers
 function saveChannels() {
+    _subscribedChannelsVer += 1;
     persistField("channels", state.channels);
     document.getElementById("subscribed-count").textContent = state.channels.length;
 }
@@ -4115,181 +4121,147 @@ function wakeSmartFeedAfterSync(positiveTopicsBefore) {
     } catch (e) { debug("[Sync] smart-feed wake failed:", e && e.message); }
 }
 
+function _wgApplyRemoteRatings(ratings) {
+    const prevStates = state.ratingStates || {};
+    const nextStates = { ...prevStates };
+    const changed = new Set();
+    let ratingStatesMutated = false;
+    Object.entries(ratings).forEach(([id, rec]) => {
+        if (!rec || typeof rec.t !== "number") return;
+        const cur = nextStates[id];
+        if (!cur || rec.t > (cur.t || 0)) {
+            if (!cur || cur.r !== rec.r) changed.add(id);
+            nextStates[id] = rec;
+            ratingStatesMutated = true;
+        }
+    });
+    if (ratingStatesMutated) {
+        try {
+            state.ratingStates = nextStates;
+            _wgRebuildFromRatingStates(changed);
+            persistField("rating_states", nextStates);
+        } catch (err) {
+            state.ratingStates = prevStates;
+            throw err;
+        }
+    }
+    if (changed.size > 0 && typeof document !== "undefined") {
+        changed.forEach(vidId => syncVideoCardRatingUI(vidId));
+    }
+}
+
+function _wgTeachRemoteBlockNegative(key, rec, nameKey) {
+    const negKey = rec.id || key;
+    if (!state.channelNegatives) state.channelNegatives = {};
+    const existing = state.channelNegatives[negKey] || state.channelNegatives[key] || (nameKey && state.channelNegatives[nameKey]);
+    if (existing && existing.revoked && rec.t > (existing.t || 0)) {
+        state.channelNegatives[negKey] = { ...existing, revoked: false, t: Math.max(existing.t || 0, rec.t) };
+        persistField("channel_negatives", state.channelNegatives);
+    } else if (!existing || !Array.isArray(existing.tokens) || existing.tokens.length === 0) {
+        state.channelNegatives[negKey] = {
+            tokens: channelNegativeTokens(rec.name || rec.id || key, []),
+            t: rec.t, source: "block", channelName: rec.name || "", channelId: rec.id || ""
+        };
+        persistField("channel_negatives", state.channelNegatives);
+    }
+}
+
+function _wgApplyOneRemoteBlock(key, rec, tombs) {
+    const nameKey = String(rec.name || "").trim().toLowerCase();
+    const sameChannel = bc => blockedChannelKey(bc) === key || (rec.id && bc.id === rec.id)
+        || ((!rec.id || !bc.id) && nameKey && bc.name && String(bc.name).trim().toLowerCase() === nameKey);
+    const idx = state.blockedChannels.findIndex(sameChannel);
+    const local = idx >= 0 ? state.blockedChannels[idx] : null;
+    const tombKeys = Array.from(new Set([key, rec.id, nameKey].filter(Boolean)));
+    const tomb = tombKeys.map(k => tombs[k]).filter(Boolean).sort((a, b) => (b.t || 0) - (a.t || 0))[0] || null;
+    let blockedChanged = false, tombsChanged = false;
+    if (rec.blocked === true) {
+        if (tomb && (tomb.t || 0) >= rec.t) return { blockedChanged, tombsChanged };
+        let learned = false;
+        if (local) {
+            if ((local.t || 0) < rec.t) { local.t = rec.t; if (!local.id && rec.id) local.id = rec.id; blockedChanged = learned = true; }
+        } else {
+            state.blockedChannels.push({ name: rec.name || rec.id || key, id: rec.id || "", t: rec.t });
+            blockedChanged = learned = true;
+        }
+        tombKeys.forEach(k => { if (tombs[k] && (tombs[k].t || 0) <= rec.t) { delete tombs[k]; tombsChanged = true; } });
+        if (learned) _wgTeachRemoteBlockNegative(key, rec, nameKey);
+    } else if (rec.blocked === false) {
+        if (local && (local.t || 0) >= rec.t) return { blockedChanged, tombsChanged };
+        if (local) { state.blockedChannels = state.blockedChannels.filter(bc => !sameChannel(bc)); blockedChanged = true; }
+        tombKeys.forEach(k => {
+            if (!tombs[k] || (tombs[k].t || 0) < rec.t) { tombs[k] = { name: rec.name || "", id: rec.id || "", t: rec.t }; tombsChanged = true; }
+        });
+    }
+    return { blockedChanged, tombsChanged };
+}
+
+function _wgApplyRemoteBlockedChannels(blockedChannels) {
+    if (!state.blockedChannelTombstones) state.blockedChannelTombstones = {};
+    const tombs = state.blockedChannelTombstones;
+    let blockedChanged = false, tombsChanged = false;
+    Object.entries(blockedChannels).forEach(([key, rec]) => {
+        if (!rec || typeof rec.t !== "number") return;
+        const res = _wgApplyOneRemoteBlock(key, rec, tombs);
+        if (res.blockedChanged) blockedChanged = true;
+        if (res.tombsChanged) tombsChanged = true;
+    });
+    if (blockedChanged) {
+        _blockedChannelsVer += 1;
+        persistField("blocked_channels", state.blockedChannels);
+        const countEl = typeof document !== "undefined" && document.getElementById("blocked-count");
+        if (countEl) countEl.textContent = state.blockedChannels.length;
+    }
+    if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
+}
+
+function _wgMergeSimpleLww(incoming, stateKey, onSave) {
+    if (!incoming || typeof incoming !== "object") return;
+    if (!state[stateKey]) state[stateKey] = {};
+    if (_wgMergeLwwInto(state[stateKey], incoming)) onSave();
+}
+
+function _wgApplyRemoteSimpleFields(fields) {
+    if (typeof fields.resetAt === "number" && fields.resetAt > (state.resetAt || 0)) {
+        state.resetAt = fields.resetAt;
+        persistField("reset_at", state.resetAt);
+        const signals = state.topicSignals || {};
+        Object.keys(signals).forEach(k => { if ((signals[k].t || 0) < state.resetAt) delete signals[k]; });
+        persistField("topic_signals", state.topicSignals);
+    }
+    if (fields.topicSignals) {
+        const live = {};
+        Object.entries(fields.topicSignals).forEach(([k, rec]) => { if (rec && (rec.t || 0) >= (state.resetAt || 0)) live[k] = rec; });
+        const beforeSignals = JSON.stringify(state.topicSignals || {});
+        state.topicSignals = mergeTopicSignals(state.topicSignals, live);
+        if (JSON.stringify(state.topicSignals || {}) !== beforeSignals) persistField("topic_signals", state.topicSignals);
+    }
+    if (fields.queue) {
+        const prevQueue = state.queueStates || {};
+        const nextQueue = { ...prevQueue };
+        if (_wgMergeLwwInto(nextQueue, fields.queue)) {
+            try { state.queueStates = nextQueue; _wgRebuildQueue(); persistField("queue_states", nextQueue); }
+            catch (err) { state.queueStates = prevQueue; throw err; }
+        }
+    }
+    if (fields.playlists && _wgMergeIncomingPlaylists(fields.playlists)) {
+        persistField("playlist_states", state.playlistStates);
+        _wgRebuildPlaylists();
+    }
+    _wgMergeSimpleLww(fields.avoided, "avoidedVideos", () => saveAvoidedVideos());
+    _wgMergeSimpleLww(fields.rejectedFacets, "rejectedFacets", () => persistField("rejected_facets", state.rejectedFacets));
+    _wgMergeSimpleLww(fields.channel_negatives, "channelNegatives", () => persistField("channel_negatives", state.channelNegatives));
+}
+
 function _wgApplyRemoteFields(fields) {
     if (!fields) return;
     const positiveTopicsBefore = countPositiveTopics();
     _syncApplying = true;
     try {
-        // A newer reset epoch voids every pre-reset signal record — locally and
-        // in the incoming push. Likes live in ratings/mined and are untouched.
-        if (typeof fields.resetAt === "number" && fields.resetAt > (state.resetAt || 0)) {
-            state.resetAt = fields.resetAt;
-            persistField("reset_at", state.resetAt);
-            const signals = state.topicSignals || {};
-            Object.keys(signals).forEach(k => {
-                if ((signals[k].t || 0) < state.resetAt) delete signals[k];
-            });
-            persistField("topic_signals", state.topicSignals);
-        }
-        if (fields.topicSignals) {
-            const live = {};
-            Object.entries(fields.topicSignals).forEach(([k, rec]) => {
-                if (rec && (rec.t || 0) >= (state.resetAt || 0)) live[k] = rec;
-            });
-            state.topicSignals = mergeTopicSignals(state.topicSignals, live);
-            persistField("topic_signals", state.topicSignals);
-        }
-        if (fields.ratings) {
-            if (!state.ratingStates) state.ratingStates = {};
-            const changed = new Set();
-            Object.entries(fields.ratings).forEach(([id, rec]) => {
-                if (!rec || typeof rec.t !== "number") return;
-                const cur = state.ratingStates[id];
-                if (!cur || rec.t > (cur.t || 0)) {
-                    // Newer decision from elsewhere wins (incl. unlike r=0, dislike r=-5)
-                    if (!cur || cur.r !== rec.r) changed.add(id);
-                    state.ratingStates[id] = rec;
-                }
-            });
-            persistField("rating_states", state.ratingStates);
-            _wgRebuildFromRatingStates(changed);
-
-            // In-place UI update for rating buttons on already-rendered cards
-            if (changed && changed.size > 0 && typeof document !== "undefined") {
-                changed.forEach(vidId => {
-                    const rating = state.videoRatings ? state.videoRatings[vidId] : undefined;
-                    const card = document.querySelector(`.video-card[data-video-id="${vidId}"]`);
-                    if (card) {
-                        const upBtn = card.querySelector(".thumb-up");
-                        const downBtn = card.querySelector(".thumb-down");
-                        if (upBtn) upBtn.classList.toggle("active", rating === 5);
-                        if (downBtn) downBtn.classList.toggle("active", rating === -5);
-                    }
-                });
-            }
-        }
-        if (fields.queue) {
-            if (!state.queueStates) state.queueStates = {};
-            if (_wgMergeLwwInto(state.queueStates, fields.queue)) {
-                persistField("queue_states", state.queueStates);
-                _wgRebuildQueue();
-            }
-        }
-        if (fields.playlists) {
-            if (_wgMergeIncomingPlaylists(fields.playlists)) {
-                persistField("playlist_states", state.playlistStates);
-                _wgRebuildPlaylists();
-            }
-        }
-        if (fields.avoided) {
-            if (!state.avoidedVideos) state.avoidedVideos = {};
-            if (_wgMergeLwwInto(state.avoidedVideos, fields.avoided)) {
-                saveAvoidedVideos();
-            }
-        }
-        if (fields.rejectedFacets) {
-            if (!state.rejectedFacets) state.rejectedFacets = {};
-            if (_wgMergeLwwInto(state.rejectedFacets, fields.rejectedFacets)) {
-                persistField("rejected_facets", state.rejectedFacets);
-            }
-        }
-        // Merge learned negatives BEFORE blocks: a block's fallback signature
-        // must not stamp over a richer synced signature with the same `t`.
-        if (fields.channel_negatives && typeof fields.channel_negatives === "object") {
-            if (!state.channelNegatives) state.channelNegatives = {};
-            if (_wgMergeLwwInto(state.channelNegatives, fields.channel_negatives)) {
-                persistField("channel_negatives", state.channelNegatives);
-            }
-        }
+        _wgApplyRemoteSimpleFields(fields);
+        if (fields.ratings) _wgApplyRemoteRatings(fields.ratings);
         if (fields.blocked_channels && typeof fields.blocked_channels === "object") {
-            // LWW per channel key: a newer block adds, a newer unblock removes
-            // (and becomes the local tombstone so our next push agrees).
-            if (!state.blockedChannelTombstones) state.blockedChannelTombstones = {};
-            const tombs = state.blockedChannelTombstones;
-            let blockedChanged = false;
-            let tombsChanged = false;
-            Object.entries(fields.blocked_channels).forEach(([key, rec]) => {
-                if (!rec || typeof rec.t !== "number") return;
-                // Match by key, channel id, or name: older clients sent a
-                // lowercased id as the key, which must still cancel the same
-                // channel instead of creating a duplicate block.
-                const sameChannel = bc => blockedChannelKey(bc) === key
-                    || (rec.id && bc.id === rec.id)
-                    || ((!rec.id || !bc.id) && rec.name && bc.name
-                        && String(bc.name).trim().toLowerCase() === String(rec.name).trim().toLowerCase());
-                const idx = state.blockedChannels.findIndex(sameChannel);
-                const local = idx >= 0 ? state.blockedChannels[idx] : null;
-                const nameKey = String(rec.name || "").trim().toLowerCase();
-                const tombKeys = Array.from(new Set([key, rec.id, nameKey].filter(Boolean)));
-                const tomb = tombKeys.map(k => tombs[k]).filter(Boolean)
-                    .sort((a, b) => (b.t || 0) - (a.t || 0))[0] || null;
-                if (rec.blocked === true) {
-                    if (tomb && (tomb.t || 0) >= rec.t) return;
-                    let learned = false;
-                    if (local) {
-                        if ((local.t || 0) < rec.t) {
-                            local.t = rec.t;
-                            if (!local.id && rec.id) local.id = rec.id;
-                            blockedChanged = true;
-                            learned = true;
-                        }
-                    } else {
-                        state.blockedChannels.push({ name: rec.name || rec.id || key, id: rec.id || "", t: rec.t });
-                        blockedChanged = true;
-                        learned = true;
-                    }
-                    tombKeys.forEach(k => {
-                        if (tombs[k] && (tombs[k].t || 0) <= rec.t) { delete tombs[k]; tombsChanged = true; }
-                    });
-                    // A block pulled from another device teaches the gate too.
-                    // Use the block's own timestamp and never clobber a richer
-                    // synced signature (merged before this block).
-                    if (learned) {
-                        const negKey = rec.id || key;
-                        if (!state.channelNegatives) state.channelNegatives = {};
-                        const existing = state.channelNegatives[negKey]
-                            || state.channelNegatives[key]
-                            || (nameKey && state.channelNegatives[nameKey]);
-                        if (existing && existing.revoked && rec.t > (existing.t || 0)) {
-                            // A newer remote block re-teaches a signature this
-                            // device had unlearned; keep its richer tokens.
-                            state.channelNegatives[negKey] = {
-                                ...existing,
-                                revoked: false,
-                                t: Math.max(existing.t || 0, rec.t)
-                            };
-                            persistField("channel_negatives", state.channelNegatives);
-                        } else if (!existing || !Array.isArray(existing.tokens) || existing.tokens.length === 0) {
-                            state.channelNegatives[negKey] = {
-                                tokens: channelNegativeTokens(rec.name || rec.id || key, []),
-                                t: rec.t,
-                                source: "block",
-                                channelName: rec.name || "",
-                                channelId: rec.id || ""
-                            };
-                            persistField("channel_negatives", state.channelNegatives);
-                        }
-                    }
-                } else if (rec.blocked === false) {
-                    if (local && (local.t || 0) >= rec.t) return;
-                    if (local) {
-                        state.blockedChannels = state.blockedChannels.filter(bc => !sameChannel(bc));
-                        blockedChanged = true;
-                    }
-                    tombKeys.forEach(k => {
-                        if (!tombs[k] || (tombs[k].t || 0) < rec.t) {
-                            tombs[k] = { name: rec.name || "", id: rec.id || "", t: rec.t };
-                            tombsChanged = true;
-                        }
-                    });
-                }
-            });
-            if (blockedChanged) {
-                persistField("blocked_channels", state.blockedChannels);
-                const countEl = typeof document !== "undefined" && document.getElementById("blocked-count");
-                if (countEl) countEl.textContent = state.blockedChannels.length;
-            }
-            if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
+            _wgApplyRemoteBlockedChannels(fields.blocked_channels);
         }
         if (fields.channel_profiles && typeof fields.channel_profiles === "object") {
             if (!state.channelProfiles) state.channelProfiles = {};
@@ -4299,10 +4271,18 @@ function _wgApplyRemoteFields(fields) {
         }
         if (fields.watched) {
             if (!state.watchedHistory) state.watchedHistory = {};
+            let watchedChanged = false;
             Object.entries(fields.watched).forEach(([vid, ts]) => {
-                state.watchedHistory[vid] = Math.max(state.watchedHistory[vid] || 0, ts || 0);
+                const prev = state.watchedHistory[vid] || 0;
+                const next = Math.max(prev, ts || 0);
+                if (next !== prev) {
+                    state.watchedHistory[vid] = next;
+                    watchedChanged = true;
+                }
             });
-            localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+            if (watchedChanged) {
+                localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+            }
         }
         if (fields.mined) _wgReplayMinedFields(fields.mined);
         if (fields.profile && fields.profile.generatedAt) {
@@ -4323,7 +4303,6 @@ function _wgApplyRemoteFields(fields) {
             scheduleMining(1500);
         }
     }
-    // Refresh views only when not in smart-feed (smart-feed reconciles in-place)
     if (state.currentView !== "smart-feed") {
         try { renderFeed(); } catch (e) { /* view may not be ready */ }
     } else wakeSmartFeedAfterSync(positiveTopicsBefore);
@@ -4374,34 +4353,50 @@ function schedulePushRemoteState() {
     _wgPushTimer = setTimeout(pushRemoteState, 1500);
 }
 
+let _lastRemoteSyncUpdatedAt = null;
+let _initialSyncPushDone = false;
+let _syncProfileGen = 0;
+
 async function pushRemoteState() {
     if (!WG_SYNC_ENABLED) return;
+    const gen = _syncProfileGen;
     try {
         const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ fields: _wgSyncSnapshot() })
         });
-        if (syncResponse.ok) {
-            const syncPayload = await syncResponse.json();
-            _wgApplyRemoteFields(syncPayload.fields);  // pick up other browsers' merged changes
-        }
+        if (!syncResponse.ok || gen !== _syncProfileGen) return;
+        const syncPayload = await syncResponse.json();
+        if (gen !== _syncProfileGen) return;
+        _wgApplyRemoteFields(syncPayload.fields);
+        if (syncPayload && syncPayload.updatedAt) _lastRemoteSyncUpdatedAt = syncPayload.updatedAt;
     } catch (e) {
+        _lastRemoteSyncUpdatedAt = null;
         debug("[Sync] push failed:", e && e.message);
     }
 }
 
 async function pullRemoteState() {
     if (!WG_SYNC_ENABLED) return;
+    const gen = _syncProfileGen;
     try {
-        const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`);
-        if (syncResponse.ok) {
-            const syncPayload = await syncResponse.json();
-            _wgApplyRemoteFields(syncPayload.fields);
-            // Upload our local-only decisions so the server has the full picture
+        const headers = {};
+        if (_lastRemoteSyncUpdatedAt) headers["If-None-Match"] = `"${_lastRemoteSyncUpdatedAt}"`;
+        const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`, { headers });
+        if (syncResponse.status === 304 || !syncResponse.ok || gen !== _syncProfileGen) return;
+        const syncPayload = await syncResponse.json();
+        if (gen !== _syncProfileGen) return;
+        const remoteUpdatedAt = (syncPayload && syncPayload.updatedAt) || null;
+        if (remoteUpdatedAt && remoteUpdatedAt === _lastRemoteSyncUpdatedAt) return;
+        _wgApplyRemoteFields(syncPayload.fields);
+        _lastRemoteSyncUpdatedAt = remoteUpdatedAt;
+        if (!_initialSyncPushDone) {
+            _initialSyncPushDone = true;
             schedulePushRemoteState();
         }
     } catch (e) {
+        _lastRemoteSyncUpdatedAt = null;
         debug("[Sync] pull failed:", e && e.message);
     }
 }
@@ -4618,6 +4613,10 @@ function setupNavListeners() {
             } else if (state.currentView === "discover-feed") {
                 if (typeof WGDiscover !== "undefined" && WGDiscover && typeof WGDiscover.mount === "function") {
                     WGDiscover.mount();
+                }
+            } else if (state.currentView === "subscription-feed" || state.currentView === "subscriptions") {
+                if (!isSyncingFeeds && !isSubscriptionCacheFresh()) {
+                    syncFeeds();
                 }
             }
             
@@ -5004,6 +5003,16 @@ function setupSettingsToggleListeners() {
                 : "Prompts back to the flat context - compare with wgPromptAB()", "info");
         });
     }
+    const directStreamToggleEl = document.getElementById("toggle-prefer-direct-stream");
+    if (directStreamToggleEl) {
+        directStreamToggleEl.addEventListener("change", (e) => {
+            state.settings.preferDirectStream = e.target.checked;
+            saveSettings();
+            showToast(e.target.checked
+                ? "Player will try direct stream proxy first"
+                : "Player will use fast YouTube adaptive embed first", "info");
+        });
+    }
     const selectLlmModel = document.getElementById("select-llm-model");
     if (selectLlmModel) {
         selectLlmModel.addEventListener("change", (e) => {
@@ -5183,25 +5192,23 @@ function setupSearchListeners() {
 }
 
 function setupHeaderAndLikedListeners() {
-    // Scroll listener for sticky main header background color / backdrop filter fade
+    // Passive, rAF-gated scroll class toggle for sticky header (no backdrop-filter blur)
     const feedSection = document.querySelector(".feed-section");
     const mainHeader = document.querySelector(".main-header");
     if (feedSection && mainHeader) {
+        let headerScrollRaf = 0;
+        let lastScrolled = false;
         feedSection.addEventListener("scroll", () => {
-            const scrollTop = feedSection.scrollTop;
-            const maxScroll = 100;
-            const ratio = Math.min(scrollTop / maxScroll, 1);
-            
-            // Background opacity goes from 0 to 0.85
-            const bgOpacity = ratio * 0.85;
-            // Blur goes from 0 to 12px
-            const blurAmt = ratio * 12;
-            
-            mainHeader.style.background = `rgba(3, 7, 18, ${bgOpacity})`;
-            mainHeader.style.backdropFilter = `blur(${blurAmt}px)`;
-            mainHeader.style.webkitBackdropFilter = `blur(${blurAmt}px)`;
-            mainHeader.style.borderColor = `rgba(59, 130, 246, ${ratio * 0.12})`;
-        });
+            if (headerScrollRaf) return;
+            headerScrollRaf = requestAnimationFrame(() => {
+                headerScrollRaf = 0;
+                const scrolled = feedSection.scrollTop > 12;
+                if (scrolled !== lastScrolled) {
+                    lastScrolled = scrolled;
+                    mainHeader.classList.toggle("is-scrolled", scrolled);
+                }
+            });
+        }, { passive: true });
     }
 
     // Liked Videos controls
@@ -5359,8 +5366,11 @@ function switchProfile(profileName) {
     }
 
     // Re-sync against the new profile's shared state (cancel any push still
-    // queued from the outgoing profile's flush first).
+    // queued from the outgoing profile's flush and reset ETag validator).
     clearTimeout(_wgPushTimer);
+    _lastRemoteSyncUpdatedAt = null;
+    _initialSyncPushDone = false;
+    _syncProfileGen += 1;
     pullRemoteState();
 }
 
@@ -5734,9 +5744,11 @@ async function syncFeeds() {
     if (btnSync) btnSync.classList.add("spinning");
     updateStatusText("Syncing RSS Feeds...");
     
-    let activeSyncs = 0;
     const maxConcurrency = 4;
     const channelsToSync = [...state.channels];
+    const totalChannelsToSync = channelsToSync.length;
+    let succeededChannels = 0;
+    _channelsChangedDuringSync = false;
     const results = {};
     
     // Dynamic parallel chunks worker
@@ -5795,37 +5807,11 @@ async function syncFeeds() {
                     clearTimeout(timeoutId);
                     if (response.ok) {
                         const xmlText = await response.text();
-                        const parser = new DOMParser();
-                        const xmlDoc = parser.parseFromString(xmlText, "text/xml");
-                        
-                        const feedTitle = xmlDoc.querySelector("feed > title")?.textContent;
-                        if (feedTitle && channel.name.includes("...")) {
-                            channel.name = feedTitle;
+                        const parsed = parseYouTubeRssXml(xmlText, channel.id, channel.name, true);
+                        if (parsed.feedTitle && channel.name.includes("...")) {
+                            channel.name = parsed.feedTitle;
                         }
-
-                        const entries = xmlDoc.querySelectorAll("feed > entry");
-                        entries.forEach(entry => {
-                            const videoId = entry.querySelector("videoId")?.textContent || 
-                                            entry.querySelector("id")?.textContent?.split(":")[2];
-                            const title = entry.querySelector("title")?.textContent || "";
-                            const publishedStr = entry.querySelector("published")?.textContent || 
-                                                 entry.querySelector("updated")?.textContent || null;
-                            const published = publishedStr ? Date.parse(publishedStr) : null;
-                            
-                            const mediaGroup = entry.getElementsByTagName("media:group")[0];
-                            const description = mediaGroup ? mediaGroup.getElementsByTagName("media:description")[0]?.textContent : "";
-                                                 
-                            if (videoId && title) {
-                                videos.push({
-                                    id: videoId,
-                                    title: title,
-                                    channelName: feedTitle || channel.name,
-                                    channelId: channel.id,
-                                    published: published,
-                                    description: description || ""
-                                });
-                            }
-                        });
+                        videos.push(...parsed.videos);
                         success = true;
                     }
                 } catch (rssErr) {
@@ -5865,6 +5851,7 @@ async function syncFeeds() {
             }
 
             if (success) {
+                succeededChannels += 1;
                 const existing = state.cache.videos[channel.id] || [];
                 const merged = [...videos];
                 existing.forEach(ev => {
@@ -5916,11 +5903,13 @@ async function syncFeeds() {
             autoBlockedNames.forEach(name => recordChannelNegative(name, "", "block", []));
         }
 
-        state.cache.lastSync = Date.now();
+        if ((succeededChannels > 0 || totalChannelsToSync === 0) && !_channelsChangedDuringSync) {
+            state.cache.lastSync = Date.now();
+        }
         saveCache();
         saveChannels(); // Updates names if they changed
         
-        updateStatusText("Synced successfully just now");
+        updateStatusText(succeededChannels > 0 || totalChannelsToSync === 0 ? "Synced successfully just now" : "Sync failed (retaining cache)");
         
         renderFeed();
     } catch (err) {
@@ -6041,15 +6030,173 @@ function parseYtAgeText(text) {
  *   name path the moment an id was recorded, which is what made auto-blocked
  *   entries (written with id === name) match nothing at all.
  */
-function isChannelBlocked(channelId, channelName) {
+let _blockedChannelsVer = 0;
+let _subscribedChannelsVer = 0;
+
+function isSameChannelIdentity(entry, cid, cnameLower) {
+    if (!entry) return false;
+    if (cid && entry.id) return entry.id === cid;
+    return Boolean(cnameLower && entry.name && entry.name.toLowerCase() === cnameLower);
+}
+
+function getChannelListIndex(list, cache, ver) {
+    const arr = list || [];
+    const len = arr.length;
+    if (cache.ref === arr && cache.len === len && cache.ver === ver) return cache;
+    const ids = new Set(), allNames = new Set(), nameOnlyNames = new Set();
+    for (let i = 0; i < len; i++) {
+        const entry = arr[i];
+        if (!entry) continue;
+        if (entry.id) ids.add(entry.id);
+        const nm = entry.name ? entry.name.toLowerCase() : "";
+        if (nm) { allNames.add(nm); if (!entry.id) nameOnlyNames.add(nm); }
+    }
+    cache.ref = arr; cache.len = len; cache.ver = ver;
+    cache.ids = ids; cache.allNames = allNames; cache.nameOnlyNames = nameOnlyNames;
+    return cache;
+}
+
+const _blockedChannelIndex = { ref: null, len: -1, ver: -1, ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
+const _subscribedChannelIndex = { ref: null, len: -1, ver: -1, ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
+
+function isChannelInList(list, cache, ver, channelId, channelName) {
+    const idx = getChannelListIndex(list, cache, ver);
+    if (channelId && idx.ids.has(channelId)) return true;
     const nameLower = (channelName || "").toLowerCase();
-    return (state.blockedChannels || []).some(bc => {
-        if (bc.id && channelId && bc.id === channelId) return true;
-        if (bc.name && nameLower && (!bc.id || !channelId)) {
-            return nameLower === bc.name.toLowerCase();
+    if (!nameLower) return false;
+    return channelId ? idx.nameOnlyNames.has(nameLower) : idx.allNames.has(nameLower);
+}
+
+function isChannelBlocked(channelId, channelName) {
+    return isChannelInList(state.blockedChannels, _blockedChannelIndex, _blockedChannelsVer, channelId, channelName);
+}
+
+/** O(1) cached subscription check with ID-aware identity (mirrors isChannelBlocked). */
+function isChannelSubscribed(channelId, channelName) {
+    return isChannelInList(state.channels, _subscribedChannelIndex, _subscribedChannelsVer, channelId, channelName);
+}
+
+let _channelsChangedDuringSync = false;
+
+/** Shared subscription toggle used by cards, channel view, and player sidebar. */
+function toggleChannelSubscription(channelId, channelName) {
+    const cid = channelId || "";
+    const cname = channelName || "";
+    const cnameLower = cname.toLowerCase();
+    const subscribed = isChannelSubscribed(cid, cname);
+    if (subscribed) {
+        state.channels = (state.channels || []).filter(ch => !isSameChannelIdentity(ch, cid, cnameLower));
+    } else {
+        state.channels.push({ id: cid, name: cname });
+        _channelsChangedDuringSync = true;
+        if (state.cache) { state.cache.lastSync = 0; saveCache(); }
+    }
+    saveChannels();
+    updateSubCount();
+    if (typeof renderChannelsList === "function") renderChannelsList();
+    return !subscribed;
+}
+
+/** Shared channel block helper used by cards, player sidebar, channel view, and sync. */
+function blockChannelByInfo(channelId, channelName, opts) {
+    const cid = channelId || "";
+    const cname = channelName || "";
+    if (!cid && !cname) return false;
+    if (isChannelBlocked(cid, cname)) return false;
+    const entry = { name: cname, id: cid };
+    if (opts && opts.autoBlocked) entry.autoBlocked = true;
+    state.blockedChannels.push(entry);
+    saveBlocked();
+    const titles = (opts && opts.titles) || (opts && opts.video && opts.video.title ? [opts.video.title] : []);
+    recordChannelNegative(cname, cid, "block", titles);
+    if (typeof renderBlockedList === "function") renderBlockedList();
+    return true;
+}
+
+/** Shared YouTube Atom RSS XML parser used by syncFeeds and fetchChannelFeedOnDemand. */
+function parseYouTubeRssXml(xmlText, channelId, fallbackName, includeDescription) {
+    const parser = new DOMParser();
+    const xmlDoc = parser.parseFromString(xmlText, "text/xml");
+    const feedTitle = xmlDoc.querySelector("feed > title")?.textContent || fallbackName;
+    const entries = xmlDoc.querySelectorAll("feed > entry");
+    const videos = [];
+    entries.forEach(entry => {
+        const videoId = entry.querySelector("videoId")?.textContent ||
+            entry.querySelector("id")?.textContent?.split(":")[2];
+        const title = entry.querySelector("title")?.textContent || "";
+        const publishedStr = entry.querySelector("published")?.textContent ||
+            entry.querySelector("updated")?.textContent || null;
+        const published = publishedStr ? Date.parse(publishedStr) : null;
+        if (!videoId || !title) return;
+        const item = {
+            id: videoId,
+            title,
+            channelName: feedTitle || fallbackName,
+            channelId,
+            published
+        };
+        if (includeDescription) {
+            const mediaGroup = entry.getElementsByTagName("media:group")[0];
+            item.description = (mediaGroup && mediaGroup.getElementsByTagName("media:description")[0]?.textContent) || "";
         }
-        return false;
+        videos.push(item);
     });
+    return { feedTitle, videos };
+}
+
+function extractSearchVideoRenderer(vr, options, fetchRank) {
+    try {
+        const videoId = vr.videoId;
+        const title = vr.title?.runs?.[0]?.text || "";
+        if (!videoId || !title) return null;
+        const publishedText = vr.publishedTimeText?.simpleText;
+        const entry = {
+            id: videoId,
+            title,
+            channelName: vr.ownerText?.runs?.[0]?.text || "Unknown Channel",
+            channelId: options.extractChannelId ? (vr.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId || "") : "",
+            published: options.useRelativeTime ? (publishedText ? parseRelativeTime(publishedText) : null) : parseYtAgeText(publishedText),
+            duration: parseYtDurationText(vr.lengthText?.simpleText),
+            isDiscover: true
+        };
+        if (options.extractViewCount) entry.viewCount = parseYtViewsText(vr.viewCountText?.simpleText);
+        if (options.discoveryTopic) entry.discoveryTopic = options.discoveryTopic;
+        if (options.form) entry._form = options.form;
+        if (options.tagFetchRank) entry._fetchRank = fetchRank;
+        return entry;
+    } catch (err) {
+        return null;
+    }
+}
+
+function extractReelShelfVideos(reelShelf, out) {
+    (reelShelf.items || []).forEach(reelItem => {
+        const ri = reelItem && reelItem.reelItemRenderer;
+        const title = ri && (ri.headline?.simpleText || ri.headline?.runs?.[0]?.text || "");
+        if (ri && ri.videoId && title) {
+            out.push({ id: ri.videoId, title, channelName: "YouTube Shorts", channelId: "", duration: 30, isDiscover: true, isExplicitShort: true });
+        }
+    });
+}
+
+/** Shared YouTube search HTML parser used by fetchVideosForTopic and fetchTopicSearchDiscovery. */
+function parseYouTubeSearchHtml(htmlText, opts) {
+    const options = opts || {};
+    const limit = typeof options.limit === "number" ? options.limit : Infinity;
+    const ytData = parseYtInitialDataFromScripts(htmlText);
+    if (!ytData) return null;
+    const videos = [];
+    const contents = ytData.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    for (const sec of contents) {
+        for (const item of sec.itemSectionRenderer?.contents || []) {
+            if (item.videoRenderer) {
+                const entry = extractSearchVideoRenderer(item.videoRenderer, options, videos.length);
+                if (entry) { videos.push(entry); if (videos.length >= limit) return videos; }
+            }
+            if (options.includeShorts && item.reelShelfRenderer) extractReelShelfVideos(item.reelShelfRenderer, videos);
+        }
+    }
+    return videos;
 }
 
 let _likedChannelCache = null;
@@ -6067,7 +6214,11 @@ function getLikedChannelAffinity() {
 }
 // The channel-quality map reads the same likes, so it dies with them; B5
 // stats refresh invalidates it too.
-function invalidateLikedChannelCache() { _likedChannelCache = null; _channelQualityCache = null; }
+function invalidateLikedChannelCache() {
+    _likedChannelCache = null;
+    _channelQualityCache = null;
+    _topicLikeCountsCache.counts = null;
+}
 
 // ── Finance-trust channel layer (Option B) ────────────────────────────
 // A channel earns finance trust only from the user's own likes on it: a
@@ -6433,13 +6584,15 @@ function deriveEraPrior(likes, now) {
 
 // KL(p || q) in nats over p's keys; q is floored so a missing bucket is a
 // large finite cost, not Infinity.
-function klDivergence(p, q, eps) {
+function klDivergence(p, q, eps, keys) {
     const floor = eps || 1e-6;
+    const bucketKeys = keys || Object.keys(p);
     let kl = 0;
-    Object.keys(p).forEach(k => {
+    for (let i = 0; i < bucketKeys.length; i++) {
+        const k = bucketKeys[i];
         const pk = p[k] || 0;
         if (pk > 0) kl += pk * Math.log(pk / Math.max(q[k] || 0, floor));
-    });
+    }
     return kl;
 }
 
@@ -6793,95 +6946,80 @@ function scoreDiscoveryVideo(video, ctx) {
     return { score, breakdown: { intent, authority, maturity, watchability, classification: classification || "heuristic" } };
 }
 
+/** Count ASCII uppercase and total ASCII letters in a single pass (zero regex allocations). */
+function countAsciiCase(str) {
+    let upper = 0;
+    let total = 0;
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        if (c >= 65 && c <= 90) { upper++; total++; }
+        else if (c >= 97 && c <= 122) { total++; }
+    }
+    return { upper, total };
+}
+
+let _compiledTopicsCache = { ref: null, len: -1, sig: "", items: [] };
+const _topicPatternCache = new Map();
+function getCompiledTopicMatchers() {
+    const topics = state.topics || [];
+    const items = [];
+    for (let i = 0; i < topics.length; i++) {
+        const t = topics[i];
+        if (!t || !t.phrase) continue;
+        const phrase = t.phrase.toLowerCase();
+        let pat = _topicPatternCache.get(phrase);
+        if (!pat) {
+            pat = { phrase, norm: normalizeTopic(phrase), regex: phrase.length <= 3 ? new RegExp(`\\b${escapeRegExp(phrase)}\\b`, "i") : null };
+            _topicPatternCache.set(phrase, pat);
+        }
+        items.push({ phrase: pat.phrase, norm: pat.norm, regex: pat.regex, weight: t.weight, mult: t.origin === "like-mined" ? 1.5 : 1 });
+    }
+    return items;
+}
+
+function applyDislikedTopicPenalties(title, matches) {
+    let penalty = 0;
+    const disliked = state.dislikedTopics || [];
+    for (let i = 0; i < disliked.length; i++) {
+        const dt = disliked[i];
+        const dtLower = dt.toLowerCase();
+        if (title.includes(dtLower) || matches.includes(dtLower)) {
+            penalty -= 15;
+            matches.push(`disliked:${dt}`);
+        }
+    }
+    return penalty;
+}
+
 function getScoreAndMatches(video) {
     if (video._score !== undefined && video._matchedTopics !== undefined) {
         return { score: video._score, matches: video._matchedTopics };
     }
-    
     let score = 0;
-    const title = video.title.toLowerCase();
+    const rawTitle = video.title || "";
+    const title = rawTitle.toLowerCase();
     const matches = [];
-    
     const ownTopic = normalizeTopic(video.discoveryTopic || video._topic || "");
-    state.topics.forEach(topic => {
-        const phrase = topic.phrase.toLowerCase();
-        // Do not double-count a video's own discoveryTopic in legacy keyword
-        // scoring — scoreDiscoveryVideo's intent axis already scores title match
-        // against discoveryTopic, and adding topic.weight here gave weight-10
-        // topics a permanent +4.0 rankScore edge over weight-4 topics.
-        if (ownTopic && normalizeTopic(phrase) === ownTopic) return;
-        let matched = false;
-        
-        if (phrase.length <= 3) {
-            const regex = new RegExp(`\\b${escapeRegExp(phrase)}\\b`, "i");
-            matched = regex.test(title);
-        } else {
-            matched = title.includes(phrase);
-        }
-        
-        if (matched) {
-            // A like-earned topic carries 1.5x its weight: the user explicitly
-            // asked for this, so it must outrank a guess that happens to share
-            // the title's words.
-            score += topic.weight * (topic.origin === "like-mined" ? 1.5 : 1);
-            matches.push(topic.phrase.toLowerCase());
-        }
-    });
-    
-    // Add heavy penalty for ALL CAPS spams (heuristic trigger)
-    const uppercaseLetters = video.title.replace(/[^A-Z]/g, "").length;
-    const totalLetters = video.title.replace(/[^a-zA-Z]/g, "").length;
-    if (totalLetters > 5 && (uppercaseLetters / totalLetters) > 0.8) {
-        score -= 8;
-        matches.push("all-caps");
-    }
-
-    // Punctuation trigger (e.g. ??? or !!!)
-    if (/(\?{3,}|!{3,})/.test(video.title)) {
-        score -= 5;
-        matches.push("punctuation");
-    }
-    
-    // Explicit Topic Preferences Penalty
-    if (state.dislikedTopics && state.dislikedTopics.length > 0) {
-        state.dislikedTopics.forEach(dt => {
-            if (title.includes(dt.toLowerCase()) || matches.includes(dt.toLowerCase())) {
-                score -= 15;
-                matches.push(`disliked:${dt}`);
-            }
-        });
-    }
-    
-    // NOTE: no vintage bonus here. The discovery scorer's maturity axis
-    // already rewards 90d–8y videos at 1.0, and the eval bench measured the
-    // old +1 stacking on top of it starving the recent era to 8% of slots
-    // against a 35% target (era KL 0.58) — see plan/algorithm_audit.md §4.
-
-    // Viral spam heuristic for post-2023 videos
-    const JAN_2023 = 1672531200000; // new Date("2023-01-01").getTime()
-    if (video.published && video.published > JAN_2023 && video.viewCount) {
-        const ageMs = getVideoAge(video.published);
-        const ageMonths = ageMs / (30 * 24 * 60 * 60 * 1000);
-        // Suspiciously viral: >10M views in <12 months
-        if (video.viewCount > 10000000 && ageMonths < 12) {
-            score -= 2;
-            matches.push("viral-spam");
+    const matchers = getCompiledTopicMatchers();
+    for (let i = 0; i < matchers.length; i++) {
+        const m = matchers[i];
+        if (ownTopic && m.norm === ownTopic) continue;
+        if (m.regex ? m.regex.test(title) : title.includes(m.phrase)) {
+            score += m.weight * m.mult;
+            matches.push(m.phrase);
         }
     }
-    
-    // Liked-channel affinity: channels the user has actually liked videos
-    // from get a direct boost (the graph channel bonus keys on channelId,
-    // which discovery videos don't carry — this works by name).
+    const { upper, total } = countAsciiCase(rawTitle);
+    if (total > 5 && (upper / total) > 0.8) { score -= 8; matches.push("all-caps"); }
+    if (/(\?{3,}|!{3,})/.test(rawTitle)) { score -= 5; matches.push("punctuation"); }
+    score += applyDislikedTopicPenalties(title, matches);
+    if (video.published && video.published > 1672531200000 && video.viewCount > 10000000 && getVideoAge(video.published) < 360 * 86400e3) {
+        score -= 2;
+        matches.push("viral-spam");
+    }
     const likedFromChannel = getLikedChannelAffinity().get((video.channelName || "").toLowerCase()) || 0;
-    if (likedFromChannel > 0) {
-        score += Math.min(9, 3 * likedFromChannel);
-        matches.push("liked-channel");
-    }
-
-    // Add graph-learned bonus
-    if (state.ontologyGraph) {
-        score += graphScoreVideo(state.ontologyGraph, video);
-    }
+    if (likedFromChannel > 0) { score += Math.min(9, 3 * likedFromChannel); matches.push("liked-channel"); }
+    if (state.ontologyGraph) score += graphScoreVideo(state.ontologyGraph, video);
 
     // Explicit user rating override
     const userRating = state.videoRatings ? state.videoRatings[video.id] : undefined;
@@ -6941,38 +7079,19 @@ async function fetchChannelFeedOnDemand(channelId, channelName) {
         const response = await fetch(`/youtube-feed/?channel_id=${channelId}`);
         if (!response.ok) throw new Error("Failed to fetch RSS feed");
         const xmlText = await response.text();
-        const parser = new DOMParser();
-        const xmlDoc = parser.parseFromString(xmlText, "text/xml");
-        
-        const feedTitle = xmlDoc.querySelector("feed > title")?.textContent || channelName;
-        const entries = xmlDoc.querySelectorAll("feed > entry");
-        const videos = [];
-        
-        entries.forEach(entry => {
-            const videoId = entry.querySelector("videoId")?.textContent || 
-                            entry.querySelector("id")?.textContent?.split(":")[2];
-            const title = entry.querySelector("title")?.textContent || "";
-            const publishedStr = entry.querySelector("published")?.textContent || 
-                                 entry.querySelector("updated")?.textContent || null;
-            const published = publishedStr ? Date.parse(publishedStr) : null;
-                                 
-            if (videoId && title) {
-                videos.push({
-                    id: videoId,
-                    title: title,
-                    channelName: feedTitle,
-                    channelId: channelId,
-                    published: published
-                });
-            }
-        });
-        
+        const { feedTitle, videos } = parseYouTubeRssXml(xmlText, channelId, channelName, false);
+
         state.tempChannelFeeds = state.tempChannelFeeds || {};
-        state.tempChannelFeeds[channelId] = {
-            name: feedTitle,
-            videos: videos
-        };
-        
+        state.tempChannelFeeds[channelId] = { name: feedTitle, videos };
+        if (isChannelSubscribed(channelId, feedTitle)) {
+            if (!state.cache) state.cache = { videos: {}, lastSync: 0 };
+            if (!state.cache.videos) state.cache.videos = {};
+            if (!state.cache.videos[channelId] || state.cache.videos[channelId].length === 0) {
+                state.cache.videos[channelId] = videos;
+                saveCache();
+            }
+        }
+
         navigateToChannel(channelId, feedTitle);
     } catch (err) {
         console.error("Failed to load channel feed dynamically:", err);
@@ -7071,13 +7190,8 @@ function createVideoCard(video) {
         metaHtml += ` • ${getRelativeTime(video.published)}`;
     }
     
-    // Check if channel is already subscribed
-    const isSubscribed = state.channels && state.channels.some(ch => 
-        ch && (
-            (ch.id && video.channelId && ch.id === video.channelId) || 
-            (ch.name && video.channelName && ch.name.toLowerCase() === video.channelName.toLowerCase())
-        )
-    );
+    // Check if channel is already subscribed (O(1) cached index)
+    const isSubscribed = isChannelSubscribed(video.channelId, video.channelName);
     
     card.innerHTML = `
         <div class="thumbnail-area">
@@ -7087,10 +7201,10 @@ function createVideoCard(video) {
             </div>
             <div class="thumbnail-actions">
                 <button class="thumbnail-action-btn" data-action="inline-add-to-queue" title="Watch Later">
-                    <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                    ${icon("plus", 14)}
                 </button>
                 <button class="thumbnail-action-btn" data-action="inline-add-to-playlist" title="Add to Playlist">
-                    <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                    ${icon("folder", 14)}
                 </button>
             </div>
             ${videoCardBadgeHtml(video, categoryText)}
@@ -7100,10 +7214,10 @@ function createVideoCard(video) {
                 <h3 class="video-title">${escapeHTML(video.title)}</h3>
                 <div class="title-rating-actions">
                     <button class="title-rating-btn thumb-up${userRating === 5 ? ' active' : ''}" data-rating="5" title="Like">
-                        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 14px; height: 14px;"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"></path></svg>
+                        ${icon("thumbsUp", 14)}
                     </button>
                     <button class="title-rating-btn thumb-down${userRating === -5 ? ' active' : ''}" data-rating="-5" title="Dislike">
-                        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 14px; height: 14px;"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm12-3h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"></path></svg>
+                        ${icon("thumbsDown", 14)}
                     </button>
                 </div>
                 <button type="button" class="card-action-btn" title="Actions">⋮</button>
@@ -7165,100 +7279,86 @@ function createVideoCard(video) {
     return card;
 }
 
+/** Shared rating mutation used by card buttons, player sidebar, and extension sync. */
+function applyVideoRating(video, targetRating, opts) {
+    const options = opts || {};
+    const previousRating = state.videoRatings[video.id];
+    let graphDelta = 0;
+
+    if (targetRating === 0) {
+        delete state.videoRatings[video.id];
+        if (previousRating === 5) {
+            state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
+            graphDelta = -1;
+        } else if (previousRating === -5) {
+            revokeChannelNegative(video.channelName, video.channelId || "");
+            graphDelta = 1;
+        }
+    } else if (targetRating === 5) {
+        if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
+        state.videoRatings[video.id] = 5;
+        if (!state.likedVideos.some(v => v.id === video.id)) {
+            state.likedVideos.push(video);
+        }
+        graphDelta = 1;
+    } else if (targetRating === -5) {
+        state.videoRatings[video.id] = -5;
+        state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
+        graphDelta = -1;
+        const topicForDislike = options.topic || video.discoveryTopic || video._topic || video.topic;
+        if (options.removeDislikedTopic && topicForDislike) {
+            const normalized = topicForDislike.trim().toLowerCase();
+            if (!state.dislikedTopics.includes(normalized)) {
+                state.dislikedTopics.push(normalized);
+                saveDislikedTopics();
+            }
+            if (state.likedTopics.includes(normalized)) {
+                state.likedTopics = state.likedTopics.filter(t => t !== normalized);
+                saveLikedTopics();
+            }
+            state.topics = state.topics.filter(t => t.phrase.toLowerCase() !== normalized);
+            saveTopics();
+        }
+        evictPoolForDislike(topicForDislike, video.channelName);
+        recordChannelNegativeFromVideo(video, "dislike");
+    }
+
+    if (graphDelta !== 0 && state.ontologyGraph) {
+        graphProcessRating(state.ontologyGraph, {
+            ...video,
+            matchedTopics: video._matchedTopics || video.matchedTopics || []
+        }, graphDelta);
+        saveOntologyGraph();
+    }
+
+    saveLikedVideos();
+    saveVideoRatings();
+    syncVideoCardRatingUI(video.id);
+    syncPlayerSidebarRatingUI(video.id);
+    if (state.currentView === "liked-videos") renderLikedVideosView();
+    return state.videoRatings[video.id] || 0;
+}
+
 function wireCardRatingButtons(card, video, videoTopicForRating) {
     card.querySelectorAll(".title-rating-btn").forEach(btn => {
         btn.addEventListener("click", (ev) => {
             ev.stopPropagation();
             const rating = parseInt(ev.currentTarget.dataset.rating, 10);
             const isAlreadyActive = ev.currentTarget.classList.contains("active");
-            const previousRating = state.videoRatings[video.id];
-            
+            const nextRating = isAlreadyActive ? 0 : rating;
+
+            applyVideoRating(video, nextRating, {
+                topic: videoTopicForRating,
+                removeDislikedTopic: nextRating === -5
+            });
+
             if (isAlreadyActive) {
-                // Toggle OFF
-                delete state.videoRatings[video.id];
-                if (rating === 5) {
-                    state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
-                    saveLikedVideos();
-                }
-                saveVideoRatings();
-                if (rating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
                 ev.currentTarget.classList.remove("active");
                 showToast(rating > 0 ? 'Removed Like' : 'Removed Dislike', "info");
             } else {
-                // Toggle ON or Switch rating
-                state.videoRatings[video.id] = rating;
-                if (rating === 5) {
-                    if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
-                    if (!state.likedVideos.some(v => v.id === video.id)) {
-                        state.likedVideos.push(video);
-                    }
-                } else {
-                    state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
-                }
-                saveLikedVideos();
-                saveVideoRatings();
-                
-                if (rating === -5 && videoTopicForRating) {
-                    const normalized = videoTopicForRating.trim().toLowerCase();
-                    if (!state.dislikedTopics.includes(normalized)) {
-                        state.dislikedTopics.push(normalized);
-                        saveDislikedTopics();
-                    }
-                    if (state.likedTopics.includes(normalized)) {
-                        state.likedTopics = state.likedTopics.filter(t => t !== normalized);
-                        saveLikedTopics();
-                    }
-                    state.topics = state.topics.filter(t => t.phrase.toLowerCase() !== normalized);
-                    saveTopics();
-                }
-                if (rating === -5) {
-                    evictPoolForDislike(videoTopicForRating, video.channelName);
-                    recordChannelNegativeFromVideo(video, "dislike");
-                }
-                
                 card.querySelectorAll(".title-rating-btn").forEach(b => b.classList.remove("active"));
                 ev.currentTarget.classList.add("active");
                 showToast(rating > 0 ? 'Liked' : 'Disliked', rating > 0 ? "success" : "info");
-            }
-
-            // ── Ontology Graph Update ──
-            if (!isAlreadyActive) {
-                graphProcessRating(state.ontologyGraph, {
-                    ...video,
-                    matchedTopics: video._matchedTopics || video.matchedTopics || []
-                }, rating > 0 ? 1 : -1);
-            } else {
-                // Rating was toggled OFF — reverse the effect
-                graphProcessRating(state.ontologyGraph, {
-                    ...video,
-                    matchedTopics: video._matchedTopics || video.matchedTopics || []
-                }, rating > 0 ? -1 : 1);
-            }
-            saveOntologyGraph();
-
-            // Sync with inline player sidebar if it's currently showing this video
-            const activePlayerIframe = document.querySelector(".inline-player iframe");
-            if (activePlayerIframe && activePlayerIframe.src.includes(video.id)) {
-                const sidebarLike = document.querySelector(".sidebar-btn-like");
-                const sidebarDislike = document.querySelector(".sidebar-btn-dislike");
-                if (sidebarLike && sidebarDislike) {
-                    const currentRating = state.videoRatings[video.id];
-                    if (currentRating === 5) {
-                        sidebarLike.classList.add("active");
-                        sidebarDislike.classList.remove("active");
-                    } else if (currentRating === -5) {
-                        sidebarLike.classList.remove("active");
-                        sidebarDislike.classList.add("active");
-                    } else {
-                        sidebarLike.classList.remove("active");
-                        sidebarDislike.classList.remove("active");
-                    }
-                }
-            }
-
-            // If we are currently in the liked-videos view, refresh the view
-            if (state.currentView === "liked-videos") {
-                renderLikedVideosView();
             }
         });
     });
@@ -7272,57 +7372,21 @@ function wireCardActionMenu(card, video, isSubscribed) {
         document.querySelectorAll(".card-action-dropdown").forEach(d => d.remove());
         
         const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
+        const currentSub = isChannelSubscribed(video.channelId || "", video.channelName || "");
         const dropdown = document.createElement("div");
         dropdown.className = "card-action-dropdown";
         
         dropdown.innerHTML = `
-            <button data-action="play-next">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                Play Next
-            </button>
-            <button data-action="add-to-queue">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                Add to Queue
-            </button>
-            <button data-action="add-to-playlist">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-                Add to Playlist
-            </button>
-            <button data-action="play-inline">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
-                Play Inline
-            </button>
-            <button data-action="subscribe">
-                ${isSubscribed ? `
-                    <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                    Unsubscribe
-                ` : `
-                    <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                    Subscribe to Channel
-                `}
-            </button>
-            <button class="danger" data-action="block">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
-                Block Channel
-            </button>
-            <button data-action="remove-topic"${videoTopic ? '' : ' disabled'}>
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
-                Remove Topic${videoTopic ? ': ' + capitalizePhrase(videoTopic) : ''}
-            </button>
-            ${videoTopic ? `
-            <button data-action="exclude-niche">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>
-                Exclude Niche Keywords
-            </button>
-            ` : ''}
-            <button data-action="why-seeing">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
-                Why Am I Seeing This?
-            </button>
-            <button data-action="hide">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
-                Hide Video
-            </button>
+            <button data-action="play-next">${icon("clock", 14)} Play Next</button>
+            <button data-action="add-to-queue">${icon("plus", 14)} Add to Queue</button>
+            <button data-action="add-to-playlist">${icon("folder", 14)} Add to Playlist</button>
+            <button data-action="play-inline">${icon("monitor", 14)} Play Inline</button>
+            <button data-action="subscribe">${currentSub ? `${icon("userMinus", 14)} Unsubscribe` : `${icon("userPlus", 14)} Subscribe to Channel`}</button>
+            <button class="danger" data-action="block">${icon("ban", 14)} Block Channel</button>
+            <button data-action="remove-topic"${videoTopic ? '' : ' disabled'}>${icon("trash", 14)} Remove Topic${videoTopic ? ': ' + capitalizePhrase(videoTopic) : ''}</button>
+            ${videoTopic ? `<button data-action="exclude-niche">${icon("xCircle", 14)} Exclude Niche Keywords</button>` : ''}
+            <button data-action="why-seeing">${icon("helpCircle", 14)} Why Am I Seeing This?</button>
+            <button data-action="hide">${icon("eyeOff", 14)} Hide Video</button>
         `;
         
         dropdown.querySelector('[data-action="play-next"]').addEventListener("click", (ev) => {
@@ -7351,12 +7415,7 @@ function wireCardActionMenu(card, video, isSubscribed) {
         dropdown.querySelector('[data-action="block"]').addEventListener("click", (ev) => {
             ev.stopPropagation();
             const channelName = video.channelName;
-            const channelId = video.channelId || "";
-            if (channelName && !state.blockedChannels.some(bc => bc && bc.name && bc.name.toLowerCase() === channelName.toLowerCase())) {
-                state.blockedChannels.push({ name: channelName, id: channelId });
-                saveBlocked();
-                recordChannelNegativeFromVideo(video, "block");
-            }
+            blockChannelByInfo(video.channelId || "", channelName, { video });
             dropdown.remove();
             showToast(`Blocked ${channelName || 'Channel'}`, "danger");
             // Remove all cards from this channel with fade-out
@@ -7373,30 +7432,9 @@ function wireCardActionMenu(card, video, isSubscribed) {
         
         dropdown.querySelector('[data-action="subscribe"]').addEventListener("click", (ev) => {
             ev.stopPropagation();
-            const channelName = video.channelName;
-            const channelId = video.channelId || "";
-            
-            if (isSubscribed) {
-                // Unsubscribe
-                state.channels = state.channels.filter(ch => 
-                    ch && (
-                        !(ch.id && video.channelId && ch.id === video.channelId) &&
-                        !(ch.name && video.channelName && ch.name.toLowerCase() === video.channelName.toLowerCase())
-                    )
-                );
-                saveChannels();
-                updateSubCount();
-                dropdown.remove();
-                showToast(`Unsubscribed from ${channelName}`, "info");
-            } else {
-                // Subscribe
-                state.channels.push({ name: channelName, id: channelId });
-                saveChannels();
-                updateSubCount();
-                dropdown.remove();
-                showToast(`Subscribed to ${channelName}`, "success");
-            }
-            renderChannelsList();
+            const nowSub = toggleChannelSubscription(video.channelId || "", video.channelName);
+            dropdown.remove();
+            showToast(nowSub ? `Subscribed to ${video.channelName}` : `Unsubscribed from ${video.channelName}`, nowSub ? "success" : "info");
         });
         
         dropdown.querySelector('[data-action="remove-topic"]').addEventListener("click", (ev) => {
@@ -7584,6 +7622,353 @@ function sortVideosForFeed(videos, compareScore) {
     }
 }
 
+function renderFeedSortControl() {
+    const topHeaderActions = document.querySelector(".header-actions");
+    if (!topHeaderActions) return;
+    topHeaderActions.innerHTML = "";
+    const sortableViews = ["subscription-feed", "channel_", "topic_", "search_"];
+    const isSortable = sortableViews.some(v => state.currentView === v || state.currentView.startsWith(v));
+    if (!isSortable) return;
+    const selectEl = document.createElement("select");
+    selectEl.className = "select-sort";
+    selectEl.id = "feed-sort-select";
+    selectEl.innerHTML = `
+        <option value="relevance" ${state.settings.discoverySortOrder === "relevance" ? "selected" : ""}>Sort: Relevance</option>
+        <option value="date" ${state.settings.discoverySortOrder === "date" ? "selected" : ""}>Sort: Date (Newest)</option>
+    `;
+    selectEl.addEventListener("change", (e) => {
+        state.settings.discoverySortOrder = e.target.value;
+        saveSettings();
+        renderFeed();
+    });
+    topHeaderActions.appendChild(selectEl);
+}
+
+function renderSmartFeedView(grid, emptyState) {
+    if (state.topics.filter(t => t.weight > 0).length === 0) {
+        grid.innerHTML = "";
+        showEmptyStateMessage(emptyState, "sprout", "Welcome to your new profile!",
+            "Add your first topic in Settings (Topics & Filters) to start discovering videos.");
+        return;
+    }
+
+    const suggestionsGrid = ensureSmartFeedGrid(grid);
+    if (state.smartFeedVideos.length > 0) {
+        const renderedCardMap = new Map();
+        suggestionsGrid.querySelectorAll(".video-card[data-video-id]").forEach(card => {
+            const vidId = card.getAttribute("data-video-id");
+            if (vidId) renderedCardMap.set(vidId, card);
+        });
+        const targetVideoIds = new Set(state.smartFeedVideos.map(v => v.id));
+        renderedCardMap.forEach((cardEl, vidId) => {
+            if (!targetVideoIds.has(vidId)) cardEl.remove();
+        });
+        const fragment = document.createDocumentFragment();
+        state.smartFeedVideos.forEach(video => {
+            if (!renderedCardMap.has(video.id)) renderCard(video, fragment);
+        });
+        if (fragment.childNodes && fragment.childNodes.length > 0) {
+            suggestionsGrid.appendChild(fragment);
+        }
+    } else {
+        loadNextSmartFeedBatch();
+    }
+
+    if (state.smartFeedVideos.length === 0 && !state.smartFeedLoading && !state.smartFeedPreloadLoading) {
+        emptyState.classList.remove("hidden");
+    } else {
+        emptyState.classList.add("hidden");
+    }
+}
+
+function renderSubscriptionsView(grid, emptyState) {
+    emptyState.classList.add("hidden");
+    if (state.channels.length === 0) {
+        showEmptyStateMessage(emptyState, "tv", "No subscriptions yet",
+            "Add channels via Settings or subscribe from video cards.");
+        return;
+    }
+    const channelGrid = document.createElement("div");
+    channelGrid.className = "channel-card-grid";
+    channelGrid.style.gridColumn = "1 / -1";
+    state.channels.forEach((channel, idx) => {
+        const cachedVideos = state.cache.videos[channel.id] || [];
+        const card = document.createElement("div");
+        card.className = "channel-card fade-in";
+        card.innerHTML = `
+            <div class="channel-card-name">${escapeHTML(channel.name)}</div>
+            <div class="channel-card-id">${channel.id}</div>
+            <div class="channel-card-meta">${cachedVideos.length} video${cachedVideos.length !== 1 ? 's' : ''} cached</div>
+            <div class="channel-card-actions">
+                <button class="btn btn-primary btn-sm btn-view-channel">View Videos</button>
+                <button class="btn btn-danger btn-sm btn-unsub-channel">Unsubscribe</button>
+            </div>
+        `;
+        const openChannel = () => {
+            state.currentView = "channel_" + channel.id;
+            document.getElementById("current-view-title").textContent = channel.name;
+            renderFeed();
+        };
+        card.querySelector(".btn-view-channel").addEventListener("click", (e) => { e.stopPropagation(); openChannel(); });
+        card.addEventListener("click", (e) => { if (!e.target.closest(".channel-card-actions")) openChannel(); });
+        card.querySelector(".btn-unsub-channel").addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.channels.splice(idx, 1);
+            saveChannels();
+            updateSubCount();
+            showToast(`Unsubscribed from ${channel.name}`, "info");
+            renderFeed();
+        });
+        channelGrid.appendChild(card);
+    });
+    grid.appendChild(channelGrid);
+}
+
+function renderChannelDetailView(grid, shortsShelf, shortsGrid, emptyState) {
+    emptyState.classList.add("hidden");
+    const channelId = state.currentView.substring(8);
+    const isSubscribed = isChannelSubscribed(channelId, "");
+    let channelVideos = [];
+    let channelName = document.getElementById("current-view-title").textContent || "Channel";
+
+    if (isSubscribed) {
+        const channel = state.channels.find(ch => ch.id === channelId);
+        if (channel) channelName = channel.name;
+        if (state.cache.videos && state.cache.videos[channelId]) {
+            channelVideos = state.cache.videos[channelId];
+        } else if (state.tempChannelFeeds && state.tempChannelFeeds[channelId]) {
+            channelVideos = state.tempChannelFeeds[channelId].videos;
+        } else {
+            fetchChannelFeedOnDemand(channelId, channelName);
+            return;
+        }
+    } else {
+        const tempFeed = state.tempChannelFeeds && state.tempChannelFeeds[channelId];
+        if (tempFeed) {
+            channelVideos = tempFeed.videos;
+            channelName = tempFeed.name;
+        } else {
+            fetchChannelFeedOnDemand(channelId, channelName);
+            return;
+        }
+    }
+
+    const backRow = document.createElement("div");
+    backRow.style.cssText = "grid-column: 1 / -1; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center;";
+    const backBtn = document.createElement("button");
+    backBtn.className = "btn btn-secondary btn-sm";
+    backBtn.innerHTML = "← Back";
+    backBtn.addEventListener("click", () => {
+        restoreViewBeforeInspect();
+        document.querySelectorAll(".nav-item").forEach(btn => {
+            btn.classList.toggle("active", btn.dataset.view === state.currentView);
+        });
+        const activeNav = document.querySelector(`.nav-item[data-view="${state.currentView}"]`);
+        document.getElementById("current-view-title").textContent = activeNav ? activeNav.querySelector(".nav-label").textContent : "Wallgarden";
+        renderFeed();
+    });
+    backRow.appendChild(backBtn);
+
+    const headerActions = document.createElement("div");
+    headerActions.style.cssText = "display: flex; gap: 0.5rem;";
+    headerActions.innerHTML = isSubscribed
+        ? `<button class="btn btn-danger btn-sm btn-header-unsub">${icon("userMinus", 14, "icon-14-r")} Unsubscribe</button><button class="btn btn-danger btn-sm btn-header-block">${icon("ban", 14, "icon-14-r")} Block Channel</button>`
+        : `<button class="btn btn-primary btn-sm btn-header-sub" style="background:var(--accent);color:var(--bg-primary);border-color:var(--accent);">${icon("userPlus", 14, "icon-14-r")} Subscribe</button><button class="btn btn-danger btn-sm btn-header-block">${icon("ban", 14, "icon-14-r")} Block Channel</button>`;
+    const subBtn = headerActions.querySelector(isSubscribed ? ".btn-header-unsub" : ".btn-header-sub");
+    if (subBtn) {
+        subBtn.addEventListener("click", () => {
+            const nowSub = toggleChannelSubscription(channelId, channelName);
+            showToast(nowSub ? `Subscribed to ${channelName}` : `Unsubscribed from ${channelName}`, nowSub ? "success" : "info");
+            navigateToChannel(channelId, channelName);
+        });
+    }
+    headerActions.querySelector(".btn-header-block").addEventListener("click", () => {
+        if (blockChannelByInfo(channelId, channelName) || isChannelBlocked(channelId, channelName)) {
+            showToast(`Blocked ${channelName}`, "danger");
+        }
+        restoreViewBeforeInspect();
+        renderFeed();
+    });
+    backRow.appendChild(headerActions);
+    grid.appendChild(backRow);
+
+    if (!isSubscribed) {
+        const banner = document.createElement("div");
+        banner.className = "channel-inspect-banner";
+        banner.innerHTML = `
+            <div class="channel-inspect-content">
+                <h3>🌿 Channel Inspection Mode</h3>
+                <p>You are viewing the latest videos of <strong>${escapeHTML(channelName)}</strong>. Subscribe to add them to your Smart Feed, or Block to hide them permanently.</p>
+            </div>
+        `;
+        grid.appendChild(banner);
+    }
+
+    if (channelVideos.length === 0) {
+        showEmptyStateMessage(emptyState, null, "No cached videos", "Try syncing feeds to load videos for this channel.");
+        return;
+    }
+
+    let scored = channelVideos.map(withSubscriptionScore);
+    const shorts = state.settings.muteShorts ? [] : scored.filter(isShortVideo);
+    scored = scored.filter(v => !isShortVideo(v));
+    sortVideosForFeed(scored, compareScoreDesc);
+
+    if (shorts.length > 0) {
+        shortsShelf.classList.remove("hidden");
+        const shortsFragment = document.createDocumentFragment();
+        shorts.slice(0, 10).forEach(s => renderCard(s, shortsFragment));
+        shortsGrid.appendChild(shortsFragment);
+    }
+    const fragment = document.createDocumentFragment();
+    scored.forEach(video => renderCard(video, fragment));
+    grid.appendChild(fragment);
+}
+
+function renderSubscriptionFeedView(grid, shortsShelf, shortsGrid, redditShelf, redditGrid, emptyState) {
+    let subVideos = [];
+    const redditVideos = [];
+    Object.values(state.cache.videos).forEach(channelVideos => {
+        channelVideos.forEach(v => {
+            const enriched = withSubscriptionScore(v);
+            if (v.channelId && v.channelId.startsWith("reddit:")) redditVideos.push(enriched);
+            else subVideos.push(enriched);
+        });
+    });
+
+    subVideos = dropBlockedAndLowScore(subVideos);
+    const subShorts = state.settings.muteShorts ? [] : subVideos.filter(isShortVideo);
+    subVideos = subVideos.filter(v => !isShortVideo(v));
+    sortVideosForFeed(subVideos, compareScoreTierThenScore);
+
+    if (subShorts.length > 0) {
+        shortsShelf.classList.remove("hidden");
+        const shortsFragment = document.createDocumentFragment();
+        subShorts.slice(0, 15).forEach(short => renderCard(short, shortsFragment));
+        shortsGrid.appendChild(shortsFragment);
+    }
+    if (redditVideos.length > 0 && redditShelf && redditGrid) {
+        redditShelf.classList.remove("hidden");
+        const redditFragment = document.createDocumentFragment();
+        redditVideos.sort(compareScoreDesc).slice(0, 15).forEach(vid => renderCard(vid, redditFragment));
+        redditGrid.appendChild(redditFragment);
+    }
+    const initialSubVideos = subVideos.slice(0, 50);
+    if (initialSubVideos.length > 0) {
+        const feedFragment = document.createDocumentFragment();
+        initialSubVideos.forEach(video => renderCard(video, feedFragment));
+        grid.appendChild(feedFragment);
+    } else {
+        emptyState.classList.remove("hidden");
+    }
+}
+
+function renderSearchView(grid, shortsShelf, shortsGrid, emptyState) {
+    const searchQuery = state.currentView.substring(7);
+    const queryTerm = searchQuery.toLowerCase();
+
+    let allVideos = [];
+    Object.values(state.cache.videos).forEach(channelVideos => {
+        channelVideos.forEach(v => allVideos.push(withSubscriptionScore(v)));
+    });
+    allVideos = dropBlockedAndLowScore(allVideos).filter(v =>
+        (v.title && v.title.toLowerCase().includes(queryTerm)) ||
+        (v.channelName && v.channelName.toLowerCase().includes(queryTerm))
+    );
+    sortVideosForFeed(allVideos, compareScoreTierThenScore);
+
+    if (sessionTopicSearchCache[queryTerm] === undefined && !topicSearchLoading[queryTerm]) {
+        fetchTopicSearchDiscovery(queryTerm);
+    }
+
+    const subShorts = state.settings.muteShorts ? [] : allVideos.filter(isShortVideo);
+    allVideos = allVideos.filter(v => !isShortVideo(v)).slice(0, 120);
+    const visibleSubIds = new Set([...allVideos, ...subShorts].map(sv => sv.id));
+
+    let discoverVideos = [];
+    if (sessionTopicSearchCache[queryTerm]) {
+        discoverVideos = dropBlockedAndLowScore(sessionTopicSearchCache[queryTerm].map(v => {
+            const evaluation = getScoreAndMatches(v);
+            return { ...v, score: evaluation.score, matchedTopics: evaluation.matches };
+        })).filter(dv => !visibleSubIds.has(dv.id));
+        sortVideosForFeed(discoverVideos, compareScoreDesc);
+    }
+
+    const allShorts = state.settings.muteShorts ? [] : [...subShorts, ...discoverVideos.filter(isShortVideo)];
+    discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
+    _displayedSearchVideoIds = new Set([...allVideos, ...discoverVideos, ...allShorts].map(v => v.id));
+
+    const isSearchLoading = topicSearchLoading[queryTerm];
+    if (allVideos.length === 0 && discoverVideos.length === 0 && isSearchLoading) {
+        grid.innerHTML = `
+            <div class="empty-state" style="grid-column: 1 / -1; min-height: 200px;">
+                <div class="loader-spinner" style="margin: 2rem auto;"></div>
+                <h3>Searching YouTube...</h3>
+                <p>Fetching public search results for "${capitalizePhrase(queryTerm)}"</p>
+            </div>
+        `;
+        emptyState.classList.add("hidden");
+        return;
+    }
+    if (allVideos.length === 0 && discoverVideos.length === 0 && allShorts.length === 0) {
+        emptyState.classList.remove("hidden");
+        return;
+    }
+    emptyState.classList.add("hidden");
+
+    if (allShorts.length > 0) {
+        shortsShelf.classList.remove("hidden");
+        const shortsFragment = document.createDocumentFragment();
+        allShorts.forEach(short => renderCard(short, shortsFragment));
+        shortsGrid.appendChild(shortsFragment);
+    }
+    const feedFragment = document.createDocumentFragment();
+    allVideos.slice(0, 120).forEach(video => renderCard(video, feedFragment));
+    grid.appendChild(feedFragment);
+
+    if (discoverVideos.length === 0) return;
+    const divider = document.createElement("div");
+    divider.className = "discover-section-header";
+    divider.innerHTML = `
+        <h2 class="discover-section-title">Public Search Results for "${capitalizePhrase(searchQuery)}"</h2>
+        <span class="discover-badge">YouTube Public Search</span>
+    `;
+    grid.appendChild(divider);
+
+    if (isSearchLoading) {
+        const discoverFragment = document.createDocumentFragment();
+        discoverVideos.forEach(video => renderCard(video, discoverFragment));
+        grid.appendChild(discoverFragment);
+        const loader = document.createElement("div");
+        loader.className = "infinite-scroll-loader";
+        loader.innerHTML = `<div class="loader-spinner"></div><p>Loading more results...</p>`;
+        grid.appendChild(loader);
+    } else {
+        const instantBatch = discoverVideos.slice(0, 18);
+        const staggeredBatch = discoverVideos.slice(18);
+        const discoverFragment = document.createDocumentFragment();
+        instantBatch.forEach(video => renderCard(video, discoverFragment));
+        grid.appendChild(discoverFragment);
+
+        let staggerIndex = 0;
+        const renderChunk = () => {
+            const chunkFragment = document.createDocumentFragment();
+            const end = Math.min(staggerIndex + 12, staggeredBatch.length);
+            for (; staggerIndex < end; staggerIndex++) renderCard(staggeredBatch[staggerIndex], chunkFragment);
+            grid.appendChild(chunkFragment);
+            if (staggerIndex < staggeredBatch.length) renderRafs.push(requestAnimationFrame(renderChunk));
+        };
+        if (staggeredBatch.length > 0) renderRafs.push(requestAnimationFrame(renderChunk));
+
+        if (state.discoverMaxReached) {
+            const endMsg = document.createElement("div");
+            endMsg.className = "end-of-results";
+            endMsg.textContent = `Showing top ${DISCOVER_MAX_RESULTS} results. Refine your search for more.`;
+            grid.appendChild(endMsg);
+        }
+    }
+}
+
 // Load and Render Video Grid
 function renderFeed() {
     clearRenderTimeouts();
@@ -7593,581 +7978,217 @@ function renderFeed() {
     const redditShelf = document.getElementById("reddit-shelf");
     const redditGrid = document.getElementById("reddit-grid");
     const emptyState = document.getElementById("empty-state");
-    const brainstormContainer = document.getElementById("ai-brainstorm-container");
-    const discoverChannelsContainer = document.getElementById("discover-channels-container");
-    const newsFeedContainer = document.getElementById("news-feed-container");
-    const playlistsContainer = document.getElementById("playlists-container");
-    const likedVideosContainer = document.getElementById("liked-videos-container");
-    const discoverFeedContainer = document.getElementById("discover-feed-container");
-    
-    // Setup feed sort dropdown if the current view supports sorting
-    const topHeaderActions = document.querySelector(".header-actions");
-    if (topHeaderActions) {
-        topHeaderActions.innerHTML = "";
-        // "smart-feed" is deliberately absent: its render branch never read
-        // discoverySortOrder, so the dropdown promised a date sort it never did.
-        const sortableViews = ["subscription-feed", "channel_", "topic_", "search_"];
-        const isSortable = sortableViews.some(v => state.currentView === v || state.currentView.startsWith(v));
-        if (isSortable) {
-            const selectEl = document.createElement("select");
-            selectEl.className = "select-sort";
-            selectEl.id = "feed-sort-select";
-            selectEl.innerHTML = `
-                <option value="relevance" ${state.settings.discoverySortOrder === "relevance" ? "selected" : ""}>Sort: Relevance</option>
-                <option value="date" ${state.settings.discoverySortOrder === "date" ? "selected" : ""}>Sort: Date (Newest)</option>
-            `;
-            selectEl.addEventListener("change", (e) => {
-                state.settings.discoverySortOrder = e.target.value;
-                saveSettings();
-                renderFeed();
-            });
-            topHeaderActions.appendChild(selectEl);
-        }
-    }
+    const panelIds = [
+        "ai-brainstorm-container", "discover-channels-container", "news-feed-container",
+        "playlists-container", "liked-videos-container", "discover-feed-container"
+    ];
 
+    renderFeedSortControl();
     if (grid) grid.classList.remove("hidden");
-    if (brainstormContainer) brainstormContainer.classList.add("hidden");
-    if (discoverChannelsContainer) discoverChannelsContainer.classList.add("hidden");
-    if (newsFeedContainer) newsFeedContainer.classList.add("hidden");
-    if (playlistsContainer) playlistsContainer.classList.add("hidden");
-    if (likedVideosContainer) likedVideosContainer.classList.add("hidden");
-    if (discoverFeedContainer) discoverFeedContainer.classList.add("hidden");
+    panelIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add("hidden");
+    });
     setupInfiniteScroll();
-    
-    // Discover (category-first) view — app/discoverFeed.js owns its own grid,
-    // paging and request cache, so renderFeed only shows the container.
-    if (state.currentView === "discover-feed") {
+
+    const dedicatedViews = {
+        "discover-feed": ["discover-feed-container", () => {
+            if (typeof WGDiscover !== "undefined" && WGDiscover) {
+                if (typeof WGDiscover.mount === "function") WGDiscover.mount();
+                if (typeof WGDiscover.render === "function") WGDiscover.render();
+            }
+        }],
+        "news-feed": ["news-feed-container", renderNewsFeed],
+        "discover-channels": ["discover-channels-container", renderDiscoverChannelsView],
+        "playlists": ["playlists-container", renderPlaylistsView],
+        "liked-videos": ["liked-videos-container", renderLikedVideosView],
+    };
+    if (dedicatedViews[state.currentView]) {
+        const [panelId, renderFn] = dedicatedViews[state.currentView];
         if (grid) grid.classList.add("hidden");
-        if (discoverFeedContainer) discoverFeedContainer.classList.remove("hidden");
-        if (typeof WGDiscover !== "undefined" && WGDiscover) {
-            if (typeof WGDiscover.mount === "function") WGDiscover.mount();
-            if (typeof WGDiscover.render === "function") WGDiscover.render();
-        }
+        const panel = document.getElementById(panelId);
+        if (panel) panel.classList.remove("hidden");
+        renderFn();
         return;
     }
 
-    if (state.currentView === "news-feed") {
-        if (grid) grid.classList.add("hidden");
-        if (newsFeedContainer) newsFeedContainer.classList.remove("hidden");
-        renderNewsFeed();
-        return;
-    }
-    
-    if (state.currentView === "discover-channels") {
-        if (grid) grid.classList.add("hidden");
-        if (discoverChannelsContainer) discoverChannelsContainer.classList.remove("hidden");
-        renderDiscoverChannelsView();
-        return;
-    }
-    
-    if (state.currentView === "playlists") {
-        if (grid) grid.classList.add("hidden");
-        if (playlistsContainer) playlistsContainer.classList.remove("hidden");
-        renderPlaylistsView();
-        return;
-    }
-    
-    if (state.currentView === "liked-videos") {
-        if (grid) grid.classList.add("hidden");
-        if (likedVideosContainer) likedVideosContainer.classList.remove("hidden");
-        renderLikedVideosView();
-        return;
-    }
+    if (shortsGrid) shortsGrid.innerHTML = "";
+    if (shortsShelf) shortsShelf.classList.add("hidden");
+    if (redditGrid) redditGrid.innerHTML = "";
+    if (redditShelf) redditShelf.classList.add("hidden");
 
     if (state.currentView === "music-feed") {
-        if (shortsGrid) shortsGrid.innerHTML = "";
-        if (shortsShelf) shortsShelf.classList.add("hidden");
-        if (redditGrid) redditGrid.innerHTML = "";
-        if (redditShelf) redditShelf.classList.add("hidden");
         if (emptyState) emptyState.classList.add("hidden");
-
         renderMusicFeed();
         return;
     }
-    
-    // Handle Smart Feed (Discovery) — Reconcile non-destructively to avoid DOM thrashing & thumbnail flashes
     if (state.currentView === "smart-feed") {
-        if (shortsGrid) shortsGrid.innerHTML = "";
-        if (shortsShelf) shortsShelf.classList.add("hidden");
-        if (redditGrid) redditGrid.innerHTML = "";
-        if (redditShelf) redditShelf.classList.add("hidden");
-
-        if (state.topics.filter(t => t.weight > 0).length === 0) {
-            grid.innerHTML = "";
-            // Show new profile CTA
-            showEmptyStateMessage(emptyState, "sprout", "Welcome to your new profile!",
-                "Add your first topic in Settings (Topics & Filters) to start discovering videos.");
-            return;
-        }
-
-        let suggestionsHeader = grid.querySelector(".suggestions-section-header");
-        let suggestionsGrid = document.getElementById("suggestions-grid");
-
-        if (!suggestionsHeader || !suggestionsGrid) {
-            grid.innerHTML = "";
-            suggestionsHeader = document.createElement("div");
-            suggestionsHeader.className = "suggestions-section-header";
-            suggestionsHeader.style.gridColumn = "1 / -1";
-            suggestionsHeader.innerHTML = `
-                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
-                    <div style="display: flex; align-items: center; gap: 0.5rem;">
-                        <h2 class="discover-section-title" style="font-size: 1.15rem; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 0.5rem;">
-                            <span>Discovery Feed</span>
-                        </h2>
-                        <span class="suggestions-badge">AI Discovery</span>
-                    </div>
-                    <span style="font-size: 0.8rem; color: var(--text-muted);">Based on your topics & interests</span>
-                </div>
-            `;
-            grid.appendChild(suggestionsHeader);
-            
-            suggestionsGrid = document.createElement("div");
-            suggestionsGrid.id = "suggestions-grid";
-            suggestionsGrid.className = "video-grid";
-            grid.appendChild(suggestionsGrid);
-        }
-
-        if (state.smartFeedVideos.length > 0) {
-            // Find existing cards currently in the DOM
-            const renderedCardMap = new Map();
-            suggestionsGrid.querySelectorAll(".video-card[data-video-id]").forEach(card => {
-                const vidId = card.getAttribute("data-video-id");
-                if (vidId) renderedCardMap.set(vidId, card);
-            });
-
-            // Target video set in state
-            const targetVideoIds = new Set(state.smartFeedVideos.map(v => v.id));
-
-            // Remove any cards that were removed from state
-            renderedCardMap.forEach((cardEl, vidId) => {
-                if (!targetVideoIds.has(vidId)) {
-                    cardEl.remove();
-                }
-            });
-
-            // Append only videos that are not yet rendered in the DOM
-            const fragment = document.createDocumentFragment();
-            state.smartFeedVideos.forEach(video => {
-                if (!renderedCardMap.has(video.id)) {
-                    renderCard(video, fragment);
-                }
-            });
-            if (fragment.childNodes && fragment.childNodes.length > 0) {
-                suggestionsGrid.appendChild(fragment);
-            }
-        } else {
-            loadNextSmartFeedBatch();
-        }
-        
-        // A cold-start preload paints the first row itself; the batch call
-        // above returns early (skeletons up) while it runs.
-        if (state.smartFeedVideos.length === 0 && !state.smartFeedLoading && !state.smartFeedPreloadLoading) {
-            emptyState.classList.remove("hidden");
-        } else {
-            emptyState.classList.add("hidden");
-        }
+        renderSmartFeedView(grid, emptyState);
         return;
     }
 
     grid.innerHTML = "";
-    shortsGrid.innerHTML = "";
-    shortsShelf.classList.add("hidden");
-    if (redditGrid) redditGrid.innerHTML = "";
-    if (redditShelf) redditShelf.classList.add("hidden");
-    
-    // Handle Subscriptions Management View
     if (state.currentView === "subscriptions") {
-        emptyState.classList.add("hidden");
-        if (shortsShelf) shortsShelf.classList.add("hidden");
-        
-        if (state.channels.length === 0) {
-            showEmptyStateMessage(emptyState, "tv", "No subscriptions yet",
-                "Add channels via Settings or subscribe from video cards.");
-            return;
-        }
-        
-        const channelGrid = document.createElement("div");
-        channelGrid.className = "channel-card-grid";
-        channelGrid.style.gridColumn = "1 / -1";
-        
-        state.channels.forEach((channel, idx) => {
-            const cachedVideos = state.cache.videos[channel.id] || [];
-            const card = document.createElement("div");
-            card.className = "channel-card fade-in";
-            
-            card.innerHTML = `
-                <div class="channel-card-name">${escapeHTML(channel.name)}</div>
-                <div class="channel-card-id">${channel.id}</div>
-                <div class="channel-card-meta">${cachedVideos.length} video${cachedVideos.length !== 1 ? 's' : ''} cached</div>
-                <div class="channel-card-actions">
-                    <button class="btn btn-primary btn-sm btn-view-channel">View Videos</button>
-                    <button class="btn btn-danger btn-sm btn-unsub-channel">Unsubscribe</button>
-                </div>
-            `;
-            
-            // Click card to view channel videos
-            card.querySelector(".btn-view-channel").addEventListener("click", (e) => {
-                e.stopPropagation();
-                state.currentView = "channel_" + channel.id;
-                document.getElementById("current-view-title").textContent = channel.name;
-                renderFeed();
-            });
-            
-            // Click card body to view channel
-            card.addEventListener("click", (e) => {
-                if (e.target.closest(".channel-card-actions")) return;
-                state.currentView = "channel_" + channel.id;
-                document.getElementById("current-view-title").textContent = channel.name;
-                renderFeed();
-            });
-            
-            // Unsubscribe
-            card.querySelector(".btn-unsub-channel").addEventListener("click", (e) => {
-                e.stopPropagation();
-                state.channels.splice(idx, 1);
-                saveChannels();
-                updateSubCount();
-                showToast(`Unsubscribed from ${channel.name}`, "info");
-                renderFeed();
-            });
-            
-            channelGrid.appendChild(card);
-        });
-        
-        grid.appendChild(channelGrid);
-        return;
-    }
-    
-    // Handle Channel Detail View
-    if (state.currentView.startsWith("channel_")) {
-        emptyState.classList.add("hidden");
-        const channelId = state.currentView.substring(8);
-        const isSubscribed = state.channels.some(ch => ch.id === channelId);
-        
-        let channelVideos = [];
-        let channelName = document.getElementById("current-view-title").textContent || "Channel";
-        
-        if (isSubscribed) {
-            channelVideos = state.cache.videos[channelId] || [];
-            const channel = state.channels.find(ch => ch.id === channelId);
-            if (channel) channelName = channel.name;
-        } else {
-            const tempFeed = state.tempChannelFeeds && state.tempChannelFeeds[channelId];
-            if (tempFeed) {
-                channelVideos = tempFeed.videos;
-                channelName = tempFeed.name;
-            } else {
-                fetchChannelFeedOnDemand(channelId, channelName);
-                return;
-            }
-        }
-        
-        // Back button
-        const backRow = document.createElement("div");
-        backRow.style.gridColumn = "1 / -1";
-        backRow.style.marginBottom = "1rem";
-        backRow.style.display = "flex";
-        backRow.style.justifyContent = "space-between";
-        backRow.style.alignItems = "center";
-        
-        const backBtn = document.createElement("button");
-        backBtn.className = "btn btn-secondary btn-sm";
-        backBtn.innerHTML = "← Back";
-        backBtn.addEventListener("click", () => {
-            restoreViewBeforeInspect();
-            document.querySelectorAll(".nav-item").forEach(btn => {
-                if (btn.dataset.view === state.currentView) btn.classList.add("active");
-                else btn.classList.remove("active");
-            });
-            const activeNav = document.querySelector(`.nav-item[data-view="${state.currentView}"]`);
-            document.getElementById("current-view-title").textContent = activeNav ? activeNav.querySelector(".nav-label").textContent : "Wallgarden";
-            renderFeed();
-        });
-        backRow.appendChild(backBtn);
-        
-        const headerActions = document.createElement("div");
-        headerActions.style.display = "flex";
-        headerActions.style.gap = "0.5rem";
-        
-        if (isSubscribed) {
-            headerActions.innerHTML = `
-                <button class="btn btn-danger btn-sm btn-header-unsub">
-                    <svg class="icon-svg" style="width:14px; height:14px; margin-right:4px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                    Unsubscribe
-                </button>
-                <button class="btn btn-danger btn-sm btn-header-block">
-                    <svg class="icon-svg" style="width:14px; height:14px; margin-right:4px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
-                    Block Channel
-                </button>
-            `;
-            headerActions.querySelector(".btn-header-unsub").addEventListener("click", () => {
-                state.channels = state.channels.filter(ch => ch.id !== channelId);
-                saveChannels();
-                updateSubCount();
-                showToast(`Unsubscribed from ${channelName}`, "info");
-                navigateToChannel(channelId, channelName);
-            });
-        } else {
-            headerActions.innerHTML = `
-                <button class="btn btn-primary btn-sm btn-header-sub" style="background:var(--accent);color:var(--bg-primary);border-color:var(--accent);">
-                    <svg class="icon-svg" style="width:14px; height:14px; margin-right:4px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                    Subscribe
-                </button>
-                <button class="btn btn-danger btn-sm btn-header-block">
-                    <svg class="icon-svg" style="width:14px; height:14px; margin-right:4px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
-                    Block Channel
-                </button>
-            `;
-            headerActions.querySelector(".btn-header-sub").addEventListener("click", () => {
-                state.channels.push({ name: channelName, id: channelId });
-                saveChannels();
-                updateSubCount();
-                showToast(`Subscribed to ${channelName}`, "success");
-                navigateToChannel(channelId, channelName);
-            });
-        }
-        
-        headerActions.querySelector(".btn-header-block").addEventListener("click", () => {
-            if (!state.blockedChannels.some(bc => bc.id === channelId)) {
-                state.blockedChannels.push({ name: channelName, id: channelId });
-                saveBlocked();
-                recordChannelNegative(channelName, channelId, "block", []);
-            }
-            showToast(`Blocked ${channelName}`, "danger");
-            restoreViewBeforeInspect();
-            renderFeed();
-        });
-        backRow.appendChild(headerActions);
-        grid.appendChild(backRow);
-        
-        if (!isSubscribed) {
-            const banner = document.createElement("div");
-            banner.className = "channel-inspect-banner";
-            banner.innerHTML = `
-                <div class="channel-inspect-content">
-                    <h3>🌿 Channel Inspection Mode</h3>
-                    <p>You are viewing the latest videos of <strong>${escapeHTML(channelName)}</strong>. Subscribe to add them to your Smart Feed, or Block to hide them permanently.</p>
-                </div>
-            `;
-            grid.appendChild(banner);
-        }
-        
-        if (channelVideos.length === 0) {
-            showEmptyStateMessage(emptyState, null, "No cached videos",
-                "Try syncing feeds to load videos for this channel.");
-            return;
-        }
-        
-        let scored = channelVideos.map(withSubscriptionScore);
-        
-        // Separate shorts
-        const shorts = state.settings.muteShorts ? [] : scored.filter(isShortVideo);
-        scored = scored.filter(v => !isShortVideo(v));
-        
-        sortVideosForFeed(scored, compareScoreDesc);
-        
-        if (shorts.length > 0) {
-            shortsShelf.classList.remove("hidden");
-            const shortsFragment = document.createDocumentFragment();
-            shorts.slice(0, 10).forEach(s => renderCard(s, shortsFragment));
-            shortsGrid.appendChild(shortsFragment);
-        }
-        
-        const fragment = document.createDocumentFragment();
-        scored.forEach(video => renderCard(video, fragment));
-        grid.appendChild(fragment);
-        return;
-    }
-    
-    // Handle Subscription Feed
-    if (state.currentView === "subscription-feed") {
-        let subVideos = [];
-        let redditVideos = [];
-        Object.values(state.cache.videos).forEach(channelVideos => {
-            channelVideos.forEach(v => {
-                const enriched = withSubscriptionScore(v);
-                if (v.channelId && v.channelId.startsWith("reddit:")) {
-                    redditVideos.push(enriched);
-                } else {
-                    subVideos.push(enriched);
-                }
-            });
-        });
-        
-        subVideos = dropBlockedAndLowScore(subVideos);
-        
-        const subShorts = state.settings.muteShorts ? [] : subVideos.filter(isShortVideo);
-        subVideos = subVideos.filter(v => !isShortVideo(v));
-        
-        sortVideosForFeed(subVideos, compareScoreTierThenScore);
-        
-        const initialSubVideos = subVideos.slice(0, 50);
-        
-        if (subShorts.length > 0) {
-            shortsShelf.classList.remove("hidden");
-            const shortsFragment = document.createDocumentFragment();
-            subShorts.slice(0, 15).forEach(short => renderCard(short, shortsFragment));
-            shortsGrid.appendChild(shortsFragment);
-        }
-
-        if (redditVideos.length > 0 && redditShelf && redditGrid) {
-            redditShelf.classList.remove("hidden");
-            const redditFragment = document.createDocumentFragment();
-            redditVideos.sort(compareScoreDesc).slice(0, 15).forEach(vid => renderCard(vid, redditFragment));
-            redditGrid.appendChild(redditFragment);
-        }
-        
-        if (initialSubVideos.length > 0) {
-            const feedFragment = document.createDocumentFragment();
-            initialSubVideos.forEach(video => renderCard(video, feedFragment));
-            grid.appendChild(feedFragment);
-        } else {
-            emptyState.classList.remove("hidden");
-        }
-        return;
-    }
-    
-    
-    // Handle Search View (when state.currentView starts with "search_")
-    if (state.currentView.startsWith("search_")) {
-        const searchQuery = state.currentView.substring(7);
-        const queryTerm = searchQuery.toLowerCase();
-        
-        let allVideos = [];
-        Object.values(state.cache.videos).forEach(channelVideos => {
-            channelVideos.forEach(v => allVideos.push(withSubscriptionScore(v)));
-        });
-        
-        allVideos = dropBlockedAndLowScore(allVideos);
-        
-        allVideos = allVideos.filter(v => 
-            (v.title && v.title.toLowerCase().includes(queryTerm)) || 
-            (v.channelName && v.channelName.toLowerCase().includes(queryTerm))
-        );
-        
-        sortVideosForFeed(allVideos, compareScoreTierThenScore);
-        
-        if (sessionTopicSearchCache[queryTerm] === undefined && !topicSearchLoading[queryTerm]) {
-            fetchTopicSearchDiscovery(queryTerm);
-        }
-        
-        let discoverVideos = [];
-        if (sessionTopicSearchCache[queryTerm]) {
-            discoverVideos = sessionTopicSearchCache[queryTerm].map(v => {
-                const evaluation = getScoreAndMatches(v);
-                return {
-                    ...v,
-                    score: evaluation.score,
-                    matchedTopics: evaluation.matches
-                };
-            });
-            
-            discoverVideos = dropBlockedAndLowScore(discoverVideos);
-            
-            discoverVideos = discoverVideos.filter(dv => !allVideos.some(sv => sv.id === dv.id));
-            
-            sortVideosForFeed(discoverVideos, compareScoreDesc);
-        }
-        
-        let allShorts = [];
-        if (state.settings.muteShorts) {
-            allVideos = allVideos.filter(v => !isShortVideo(v));
-            discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
-        } else {
-            const subShorts = allVideos.filter(isShortVideo);
-            allVideos = allVideos.filter(v => !isShortVideo(v));
-            const discShorts = discoverVideos.filter(isShortVideo);
-            discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
-            allShorts = [...subShorts, ...discShorts];
-        }
-        
-        const isSearchLoading = topicSearchLoading[queryTerm];
-        if (allVideos.length === 0 && discoverVideos.length === 0 && isSearchLoading) {
-            grid.innerHTML = `
-                <div class="empty-state" style="grid-column: 1 / -1; min-height: 200px;">
-                    <div class="loader-spinner" style="margin: 2rem auto;"></div>
-                    <h3>Searching YouTube...</h3>
-                    <p>Fetching public search results for "${capitalizePhrase(queryTerm)}"</p>
-                </div>
-            `;
-            emptyState.classList.add("hidden");
-            return;
-        }
-        
-        if (allVideos.length === 0 && discoverVideos.length === 0 && allShorts.length === 0) {
-            emptyState.classList.remove("hidden");
-            return;
-        }
-        emptyState.classList.add("hidden");
-        
-        if (allShorts.length > 0) {
-            shortsShelf.classList.remove("hidden");
-            const shortsFragment = document.createDocumentFragment();
-            allShorts.forEach(short => renderCard(short, shortsFragment));
-            shortsGrid.appendChild(shortsFragment);
-        }
-        
-        const feedFragment = document.createDocumentFragment();
-        allVideos.slice(0, 120).forEach(video => renderCard(video, feedFragment));
-        grid.appendChild(feedFragment);
-        
-        if (discoverVideos.length > 0) {
-            const divider = document.createElement("div");
-            divider.className = "discover-section-header";
-            divider.innerHTML = `
-                <h2 class="discover-section-title">Public Search Results for "${capitalizePhrase(searchQuery)}"</h2>
-                <span class="discover-badge">YouTube Public Search</span>
-            `;
-            grid.appendChild(divider);
-        
-        // Render ALL cached discover videos (infinite scroll handles batching)
-        if (topicSearchLoading[queryTerm]) {
-            // If currently streaming, render already-loaded ones instantly
-            const discoverFragment = document.createDocumentFragment();
-            discoverVideos.forEach(video => renderCard(video, discoverFragment));
-            grid.appendChild(discoverFragment);
-        } else {
-            // Render the first 18 instantly via fragment, then the rest in chunks
-            // of 12 per animation frame — one reflow per chunk instead of per card
-            const instantBatch = discoverVideos.slice(0, 18);
-            const staggeredBatch = discoverVideos.slice(18);
-
-            const discoverFragment = document.createDocumentFragment();
-            instantBatch.forEach(video => renderCard(video, discoverFragment));
-            grid.appendChild(discoverFragment);
-
-            let staggerIndex = 0;
-            const renderChunk = () => {
-                const chunkFragment = document.createDocumentFragment();
-                const end = Math.min(staggerIndex + 12, staggeredBatch.length);
-                for (; staggerIndex < end; staggerIndex++) {
-                    renderCard(staggeredBatch[staggerIndex], chunkFragment);
-                }
-                grid.appendChild(chunkFragment);
-                if (staggerIndex < staggeredBatch.length) {
-                    renderRafs.push(requestAnimationFrame(renderChunk));
-                }
-            };
-            if (staggeredBatch.length > 0) {
-                renderRafs.push(requestAnimationFrame(renderChunk));
-            }
-        }
-
-        // Show infinite scroll loader if currently fetching more
-        if (topicSearchLoading[queryTerm]) {
-            const loader = document.createElement("div");
-            loader.className = "infinite-scroll-loader";
-            loader.innerHTML = `<div class="loader-spinner"></div><p>Loading more results...</p>`;
-            grid.appendChild(loader);
-        } else if (state.discoverMaxReached) {
-            const endMsg = document.createElement("div");
-            endMsg.className = "end-of-results";
-            endMsg.textContent = `Showing top ${DISCOVER_MAX_RESULTS} results. Refine your search for more.`;
-            grid.appendChild(endMsg);
-        }
+        renderSubscriptionsView(grid, emptyState);
+    } else if (state.currentView.startsWith("channel_")) {
+        renderChannelDetailView(grid, shortsShelf, shortsGrid, emptyState);
+    } else if (state.currentView === "subscription-feed") {
+        renderSubscriptionFeedView(grid, shortsShelf, shortsGrid, redditShelf, redditGrid, emptyState);
+    } else if (state.currentView.startsWith("search_")) {
+        renderSearchView(grid, shortsShelf, shortsGrid, emptyState);
     }
 }
+let _playRequestSeq = 0;
+let _playStatsAbort = null;
+let _playStreamAbort = null;
+let _ytCurrentVideoId = null;
+
+/** Sync rendered feed card rating button states for a video without rebuilding the grid. */
+function syncVideoCardRatingUI(vidId) {
+    if (!vidId || typeof document === "undefined") return;
+    const rating = state.videoRatings ? state.videoRatings[vidId] : undefined;
+    const card = document.querySelector(`.video-card[data-video-id="${vidId}"]`);
+    if (!card) return;
+    const upBtn = card.querySelector(".thumb-up");
+    const downBtn = card.querySelector(".thumb-down");
+    if (upBtn) upBtn.classList.toggle("active", rating === 5);
+    if (downBtn) downBtn.classList.toggle("active", rating === -5);
 }
+
+/** Sync inline player sidebar like/dislike buttons for the active video. */
+function syncPlayerSidebarRatingUI(vidId) {
+    if (!vidId || state.currentlyPlayingId !== vidId || typeof document === "undefined") return;
+    const sidebarLike = document.querySelector(".sidebar-btn-like");
+    const sidebarDislike = document.querySelector(".sidebar-btn-dislike");
+    if (!sidebarLike || !sidebarDislike) return;
+    const currentRating = state.videoRatings ? state.videoRatings[vidId] : undefined;
+    sidebarLike.classList.toggle("active", currentRating === 5);
+    sidebarDislike.classList.toggle("active", currentRating === -5);
+}
+
+/** Fetch YouTube Data API statistics for the active video (sequence & abort guarded). */
+function fetchAndRenderVideoStats(video, statsEl, reqSeq) {
+    if (!GOOGLE_API_KEY || !video || !video.id) return;
+    if (_playStatsAbort) {
+        try { _playStatsAbort.abort(); } catch (e) {}
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    _playStatsAbort = controller;
+    fetch(`https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=${video.id}&key=${GOOGLE_API_KEY}`, controller ? { signal: controller.signal } : undefined)
+        .then(res => res.json())
+        .then(data => {
+            if (reqSeq !== _playRequestSeq || state.currentlyPlayingId !== video.id) return;
+            if (data.items && data.items.length > 0 && statsEl) {
+                const stats = data.items[0].statistics;
+                const snippet = data.items[0].snippet;
+                const views = stats.viewCount ? Number(stats.viewCount).toLocaleString() : 'N/A';
+                const likes = stats.likeCount ? Number(stats.likeCount).toLocaleString() : 'N/A';
+                const publishedAt = snippet.publishedAt ? new Date(snippet.publishedAt).toLocaleDateString() : 'N/A';
+                statsEl.textContent = `${views} views • ${likes} likes • Published ${publishedAt}`;
+            }
+        })
+        .catch(err => {
+            if (err && err.name === "AbortError") return;
+            console.error("[Google API] Failed to fetch stats:", err);
+        });
+}
+
+/** Render and wire the inline player sidebar without restarting playback or rebuilding the feed. */
+function renderPlayerSidebar(inlinePlayer, video) {
+    const sidebar = inlinePlayer && inlinePlayer.querySelector(".inline-player-sidebar");
+    if (!sidebar) return;
+
+    const videoChannelId = video.channelId || "";
+    const videoChannelName = video.channelName || "Unknown Channel";
+    const isSubscribed = isChannelSubscribed(videoChannelId, videoChannelName);
+    const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
+    const currentRating = state.videoRatings[video.id];
+    const isTopicActive = videoTopic ? state.topics.some(t => t.phrase.toLowerCase() === videoTopic.toLowerCase()) : false;
+
+    let topicBtnHtml = '';
+    if (videoTopic) {
+        if (isTopicActive) {
+            topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic">${icon("trash", 14, "icon-14-r")} Remove Topic: ${capitalizePhrase(videoTopic)}</button>`;
+        } else {
+            topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic" disabled style="opacity: 0.5;">${icon("check", 14, "icon-14-r")} Topic Removed</button>`;
+        }
+    }
+
+    sidebar.innerHTML = buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml);
+
+    const btnAddPlaylist = sidebar.querySelector(".sidebar-btn-playlist");
+    if (btnAddPlaylist) {
+        btnAddPlaylist.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            showPlaylistModal(video);
+        });
+    }
+
+    const btnLike = sidebar.querySelector(".sidebar-btn-like");
+    if (btnLike) {
+        btnLike.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            applyVideoRating(video, state.videoRatings[video.id] === 5 ? 0 : 5);
+        });
+    }
+
+    const btnDislike = sidebar.querySelector(".sidebar-btn-dislike");
+    if (btnDislike) {
+        btnDislike.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            applyVideoRating(video, state.videoRatings[video.id] === -5 ? 0 : -5);
+        });
+    }
+
+    const btnSub = sidebar.querySelector(".sidebar-btn-subscribe");
+    if (btnSub) {
+        btnSub.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleChannelSubscription(videoChannelId, videoChannelName);
+            renderPlayerSidebar(inlinePlayer, video);
+        });
+    }
+
+    const btnTopic = sidebar.querySelector(".sidebar-btn-topic");
+    if (btnTopic && isTopicActive) {
+        btnTopic.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (videoTopic) {
+                state.topics = state.topics.filter(t => t.phrase.toLowerCase() !== videoTopic.toLowerCase());
+                saveTopics();
+                renderTopicsList();
+                if (typeof renderPreferencesLists === 'function') {
+                    renderPreferencesLists(document.getElementById("input-topic-search")?.value || "");
+                }
+                renderPlayerSidebar(inlinePlayer, video);
+            }
+        });
+    }
+
+    const btnBlock = sidebar.querySelector(".sidebar-btn-block");
+    if (btnBlock) {
+        btnBlock.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            blockChannelByInfo(videoChannelId, videoChannelName, { video });
+            showToast(`Blocked ${videoChannelName}`, "danger");
+            closePlayer();
+            renderFeed();
+        });
+    }
+    renderQueueUI();
+}
+
+let _playAttemptFailed = false;
+let _playTriedMethods = new Set();
+let _ytActiveSeq = 0;
+let _playMethodGen = 0;
+
 // Display Video in Inline Player (above feed, no overlay)
 function playVideo(video) {
     // Get or create the inline player element
@@ -8181,179 +8202,34 @@ function playVideo(video) {
 
     if (titleEl) titleEl.textContent = video.title;
     if (channelEl) channelEl.textContent = video.channelName;
-    if (statsEl) statsEl.textContent = "";
 
-    // Fetch YouTube API Statistics if key is available
-    if (GOOGLE_API_KEY && video.id) {
-        fetch(`https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=${video.id}&key=${GOOGLE_API_KEY}`)
-            .then(res => res.json())
-            .then(data => {
-                if (data.items && data.items.length > 0) {
-                    const stats = data.items[0].statistics;
-                    const snippet = data.items[0].snippet;
-                    if (statsEl) {
-                        const views = stats.viewCount ? Number(stats.viewCount).toLocaleString() : 'N/A';
-                        const likes = stats.likeCount ? Number(stats.likeCount).toLocaleString() : 'N/A';
-                        const publishedAt = snippet.publishedAt ? new Date(snippet.publishedAt).toLocaleDateString() : 'N/A';
-                        statsEl.textContent = `${views} views • ${likes} likes • Published ${publishedAt}`;
-                    }
-                }
-            })
-            .catch(err => console.error("[Google API] Failed to fetch stats:", err));
-    }
-
-    const isSameVideo = state.currentlyPlayingId === video.id;
+    const isSameVideo = state.currentlyPlayingId === video.id && !_playAttemptFailed;
     state.currentlyPlayingId = video.id;
+    state.currentlyPlayingVideo = video;
 
-    if (playerWrapper && !isSameVideo) {
-        // Clear previous player/iframe
-        playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; background: #000; color: var(--text-muted); font-size: 0.9rem;">Loading player...</div>';
-        
-        // Try stream proxy first (bypasses age restrictions), then fall back to YouTube embed
-        playViaStreamProxy(video.id, playerWrapper).catch(() => {
-            debug("[Player] Stream proxy failed, falling back to YouTube embed");
-            playViaYouTubeEmbed(video.id, playerWrapper);
-        });
+    if (!isSameVideo) {
+        if (statsEl) statsEl.textContent = "";
+        const reqSeq = ++_playRequestSeq;
+        _playAttemptFailed = false;
+        _playTriedMethods = new Set();
+        if (_playStreamAbort) {
+            try { _playStreamAbort.abort(); } catch (e) {}
+            _playStreamAbort = null;
+        }
+        fetchAndRenderVideoStats(video, statsEl, reqSeq);
+        if (playerWrapper) {
+            if (state.settings && state.settings.preferDirectStream === true) {
+                playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; background: #000; color: var(--text-muted); font-size: 0.9rem;">Loading player...</div>';
+                playViaStreamProxy(video.id, playerWrapper, reqSeq).catch(() => {
+                    fallbackFromFailedPlayback(video.id, playerWrapper, reqSeq, "stream");
+                });
+            } else {
+                playViaYouTubeEmbed(video.id, playerWrapper, reqSeq);
+            }
+        }
     }
 
-    const sidebar = inlinePlayer.querySelector(".inline-player-sidebar");
-    if (sidebar) {
-        const videoChannelId = video.channelId || "";
-        const videoChannelName = video.channelName || "Unknown Channel";
-        const isSubscribed = state.channels && state.channels.some(ch => 
-            ch && (
-                (ch.id && videoChannelId && ch.id === videoChannelId) || 
-                (ch.name && videoChannelName && ch.name.toLowerCase() === videoChannelName.toLowerCase())
-            )
-        );
-        const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
-        const currentRating = state.videoRatings[video.id];
-
-        // pubDateStr removed
-
-        const isTopicActive = videoTopic ? state.topics.some(t => t.phrase.toLowerCase() === videoTopic.toLowerCase()) : false;
-        let topicBtnHtml = '';
-        if (videoTopic) {
-            if (isTopicActive) {
-                topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic"><svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>Remove Topic: ${capitalizePhrase(videoTopic)}</button>`;
-            } else {
-                topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic" disabled style="opacity: 0.5;"><svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>Topic Removed</button>`;
-            }
-        }
-
-        sidebar.innerHTML = buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml);
-
-        const btnAddPlaylist = sidebar.querySelector(".sidebar-btn-playlist");
-        if (btnAddPlaylist) {
-            btnAddPlaylist.addEventListener("click", (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                showPlaylistModal(video);
-            });
-        }
-
-        sidebar.querySelector(".sidebar-btn-like").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            let graphRating;
-            const previousRating = state.videoRatings[video.id];
-            if (previousRating === 5) {
-                delete state.videoRatings[video.id];
-                state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
-                graphRating = -1; // Reverse like
-            } else {
-                if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
-                state.videoRatings[video.id] = 5;
-                if (!state.likedVideos.some(v => v.id === video.id)) {
-                    state.likedVideos.push(video);
-                }
-                graphRating = 1; // Apply like
-            }
-            graphProcessRating(state.ontologyGraph, {
-                ...video,
-                matchedTopics: video._matchedTopics || video.matchedTopics || []
-            }, graphRating);
-            saveOntologyGraph();
-
-            saveVideoRatings();
-            saveLikedVideos();
-            playVideo(video);
-            renderFeed();
-        });
-        sidebar.querySelector(".sidebar-btn-dislike").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            let graphRating;
-            if (state.videoRatings[video.id] === -5) {
-                delete state.videoRatings[video.id];
-                revokeChannelNegative(video.channelName, video.channelId || "");
-                graphRating = 1; // Reverse dislike
-            } else {
-                state.videoRatings[video.id] = -5;
-                state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
-                graphRating = -1; // Apply dislike
-                // Same eviction the card button performs — otherwise the
-                // behaviour would depend on WHICH dislike button was pressed.
-                evictPoolForDislike(
-                    video.discoveryTopic || video._topic || video.topic,
-                    video.channelName
-                );
-                recordChannelNegativeFromVideo(video, "dislike");
-            }
-            graphProcessRating(state.ontologyGraph, {
-                ...video,
-                matchedTopics: video._matchedTopics || video.matchedTopics || []
-            }, graphRating);
-            saveOntologyGraph();
-
-            saveVideoRatings();
-            saveLikedVideos();
-            playVideo(video);
-            renderFeed();
-        });
-        sidebar.querySelector(".sidebar-btn-subscribe").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (isSubscribed) {
-                state.channels = state.channels.filter(ch => ch.id !== videoChannelId && ch.name !== videoChannelName);
-            } else {
-                state.channels.push({ id: videoChannelId, name: videoChannelName });
-            }
-            saveChannels();
-            renderChannelsList();
-            playVideo(video);
-            renderFeed();
-        });
-        const btnTopic = sidebar.querySelector(".sidebar-btn-topic");
-        if (btnTopic && isTopicActive) {
-            btnTopic.addEventListener("click", (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (videoTopic) {
-                    state.topics = state.topics.filter(t => t.phrase.toLowerCase() !== videoTopic.toLowerCase());
-                    saveTopics();
-                    renderTopicsList();
-                    if (typeof renderPreferencesLists === 'function') {
-                        renderPreferencesLists(document.getElementById("input-topic-search")?.value || "");
-                    }
-                    playVideo(video);
-                }
-            });
-        }
-        sidebar.querySelector(".sidebar-btn-block").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (!state.blockedChannels.some(bc => bc.id === videoChannelId)) {
-                state.blockedChannels.push({ id: videoChannelId, name: videoChannelName });
-                saveBlocked();
-                recordChannelNegativeFromVideo(video, "block");
-                renderBlockedList();
-            }
-            showToast(`Blocked ${videoChannelName}`, "danger");
-            closePlayer();
-            renderFeed();
-        });
-    }
+    renderPlayerSidebar(inlinePlayer, video);
 
     // Show and animate in
     state.isMiniplayer = false;
@@ -8378,161 +8254,89 @@ function playVideo(video) {
     }
 
     // Playing a video is the STRONGEST browse signal, but it is still browsing:
-    // it counts, it does not generate. The old code fired /similar here on a 3s
-    // timer that was never cleared — clicking through five videos queued five
-    // concurrent calls and pushed five raw video TITLES into the topic pool.
+    // it counts, it does not generate.
     const playedTopic = video.discoveryTopic || video._topic || video.topic;
     if (playedTopic) recordTopicSignal(playedTopic, "play", undefined, state.currentView || "watch");
     markFeedEvent(video.id, "play");
-
-    renderQueueUI();
 }
 
-function ensureInlinePlayer() {
-    let inlinePlayer = document.getElementById("inline-player");
-    if (inlinePlayer) return inlinePlayer;
-    // Dynamically create the inline player and insert before feed-section
-    inlinePlayer = document.createElement("div");
-    inlinePlayer.id = "inline-player";
-    inlinePlayer.className = "inline-player";
-    inlinePlayer.innerHTML = [
-        '<div class="inline-player-inner">',
-        '  <div class="inline-player-main">',
-        '    <div class="inline-player-video">',
-        '      <div class="player-wrapper-box"></div>',
-        '      <div class="miniplayer-controls-overlay">',
-        '        <div class="miniplayer-top-actions">',
-        '          <button type="button" class="btn-miniplayer-expand" title="Expand to Watch Page (i)">' + icon("expand", 14) + '</button>',
-        '          <button type="button" class="btn-miniplayer-close" title="Close Player">' + icon("x", 14) + '</button>',
-        '        </div>',
-        '        <button type="button" class="btn-miniplayer-playpause" title="Play/Pause">' + icon("pause", 20) + '</button>',
-        '      </div>',
-        '    </div>',
-        '    <div class="inline-player-bar">',
-        '      <div class="inline-player-meta">',
-        '        <h2 class="player-title"></h2>',
-        '        <p class="player-channel"></p>',
-        '        <p class="player-stats" style="font-size: 0.85rem; color: var(--text-secondary); margin-top: 4px;"></p>',
-        '      </div>',
-        '      <div class="player-bar-actions" style="display: flex; gap: 0.5rem; align-items: center;">',
-        '        <button type="button" class="btn btn-outline btn-sm btn-miniplayer-bar-playpause" title="Play/Pause" style="display: none;">' + icon("pause", 14) + '</button>',
-        '        <button type="button" class="btn btn-outline btn-sm btn-toggle-miniplayer" title="Minimize to Miniplayer (i)">' + icon("miniplayer", 14) + ' <span class="btn-miniplayer-text">Miniplayer</span></button>',
-        '        <button type="button" class="btn btn-primary btn-sm btn-open-youtube" title="Open Video on YouTube (New Tab)">' + icon("tv") + ' Watch on YouTube</button>',
-        '        <button type="button" class="inline-player-close" title="Close Player">' + icon("x", 12) + ' Close</button>',
-        '      </div>',
-        '    </div>',
-        '  </div>',
-        '  <div class="inline-player-sidebar">',
-        '  </div>',
-        '</div>'
-    ].join("");
-    // Create resizer bar
-    const resizer = document.createElement("div");
-    resizer.id = "watch-resizer";
-    resizer.className = "watch-resizer";
-
-    // Insert before .feed-section inside .main-content
-    const feedSection = document.querySelector(".feed-section");
-    if (feedSection && feedSection.parentNode) {
-        feedSection.parentNode.insertBefore(inlinePlayer, feedSection);
-        feedSection.parentNode.insertBefore(resizer, feedSection);
-    } else {
-        const mainContent = document.querySelector(".main-content");
-        if (mainContent) {
-            mainContent.appendChild(inlinePlayer);
-            mainContent.appendChild(resizer);
-        }
-    }
-
-    // Setup resizer dragging logic (pointer events)
-    let isDragging = false;
+function wireInlinePlayerResizer(resizer) {
+    let isDragging = false, resizeRaf = 0, pendingRightWidth = null;
     resizer.addEventListener("pointerdown", (e) => {
         e.preventDefault();
         isDragging = true;
         resizer.classList.add("dragging");
         resizer.setPointerCapture(e.pointerId);
     });
-
     resizer.addEventListener("pointermove", (e) => {
         if (!isDragging) return;
         const mainContent = document.querySelector(".main-content");
         if (!mainContent) return;
-
         const rect = mainContent.getBoundingClientRect();
-        const minRight = 300; // minimum width of feed-section in px
-        const minLeft = 400;  // minimum width of inline-player in px
-
-        let rightWidth = rect.right - e.clientX;
-
-        if (rightWidth < minRight) rightWidth = minRight;
-        if (rect.width - rightWidth < minLeft) rightWidth = rect.width - minLeft;
-
-        mainContent.style.gridTemplateColumns = `1fr 6px ${rightWidth}px`;
-        localStorage.setItem("watch-sidebar-width", rightWidth);
-    });
-
-    const stopDragging = (e) => {
-        if (isDragging) {
-            isDragging = false;
-            resizer.classList.remove("dragging");
-            try {
-                resizer.releasePointerCapture(e.pointerId);
-            } catch (err) {}
+        pendingRightWidth = Math.round(Math.min(rect.width - 400, Math.max(300, rect.right - e.clientX)));
+        if (!resizeRaf) {
+            resizeRaf = requestAnimationFrame(() => {
+                resizeRaf = 0;
+                if (pendingRightWidth !== null) mainContent.style.gridTemplateColumns = `1fr 6px ${pendingRightWidth}px`;
+            });
         }
+    });
+    const stopDragging = (e) => {
+        if (!isDragging) return;
+        isDragging = false;
+        resizer.classList.remove("dragging");
+        if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = 0; }
+        if (pendingRightWidth !== null) {
+            const mainContent = document.querySelector(".main-content");
+            if (mainContent) mainContent.style.gridTemplateColumns = `1fr 6px ${pendingRightWidth}px`;
+            localStorage.setItem("watch-sidebar-width", String(pendingRightWidth));
+            pendingRightWidth = null;
+        }
+        try { resizer.releasePointerCapture(e.pointerId); } catch (err) {}
     };
-
     resizer.addEventListener("pointerup", stopDragging);
     resizer.addEventListener("pointercancel", stopDragging);
+}
 
-    // Bind close buttons
+function ensureInlinePlayer() {
+    let inlinePlayer = document.getElementById("inline-player");
+    if (inlinePlayer) return inlinePlayer;
+    inlinePlayer = document.createElement("div");
+    inlinePlayer.id = "inline-player";
+    inlinePlayer.className = "inline-player";
+    inlinePlayer.innerHTML = `<div class="inline-player-inner"><div class="inline-player-main"><div class="inline-player-video"><div class="player-wrapper-box"></div><div class="miniplayer-controls-overlay"><div class="miniplayer-top-actions"><button type="button" class="btn-miniplayer-expand" title="Expand to Watch Page (i)">${icon("expand", 14)}</button><button type="button" class="btn-miniplayer-close" title="Close Player">${icon("x", 14)}</button></div><button type="button" class="btn-miniplayer-playpause" title="Play/Pause">${icon("pause", 20)}</button></div></div><div class="inline-player-bar"><div class="inline-player-meta"><h2 class="player-title"></h2><p class="player-channel"></p><p class="player-stats" style="font-size: 0.85rem; color: var(--text-secondary); margin-top: 4px;"></p></div><div class="player-bar-actions" style="display: flex; gap: 0.5rem; align-items: center;"><button type="button" class="btn btn-outline btn-sm btn-miniplayer-bar-playpause" title="Play/Pause" style="display: none;">${icon("pause", 14)}</button><button type="button" class="btn btn-outline btn-sm btn-toggle-miniplayer" title="Minimize to Miniplayer (i)">${icon("miniplayer", 14)} <span class="btn-miniplayer-text">Miniplayer</span></button><button type="button" class="btn btn-primary btn-sm btn-open-youtube" title="Open Video on YouTube (New Tab)">${icon("tv")} Watch on YouTube</button><button type="button" class="inline-player-close" title="Close Player">${icon("x", 12)} Close</button></div></div></div><div class="inline-player-sidebar"></div></div>`;
+    const resizer = document.createElement("div");
+    resizer.id = "watch-resizer";
+    resizer.className = "watch-resizer";
+    const feedSection = document.querySelector(".feed-section");
+    if (feedSection && feedSection.parentNode) {
+        feedSection.parentNode.insertBefore(inlinePlayer, feedSection);
+        feedSection.parentNode.insertBefore(resizer, feedSection);
+    } else {
+        const mainContent = document.querySelector(".main-content");
+        if (mainContent) { mainContent.appendChild(inlinePlayer); mainContent.appendChild(resizer); }
+    }
+    wireInlinePlayerResizer(resizer);
     inlinePlayer.querySelectorAll(".inline-player-close, .btn-miniplayer-close").forEach(btn => {
-        btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            closePlayer();
-        });
+        btn.addEventListener("click", (e) => { e.stopPropagation(); closePlayer(); });
     });
-
-    // Bind toggle miniplayer button
     const btnToggleMini = inlinePlayer.querySelector(".btn-toggle-miniplayer");
-    if (btnToggleMini) {
-        btnToggleMini.addEventListener("click", (e) => {
-            e.stopPropagation();
-            toggleMiniplayerMode();
-        });
-    }
-
-    // Bind expand miniplayer button
+    if (btnToggleMini) btnToggleMini.addEventListener("click", (e) => { e.stopPropagation(); toggleMiniplayerMode(); });
     const btnExpandMini = inlinePlayer.querySelector(".btn-miniplayer-expand");
-    if (btnExpandMini) {
-        btnExpandMini.addEventListener("click", (e) => {
-            e.stopPropagation();
-            setMiniplayerMode(false);
-        });
-    }
-
-    // Bind miniplayer play/pause buttons
+    if (btnExpandMini) btnExpandMini.addEventListener("click", (e) => { e.stopPropagation(); setMiniplayerMode(false); });
     inlinePlayer.querySelectorAll(".btn-miniplayer-playpause, .btn-miniplayer-bar-playpause").forEach(btn => {
-        btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            toggleVideoPlayback();
-        });
+        btn.addEventListener("click", (e) => { e.stopPropagation(); toggleVideoPlayback(); });
     });
-
-    // Clicking anywhere on miniplayer (except controls/buttons) expands it back to watch mode
     inlinePlayer.addEventListener("click", (e) => {
-        if (!state.isMiniplayer) return;
-        if (e.target.closest("button") || e.target.closest("a")) return;
+        if (!state.isMiniplayer || e.target.closest("button") || e.target.closest("a")) return;
         setMiniplayerMode(false);
     });
-
-    // Bind open on YouTube button
     const btnOpenYoutube = inlinePlayer.querySelector(".btn-open-youtube");
     if (btnOpenYoutube) {
         btnOpenYoutube.addEventListener("click", () => {
-            if (state.currentlyPlayingId) {
-                window.open(`https://www.youtube.com/watch?v=${state.currentlyPlayingId}`, "_blank");
-                if (window.logYouTubeLaunch) window.logYouTubeLaunch(state.currentlyPlayingId);
-            }
+            if (!state.currentlyPlayingId) return;
+            window.open(`https://www.youtube.com/watch?v=${state.currentlyPlayingId}`, "_blank");
+            if (window.logYouTubeLaunch) window.logYouTubeLaunch(state.currentlyPlayingId);
         });
     }
     return inlinePlayer;
@@ -8556,6 +8360,8 @@ function setMiniplayerMode(enable) {
             mainContent.style.gridTemplateColumns = ""; // Restore full-width feed
         }
         updateMiniplayerButtonState(true);
+        // Miniplayer mode lets background preloading resume while browsing.
+        onPlaybackInactive();
     } else {
         document.body.classList.remove("miniplayer-mode");
         inlinePlayer.classList.remove("is-miniplayer");
@@ -8667,41 +8473,20 @@ function buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml
                 ${escapeHTML(video.description || "No description available.").replace(/\n/g, '<br>')}
             </div>
             <div class="sidebar-actions-grid">
-                <button type="button" class="btn btn-sm sidebar-btn-like${currentRating === 5 ? ' active' : ''}">
-                    <svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"></path></svg>
-                    Like
-                </button>
-                <button type="button" class="btn btn-sm sidebar-btn-dislike${currentRating === -5 ? ' active' : ''}">
-                    <svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm12-3h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"></path></svg>
-                    Dislike
-                </button>
-                <button type="button" class="btn btn-sm sidebar-btn-subscribe${isSubscribed ? ' active' : ''}">
-                    ${isSubscribed ? `
-                        <svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                        Unsubscribe
-                    ` : `
-                        <svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                        Subscribe
-                    `}
-                </button>
-                <button type="button" class="btn btn-sm sidebar-btn-playlist">
-                    <svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-                    Save
-                </button>
+                <button type="button" class="btn btn-sm sidebar-btn-like${currentRating === 5 ? ' active' : ''}">${icon("thumbsUp", 14, "icon-14-r")} Like</button>
+                <button type="button" class="btn btn-sm sidebar-btn-dislike${currentRating === -5 ? ' active' : ''}">${icon("thumbsDown", 14, "icon-14-r")} Dislike</button>
+                <button type="button" class="btn btn-sm sidebar-btn-subscribe${isSubscribed ? ' active' : ''}">${isSubscribed ? `${icon("userMinus", 14, "icon-14-r")} Unsubscribe` : `${icon("userPlus", 14, "icon-14-r")} Subscribe`}</button>
+                <button type="button" class="btn btn-sm sidebar-btn-playlist">${icon("folder", 14, "icon-14-r")} Save</button>
             </div>
             <div class="sidebar-actions-row">
             ${topicBtnHtml}
-            <button type="button" class="btn btn-sm btn-danger sidebar-btn-block">
-                <svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
-                Block Channel
-            </button>
+            <button type="button" class="btn btn-sm btn-danger sidebar-btn-block">${icon("ban", 14, "icon-14-r")} Block Channel</button>
             </div>
 
             <div class="sidebar-queue-section" style="margin-top: 1.25rem; border-top: 1px solid var(--card-border); padding-top: 1rem;">
                 <h4 style="font-size: 0.85rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-secondary); margin-bottom: 0.75rem; display: flex; justify-content: space-between; align-items: center;">
                     <span style="display: inline-flex; align-items: center; gap: 6px;">
-                        <svg class="icon-svg" style="width: 14px; height: 14px; color: var(--accent);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                        Play Queue (<span class="queue-count">0</span>)
+                        ${icon("clock", 14)} Play Queue (<span class="queue-count">0</span>)
                     </span>
                     <div style="display: flex; gap: 0.4rem; align-items: center;">
                         <button type="button" class="btn-save-queue btn-primary btn-sm" style="padding: 2px 6px; font-size: 0.7rem; border-radius: 4px; display: none;">Save</button>
@@ -8714,38 +8499,44 @@ function buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml
     `;
 }
 
-// ── Stream Proxy Player (bypasses age restrictions) ─────────
-async function playViaStreamProxy(videoId, playerWrapper) {
+// ── Stream Proxy Player (bypasses age/embed restrictions) ─────────
+async function playViaStreamProxy(videoId, playerWrapper, reqSeq) {
+    const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
+    _playTriedMethods.add("stream");
     debug(`[Stream Proxy] Attempting direct stream for ${videoId}...`);
-    
+
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3000); // 3s timeout
-    
+    _playStreamAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+
     try {
         const response = await fetch(`/scraper/stream/${videoId}`, {
             signal: controller.signal
         });
         clearTimeout(timeoutId);
-        
+        if (expectedSeq !== _playRequestSeq) return;
+
         if (!response.ok) {
             const errText = await response.text().catch(() => "");
             throw new Error(`Stream proxy returned ${response.status}: ${errText.substring(0, 200)}`);
         }
-        
+
         const streamInfo = await response.json();
-        
+        if (expectedSeq !== _playRequestSeq) return;
+
         if (!streamInfo.url) {
             throw new Error("No stream URL in response");
         }
-        
+
         debug(`[Stream Proxy] Got direct URL for ${videoId} (${streamInfo.width || "?"}x${streamInfo.height || "?"}, cached: ${streamInfo.cached})`);
-        
+
         // Destroy any existing YT player
         if (window.ytPlayer) {
             try { window.ytPlayer.destroy(); } catch (e) {}
             window.ytPlayer = null;
         }
-        
+        _ytCurrentVideoId = null;
+
         // Create native HTML5 video player
         playerWrapper.innerHTML = `
             <video id="yt-player-element"
@@ -8757,113 +8548,195 @@ async function playViaStreamProxy(videoId, playerWrapper) {
                    controlsList="nodownload">
                 Your browser does not support HTML5 video.
             </video>`;
-        
+
         const videoEl = playerWrapper.querySelector("video");
         if (videoEl) {
-            videoEl.addEventListener("play", () => updateMiniplayerPlayButton(true));
-            videoEl.addEventListener("pause", () => updateMiniplayerPlayButton(false));
-
-            // Handle video end -> play next from queue
+            const methodGen = ++_playMethodGen;
+            const isActiveStream = () => expectedSeq === _playRequestSeq && methodGen === _playMethodGen && state.currentlyPlayingId === videoId;
+            videoEl.addEventListener("play", () => {
+                if (!isActiveStream()) return;
+                state.isVideoPlaying = true;
+                updateMiniplayerPlayButton(true);
+            });
+            videoEl.addEventListener("pause", () => {
+                if (!isActiveStream()) return;
+                state.isVideoPlaying = false;
+                updateMiniplayerPlayButton(false);
+                onPlaybackInactive();
+            });
             videoEl.addEventListener("ended", () => {
+                if (!isActiveStream()) return;
+                state.isVideoPlaying = false;
+                onPlaybackInactive();
                 playNextFromQueue();
             });
-            
-            // Handle playback errors (likely CORS) -> fall back to YouTube embed
             videoEl.addEventListener("error", (e) => {
+                if (!isActiveStream()) return;
                 console.warn(`[Stream Proxy] Video playback error for ${videoId}:`, e);
-                debug("[Stream Proxy] Falling back to YouTube embed due to playback error");
-                playViaYouTubeEmbed(videoId, playerWrapper);
+                fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, "stream");
             });
-            
-            // Attempt to start playback
             videoEl.play().catch(err => {
                 console.warn(`[Stream Proxy] Autoplay blocked for ${videoId}:`, err.message);
-                // Don't fall back — user can click play manually
             });
         }
-        
+
         showToast("Playing via direct stream (bypasses restrictions)", "info");
-        
+
     } catch (err) {
         clearTimeout(timeoutId);
+        if (err && err.name === "AbortError" && expectedSeq !== _playRequestSeq) return;
         console.warn(`[Stream Proxy] Failed for ${videoId}:`, err.message);
-        throw err; // Propagate so the caller falls back to YouTube embed
+        throw err; // Propagate so the caller falls back
+    } finally {
+        if (_playStreamAbort === controller) _playStreamAbort = null;
     }
 }
 
-// ── YouTube IFrame API Embed (standard player) ──────────────
-function playViaYouTubeEmbed(videoId, playerWrapper) {
-    debug(`[Player] Using YouTube IFrame embed for ${videoId}`);
-    
-    // Clean up any HTML5 video element
-    const existingVideo = playerWrapper.querySelector("video");
-    if (existingVideo) {
-        existingVideo.pause();
-        existingVideo.src = "";
+function renderRestrictedVideoFallback(videoId, playerWrapper) {
+    const host = (playerWrapper && playerWrapper.querySelector("#yt-player-element")) || playerWrapper;
+    if (host) {
+        const target = host.id === "yt-player-element" && host.parentNode ? host.parentNode : host;
+        target.innerHTML = `
+            <div class="restricted-mode-panel" style="display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; min-height: 360px; background: var(--bg-elevated); border: 1px solid var(--card-border); border-radius: 8px; text-align: center; padding: 2rem;">
+                <div class="empty-icon">${icon("tv", 48)}</div>
+                <h3 style="margin-bottom: 0.5rem; color: var(--text-primary);">Playing in New Tab</h3>
+                <p style="color: var(--text-muted); margin-bottom: 1.5rem; max-width: 400px;">This video is restricted and has opened in a new tab.</p>
+                <button class="btn btn-primary" onclick="window.open('https://www.youtube.com/watch?v=${videoId}', '_blank'); if(window.logYouTubeLaunch) window.logYouTubeLaunch('${videoId}');">Re-open Tab</button>
+            </div>
+        `;
     }
-    
+    if (window.logYouTubeLaunch) window.logYouTubeLaunch(videoId);
+    window.open(`https://www.youtube.com/watch?v=${videoId}`, '_blank');
+}
+
+function fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, failedMethod) {
+    if (expectedSeq !== _playRequestSeq || !state.currentlyPlayingId) return;
+    _playTriedMethods.add(failedMethod);
+    if (failedMethod === "embed" && !_playTriedMethods.has("stream")) {
+        showToast("Embed restricted — trying direct stream...", "info");
+        playViaStreamProxy(videoId, playerWrapper, expectedSeq).catch(() => {
+            fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, "stream");
+        });
+        return;
+    }
+    if (failedMethod === "stream" && !_playTriedMethods.has("embed")) {
+        debug("[Player] Stream proxy failed, falling back to YouTube embed");
+        playViaYouTubeEmbed(videoId, playerWrapper, expectedSeq);
+        return;
+    }
+    _playAttemptFailed = true;
+    showToast("YouTube embed restricted. Opening popup...", "warning");
+    renderRestrictedVideoFallback(videoId, playerWrapper);
+}
+
+// ── YouTube IFrame API Embed (primary adaptive player, reused in-place) ──
+function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
+    const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
+    if (expectedSeq !== _playRequestSeq) return;
+    _playTriedMethods.add("embed");
+    _playMethodGen += 1;
+    debug(`[Player] Using YouTube IFrame embed for ${videoId}`);
+
+    const existingVideo = playerWrapper.querySelector("video");
+    if (existingVideo) { existingVideo.pause(); existingVideo.removeAttribute("src"); }
+
+    if (
+        !existingVideo &&
+        window.ytPlayer &&
+        typeof window.ytPlayer.loadVideoById === "function" &&
+        typeof window.ytPlayer.getIframe === "function"
+    ) {
+        try {
+            const iframe = window.ytPlayer.getIframe();
+            const isMounted = iframe && (
+                (typeof playerWrapper.contains === "function" && playerWrapper.contains(iframe)) ||
+                iframe.parentNode === playerWrapper
+            );
+            if (isMounted) {
+                _ytCurrentVideoId = videoId;
+                _ytActiveSeq = expectedSeq;
+                window.ytPlayer.loadVideoById(videoId);
+                return;
+            }
+        } catch (err) {
+            debug("[Player] Could not reuse existing ytPlayer, recreating:", err && err.message);
+        }
+    }
+
     playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px;"></div>';
-    
+
     loadYouTubeApi().then((YT) => {
+        if (expectedSeq !== _playRequestSeq || !YT || !YT.Player) return;
         const playerEl = document.getElementById("yt-player-element");
         if (!playerEl) return;
-        
-        // Clean up old player if it existed
+
         if (window.ytPlayer) {
             try { window.ytPlayer.destroy(); } catch (e) {}
             window.ytPlayer = null;
         }
-        
-        window.ytPlayer = new YT.Player('yt-player-element', {
+
+        _ytCurrentVideoId = videoId;
+        _ytActiveSeq = expectedSeq;
+        const isActiveYtEvent = (event) => {
+            if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return false;
+            const evVid = event && event.target && typeof event.target.getVideoData === "function" && event.target.getVideoData()?.video_id;
+            return !(evVid && _ytCurrentVideoId && evVid !== _ytCurrentVideoId);
+        };
+        const playerInstance = new YT.Player('yt-player-element', {
             height: '100%',
             width: '100%',
             videoId: videoId,
-            playerVars: {
-                autoplay: 1,
-                rel: 0,
-                modestbranding: 1,
-                playsinline: 1
-            },
+            playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1 },
             events: {
                 onStateChange: (event) => {
+                    if (!isActiveYtEvent(event)) return;
                     if (event.data === YT.PlayerState.ENDED) {
+                        state.isVideoPlaying = false;
+                        onPlaybackInactive();
                         playNextFromQueue();
                     } else if (event.data === YT.PlayerState.PLAYING) {
+                        state.isVideoPlaying = true;
                         updateMiniplayerPlayButton(true);
                     } else if (event.data === YT.PlayerState.PAUSED) {
+                        state.isVideoPlaying = false;
                         updateMiniplayerPlayButton(false);
+                        onPlaybackInactive();
                     }
                 },
                 onError: (event) => {
-                    console.warn(`[Player] YouTube embed failed with error code ${event.data} for ${videoId}`);
-                    showToast("YouTube embed restricted. Opening popup...", "warning");
-                    
-                    const playerEl = document.getElementById("yt-player-element");
-                    if (playerEl && playerEl.parentNode) {
-                        playerEl.parentNode.innerHTML = `
-                            <div class="restricted-mode-panel" style="display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; min-height: 360px; background: var(--bg-elevated); border: 1px solid var(--card-border); border-radius: 8px; text-align: center; padding: 2rem;">
-                                <div class="empty-icon">${icon("tv", 48)}</div>
-                                <h3 style="margin-bottom: 0.5rem; color: var(--text-primary);">Playing in New Tab</h3>
-                                <p style="color: var(--text-muted); margin-bottom: 1.5rem; max-width: 400px;">This video is restricted and has opened in a new tab.</p>
-                                <button class="btn btn-primary" onclick="window.open('https://www.youtube.com/watch?v=${videoId}', '_blank'); if(window.logYouTubeLaunch) window.logYouTubeLaunch('${videoId}');">Re-open Tab</button>
-                            </div>
-                        `;
+                    if (!isActiveYtEvent(event)) return;
+                    const activeId = _ytCurrentVideoId || videoId;
+                    const code = event && event.data;
+                    console.warn(`[Player] YouTube embed failed with error code ${code} for ${activeId}`);
+                    if (code === 101 || code === 150 || code === 152) {
+                        fallbackFromFailedPlayback(activeId, playerWrapper, _ytActiveSeq, "embed");
+                        return;
                     }
-                    if (window.logYouTubeLaunch) window.logYouTubeLaunch(videoId);
-                    window.open(`https://www.youtube.com/watch?v=${videoId}`, '_blank');
+                    _playAttemptFailed = true;
+                    showToast("YouTube embed restricted. Opening popup...", "warning");
+                    renderRestrictedVideoFallback(activeId, playerWrapper);
                 }
             }
         });
+        window.ytPlayer = playerInstance;
+    }).catch(() => {
+        fallbackFromFailedPlayback(videoId, playerWrapper, expectedSeq, "embed");
     });
 }
 
 function closePlayer() {
     const inlinePlayer = document.getElementById("inline-player");
     if (!inlinePlayer) return;
+    _playRequestSeq += 1;
+    if (_playStatsAbort) { try { _playStatsAbort.abort(); } catch (e) {} _playStatsAbort = null; }
+    if (_playStreamAbort) { try { _playStreamAbort.abort(); } catch (e) {} _playStreamAbort = null; }
+    _ytCurrentVideoId = null;
+
     document.body.classList.remove("watch-mode");
     document.body.classList.remove("miniplayer-mode");
     inlinePlayer.classList.remove("is-miniplayer");
     state.isMiniplayer = false;
+    state.isVideoPlaying = false;
     
     // Reset gridTemplateColumns on close
     const mainContent = document.querySelector(".main-content");
@@ -8874,7 +8747,9 @@ function closePlayer() {
     inlinePlayer.classList.add("closing");
     state.currentlyPlayingId = null;
     state.currentlyPlayingVideo = null;
+    onPlaybackInactive();
     setTimeout(() => {
+        if (state.currentlyPlayingId) return; // A new video started before close animation finished
         inlinePlayer.classList.add("hidden");
         inlinePlayer.classList.remove("closing");
         const pw = inlinePlayer.querySelector(".player-wrapper-box");
@@ -8896,39 +8771,42 @@ function closePlayer() {
 
 let ytApiPromise = null;
 function loadYouTubeApi() {
+    if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
     if (ytApiPromise) return ytApiPromise;
-    ytApiPromise = new Promise((resolve) => {
-        if (window.YT && window.YT.Player) {
-            resolve(window.YT);
-            return;
-        }
-        
-        // Define or chain window.onYouTubeIframeAPIReady
+    ytApiPromise = new Promise((resolve, reject) => {
+        let settled = false;
+        let createdTag = null;
+        const finishOk = (yt) => { if (!settled) { settled = true; clearTimeout(timer); resolve(yt); } };
+        const finishErr = (err) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                ytApiPromise = null;
+                if (createdTag && createdTag.parentNode) createdTag.remove();
+                reject(err);
+            }
+        };
+        const timer = setTimeout(() => finishErr(new Error("YouTube IFrame API timeout")), 8000);
+
         const previousCallback = window.onYouTubeIframeAPIReady;
         window.onYouTubeIframeAPIReady = function() {
             if (previousCallback) previousCallback();
-            resolve(window.YT);
+            finishOk(window.YT);
         };
 
-        // Check if script already exists
         const scripts = document.getElementsByTagName('script');
         let exists = false;
         for (let i = 0; i < scripts.length; i++) {
-            if (scripts[i].src === 'https://www.youtube.com/iframe_api') {
-                exists = true;
-                break;
-            }
+            if (scripts[i].src === 'https://www.youtube.com/iframe_api') { exists = true; break; }
         }
-        
         if (!exists) {
             const tag = document.createElement('script');
+            createdTag = tag;
             tag.src = 'https://www.youtube.com/iframe_api';
-            const firstScriptTag = document.getElementsByTagName('script')[0];
-            if (firstScriptTag && firstScriptTag.parentNode) {
-                firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-            } else {
-                document.head.appendChild(tag);
-            }
+            tag.onerror = () => finishErr(new Error("YouTube IFrame API script failed"));
+            const firstScriptTag = scripts[0];
+            if (firstScriptTag && firstScriptTag.parentNode) firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+            else document.head.appendChild(tag);
         }
     });
     return ytApiPromise;
@@ -8952,9 +8830,12 @@ function addToQueue(video, playNext = false) {
         return;
     }
     
-    // Check if the video is currently playing
+    // Check if the video is currently playing (works for both embed and direct stream)
     const inlinePlayer = document.getElementById("inline-player");
-    const isPlayingCurrent = inlinePlayer && !inlinePlayer.classList.contains("hidden") && window.ytPlayer && window.ytPlayer.getVideoData && window.ytPlayer.getVideoData().video_id === video.id;
+    const isPlayingCurrent = inlinePlayer && !inlinePlayer.classList.contains("hidden") && (
+        state.currentlyPlayingId === video.id ||
+        (window.ytPlayer && window.ytPlayer.getVideoData && window.ytPlayer.getVideoData().video_id === video.id)
+    );
     if (isPlayingCurrent) {
         showToast("Currently playing this video", "info");
         return;
@@ -9124,8 +9005,10 @@ function triggerGlobalSearch(query) {
     // times — see recordTopicSignal.
     recordTopicSignal(query, "open", undefined, "search");
 
-    // Auto-sync feeds on search
-    syncFeeds();
+    // Auto-sync feeds on search only when subscription cache is stale
+    if (!isSubscriptionCacheFresh()) {
+        scheduleIdleTask(() => { if (!isWatchModePlaying()) syncFeeds(); }, 1500);
+    }
 }
 
 // Parse OPML uploaded file and import channels
@@ -9533,347 +9416,195 @@ function updateStatusText(text) {
     document.getElementById("dashboard-status-text").textContent = text;
 }
 
+function isViewingTopicOrSearch(cacheKey) {
+    const activeTopic = state.currentView.startsWith("topic_") ? state.currentView.substring(6).toLowerCase() : "";
+    const activeSearch = state.currentView.startsWith("search_") ? state.currentView.substring(7).toLowerCase() : "";
+    return activeTopic === cacheKey || activeSearch === cacheKey;
+}
+
 // Fetch general YouTube search results for a topic in the background (CORS bypassed)
 async function fetchTopicSearchDiscovery(topicPhrase, offset) {
     const cacheKey = topicPhrase.toLowerCase();
     offset = offset || 0;
-    // sp=CAI%3D: upload-date sort, encoded exactly once.
-    const url = `/youtube/results?search_query=${encodeURIComponent(topicPhrase)}&sp=CAI%3D`;
-    if (DEBUG) debug(`[Search Debug] fetchTopicSearchDiscovery initiated for: "${topicPhrase}" (cacheKey: "${cacheKey}", offset: ${offset})`);
-    if (topicSearchLoading[cacheKey]) {
-        if (DEBUG) debug(`[Search Debug] fetchTopicSearchDiscovery already loading for "${cacheKey}". Aborting duplicate call.`);
-        return;
-    }
+    if (topicSearchLoading[cacheKey]) return;
     topicSearchLoading[cacheKey] = true;
-    
     updateStatusText(`Searching YouTube for "${topicPhrase}"...`);
-    
-    let videos = [];
+
     let success = false;
-    
-    // --- Google API Search Override ---
     if (state.settings.useGoogleApiSearch && GOOGLE_API_KEY) {
         try {
-            updateStatusText(`Searching via Google API for "${topicPhrase}"...`);
-            let pageTokenParam = "";
-            if (offset > 0 && topicSearchPageTokens[cacheKey]) {
-                pageTokenParam = `&pageToken=${topicSearchPageTokens[cacheKey]}`;
-            }
-            // Era window: the Data API takes RFC3339 instants, inclusive.
-            // YYYYMMDD -> YYYY-MM-DDT00:00:00Z (start) / T23:59:59Z (end).
-            let eraParam = "";
-            if (state.searchEraRange && WGEraWindow && WGEraWindow.isActive(state.searchEraRange)) {
-                const isoDay = (ymd, endOfDay) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}T${endOfDay ? "23:59:59" : "00:00:00"}Z`;
-                if (state.searchEraRange.after) eraParam += `&publishedAfter=${encodeURIComponent(isoDay(state.searchEraRange.after, false))}`;
-                if (state.searchEraRange.before) eraParam += `&publishedBefore=${encodeURIComponent(isoDay(state.searchEraRange.before, true))}`;
-            }
-            
-            const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(topicPhrase)}&type=video&maxResults=${DISCOVER_BATCH_SIZE}&key=${GOOGLE_API_KEY}${pageTokenParam}${eraParam}`;
-            debug(`[Google API] Fetching search for "${topicPhrase}"`);
-            
-            const searchResp = await fetch(searchUrl);
-            if (searchResp.status === 403) {
-                console.warn("[Google API] Quota Exceeded or Forbidden. Falling back to yt-dlp.");
-                state.settings.useGoogleApiSearch = false;
-                const toggle = document.getElementById("toggle-use-google-api-search");
-                if (toggle) toggle.checked = false;
-                saveSettings();
-                throw new Error("Quota Exceeded");
-            }
-            if (!searchResp.ok) throw new Error(`Google API returned ${searchResp.status}`);
-            
-            const searchData = await searchResp.json();
-            topicSearchPageTokens[cacheKey] = searchData.nextPageToken || null;
-            
-            const items = searchData.items || [];
-            if (items.length > 0) {
-                const videoIds = items.map(i => i.id.videoId).join(",");
-                // Fetch stats and durations
-                const statsUrl = `https://www.googleapis.com/youtube/v3/videos?part=statistics,contentDetails&id=${videoIds}&key=${GOOGLE_API_KEY}`;
-                const statsResp = await fetch(statsUrl);
-                let statsData = { items: [] };
-                if (statsResp.ok) statsData = await statsResp.json();
-                
-                const statsMap = {};
-                for (const item of statsData.items || []) {
-                    statsMap[item.id] = item;
-                }
-                
-                if (!sessionTopicSearchCache[cacheKey]) {
-                    sessionTopicSearchCache[cacheKey] = [];
-                }
-                const existingIds = new Set(sessionTopicSearchCache[cacheKey].map(v => v.id));
-                
-                for (const item of items) {
-                    const id = item.id.videoId;
-                    if (existingIds.has(id)) continue;
-                    
-                    const statItem = statsMap[id];
-                    let durationSecs = 0;
-                    if (statItem && statItem.contentDetails && statItem.contentDetails.duration) {
-                        // Parse ISO 8601 duration (PT1H2M10S)
-                        const match = statItem.contentDetails.duration.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
-                        if (match) {
-                            const h = parseInt(match[1] || '0');
-                            const m = parseInt(match[2] || '0');
-                            const s = parseInt(match[3] || '0');
-                            durationSecs = h * 3600 + m * 60 + s;
-                        }
-                    }
-                    
-                    const video = {
-                        id: id,
-                        title: item.snippet.title,
-                        channelName: item.snippet.channelTitle,
-                        channelId: item.snippet.channelId,
-                        published: item.snippet.publishedAt ? Date.parse(item.snippet.publishedAt) : null,
-                        duration: durationSecs,
-                        viewCount: statItem && statItem.statistics ? statItem.statistics.viewCount : null,
-                        isDiscover: true
-                    };
-                    
-                    existingIds.add(video.id);
-                    sessionTopicSearchCache[cacheKey].push(video);
-                    
-                    const currentActiveTopic = state.currentView.startsWith("topic_") ? state.currentView.substring(6).toLowerCase() : "";
-                    const currentActiveSearch = state.currentView.startsWith("search_") ? state.currentView.substring(7).toLowerCase() : "";
-                    if (currentActiveTopic === cacheKey || currentActiveSearch === cacheKey) {
-                        appendStreamedDiscoverVideo(video, topicPhrase);
-                    }
-                }
-                
-                success = true;
-            } else {
-                success = true; // empty results
-            }
-
-            if (success) {
-                // Cards were already appended by appendStreamedDiscoverVideo();
-                // clear the loading flag so infinite scroll can fetch the next page
-                topicSearchLoading[cacheKey] = false;
-                updateStatusText("Ready");
-                if (!topicSearchPageTokens[cacheKey]) {
-                    state.discoverMaxReached = true;
-                }
-                finishDiscoverBatch(cacheKey, offset);
-            }
+            success = await searchDiscoveryViaGoogleApi(topicPhrase, cacheKey, offset);
         } catch (err) {
             console.error("[Google API Search Error]", err);
         }
     }
-    // --- End Google API Search Override ---
-    
     if (!success && state.settings.useYtdlp) {
         try {
-            if (DEBUG) debug(`[Search Debug] Fetching /scraper/collect stream for "${topicPhrase}" via POST (limit: ${DISCOVER_BATCH_SIZE}, offset: ${offset})...`);
-            updateStatusText(`Searching via yt-dlp for "${topicPhrase}"...`);
-            // 30s, not 15s: the scraper queues searches behind a 3-wide gate
-            // and gives each 25s. Aborting at 15s dropped the stream mid-flight
-            // on every queued search and fell back to the HTML scraper — the
-            // "search shows 1-2 videos" bug. Same fix fetchVideosForTopic got.
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 30000);
-            const resp = await postScraperCollect(Object.assign({
-                source: "youtube",
-                query: topicPhrase,
-                limit: DISCOVER_BATCH_SIZE,
-                offset: offset,
-                days_back: 0,
-                require_transcript: false,
-                stream: true,
-                sort: "relevance"
-            }, (state.searchEraRange && typeof WGEraWindow !== "undefined" && WGEraWindow && WGEraWindow.isActive(state.searchEraRange))
-                ? WGEraWindow.applyToBody({}, state.searchEraRange)
-                : {}), controller.signal);
-            clearTimeout(timeoutId);
-            if (DEBUG) debug(`[Search Debug] /scraper/collect response status: ${resp.status} (${resp.statusText})`);
-            if (resp.ok) {
-                if (!sessionTopicSearchCache[cacheKey]) {
-                    sessionTopicSearchCache[cacheKey] = [];
-                }
-                const existingIds = new Set(sessionTopicSearchCache[cacheKey].map(v => v.id));
-                success = true;
-
-                const reader = resp.body.getReader();
-                const decoder = new TextDecoder();
-                let buffer = "";
-                if (DEBUG) debug("[Search Debug] Stream reader obtained. Starting read loop...");
-
-                while (true) {
-                    if (DEBUG) debug("[Search Debug] Awaiting reader.read()...");
-                    const { value, done } = await reader.read();
-                    if (DEBUG) debug(`[Search Debug] Reader chunk received. done: ${done}, chunk size: ${value ? value.length : 0} bytes`);
-                    if (done) {
-                        if (DEBUG) debug("[Search Debug] Done flag is true. Exiting read loop.");
-                        break;
-                    }
-
-                    buffer += decoder.decode(value, { stream: true });
-                    const lines = buffer.split("\n");
-                    buffer = lines.pop();
-                    if (DEBUG) debug(`[Search Debug] Split buffer into ${lines.length} lines. Remaining buffer size: ${buffer.length} chars`);
-
-                    for (const line of lines) {
-                        if (line.trim()) {
-                            try {
-                                if (DEBUG) debug(`[Search Debug] Parsing NDJSON line: ${line.substring(0, 120)}...`);
-                                const streamItem = JSON.parse(line);
-                                if (streamItem.error) {
-                                    console.warn("[Search Debug] Stream item contains error:", streamItem.error);
-                                    continue;
-                                }
-                                const video = {
-                                    id: streamItem.video_id,
-                                    title: streamItem.title,
-                                    channelName: streamItem.channel,
-                                    // UC… id from the scraper (added 2026-08-22).
-                                    channelId: streamItem.channel_id || "",
-                                    published: streamItem.published_at ? Date.parse(streamItem.published_at) : null,
-                                    duration: streamItem.duration_secs,
-                                    viewCount: streamItem.view_count,
-                                    isDiscover: true
-                                };
-
-                                if (!sessionTopicSearchCache[cacheKey]) {
-                                    if (DEBUG) debug("[Search Debug] Re-initializing session cache (must have been cleared by sync).");
-                                    sessionTopicSearchCache[cacheKey] = [];
-                                }
-                                // Deduplicate against existing cached results
-                                if (!existingIds.has(video.id)) {
-                                    existingIds.add(video.id);
-                                    sessionTopicSearchCache[cacheKey].push(video);
-                                    if (DEBUG) debug(`[Search Debug] Cached video: "${video.title}" (ID: ${video.id})`);
-
-                                    // Append directly if the user is still looking at this topic or search
-                                    const currentActiveTopic = state.currentView.startsWith("topic_") ? state.currentView.substring(6).toLowerCase() : "";
-                                    const currentActiveSearch = state.currentView.startsWith("search_") ? state.currentView.substring(7).toLowerCase() : "";
-                                    if (DEBUG) debug(`[Search Debug] View check - ActiveTopic: "${currentActiveTopic}", ActiveSearch: "${currentActiveSearch}", cacheKey: "${cacheKey}"`);
-                                    if (currentActiveTopic === cacheKey || currentActiveSearch === cacheKey) {
-                                        if (DEBUG) debug(`[Search Debug] Match! Appending streamed video card directly.`);
-                                        appendStreamedDiscoverVideo(video, topicPhrase);
-                                    }
-                                }
-                            } catch (e) {
-                                console.error("[Search Debug] Error parsing stream line:", e, line);
-                            }
-                        }
-                    }
-                }
-
-                // Stream ended, update status
-                if (DEBUG) debug("[Search Debug] Stream ended successfully.");
-                updateStatusText("Ready");
-                topicSearchLoading[cacheKey] = false;
-                
-                // Check if we hit the max results cap
-                if (sessionTopicSearchCache[cacheKey] && sessionTopicSearchCache[cacheKey].length >= DISCOVER_MAX_RESULTS) {
-                    state.discoverMaxReached = true;
-                }
-                
-                finishDiscoverBatch(cacheKey, offset);
-            } else {
-                console.warn(`[Search Debug] Scraper-service returned status ${resp.status}. Falling back to HTML scraping.`);
-            }
+            success = await searchDiscoveryViaScraperStream(topicPhrase, cacheKey, offset);
         } catch (err) {
             console.error("[Search Debug] Failed fetching discovery search via yt-dlp, falling back to HTML scraper:", err);
         }
     }
-    
-    // Fallback to raw HTML scraping if yt-dlp is off or failed
     if (!success) {
+        let videos = [];
         try {
-            if (DEBUG) debug(`[Search Debug] Executing HTML scraper fallback for: "${topicPhrase}"...`);
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 12000);
-            const resp = await fetch(url, { signal: controller.signal });
-            clearTimeout(timeoutId);
-            if (!resp.ok) throw new Error("Search request failed.");
-            const htmlText = await resp.text();
-
-            const ytData = parseYtInitialDataFromScripts(htmlText);
-
-            if (!ytData) {
-                throw new Error("Could not parse search data.");
-            }
-
-            const contents = ytData.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-            for (const sec of contents) {
-                const items = sec.itemSectionRenderer?.contents || [];
-                for (const item of items) {
-                    // Extract Video Renderer
-                    if (item.videoRenderer) {
-                        const vr = item.videoRenderer;
-                        try {
-                            const videoId = vr.videoId;
-                            const title = vr.title?.runs?.[0]?.text || "";
-                            const channelName = vr.ownerText?.runs?.[0]?.text || "Unknown Channel";
-                            const channelId = vr.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId || "";
-                            
-                            // Parse duration if available in raw search data
-                            let durationSecs = 0;
-                            const durationStr = vr.lengthText?.simpleText;
-                            if (durationStr) {
-                                const parts = durationStr.split(":").map(Number);
-                                if (parts.length === 2) {
-                                    durationSecs = parts[0] * 60 + parts[1];
-                                } else if (parts.length === 3) {
-                                    durationSecs = parts[0] * 3600 + parts[1] * 60 + parts[2];
-                                }
-                            }
-                            
-                            if (videoId && title) {
-                                const publishedText = vr.publishedTimeText?.simpleText || "";
-                                const published = publishedText ? parseRelativeTime(publishedText) : null;
-                                videos.push({
-                                    id: videoId,
-                                    title: title,
-                                    channelName: channelName,
-                                    channelId: channelId,
-                                    published: published,
-                                    duration: durationSecs,
-                                    isDiscover: true
-                                });
-                            }
-                        } catch (err) {
-                            // ignore malformed video renderer objects
-                        }
-                    }
-                    
-                    // Also parse Short Shelf
-                    if (item.reelShelfRenderer) {
-                        const items = item.reelShelfRenderer.items || [];
-                        items.forEach(reelItem => {
-                            if (reelItem.reelItemRenderer) {
-                                const ri = reelItem.reelItemRenderer;
-                                const videoId = ri.videoId;
-                                const title = ri.headline?.simpleText || ri.headline?.runs?.[0]?.text || "";
-                                if (videoId && title) {
-                                    videos.push({
-                                        id: videoId,
-                                        title: title,
-                                        channelName: "YouTube Shorts",
-                                        channelId: "",
-                                        duration: 30,
-                                        isDiscover: true,
-                                        isExplicitShort: true
-                                    });
-                                }
-                            }
-                        });
-                    }
-                }
-            }
+            videos = await searchDiscoveryViaHtml(topicPhrase);
         } catch (err) {
             console.error("Failed fetching discovery search for topic:", topicPhrase, err);
             updateStatusText(`Search discovery failed: ${err.message}`);
         }
-    }
-    if (!success) {
         sessionTopicSearchCache[cacheKey] = videos;
         updateStatusText("Ready");
         topicSearchLoading[cacheKey] = false;
         renderFeed();
     }
+}
+
+async function searchDiscoveryViaGoogleApi(topicPhrase, cacheKey, offset) {
+    updateStatusText(`Searching via Google API for "${topicPhrase}"...`);
+    const pageTokenParam = (offset > 0 && topicSearchPageTokens[cacheKey]) ? `&pageToken=${topicSearchPageTokens[cacheKey]}` : "";
+    let eraParam = "";
+    if (state.searchEraRange && WGEraWindow && WGEraWindow.isActive(state.searchEraRange)) {
+        const isoDay = (ymd, endOfDay) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}T${endOfDay ? "23:59:59" : "00:00:00"}Z`;
+        if (state.searchEraRange.after) eraParam += `&publishedAfter=${encodeURIComponent(isoDay(state.searchEraRange.after, false))}`;
+        if (state.searchEraRange.before) eraParam += `&publishedBefore=${encodeURIComponent(isoDay(state.searchEraRange.before, true))}`;
+    }
+    const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(topicPhrase)}&type=video&maxResults=${DISCOVER_BATCH_SIZE}&key=${GOOGLE_API_KEY}${pageTokenParam}${eraParam}`;
+    const searchResp = await fetch(searchUrl);
+    if (searchResp.status === 403) {
+        console.warn("[Google API] Quota Exceeded or Forbidden. Falling back to yt-dlp.");
+        state.settings.useGoogleApiSearch = false;
+        const toggle = document.getElementById("toggle-use-google-api-search");
+        if (toggle) toggle.checked = false;
+        saveSettings();
+        throw new Error("Quota Exceeded");
+    }
+    if (!searchResp.ok) throw new Error(`Google API returned ${searchResp.status}`);
+    const searchData = await searchResp.json();
+    topicSearchPageTokens[cacheKey] = searchData.nextPageToken || null;
+    const items = searchData.items || [];
+    if (items.length > 0) {
+        const videoIds = items.map(i => i.id.videoId).join(",");
+        const statsResp = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=statistics,contentDetails&id=${videoIds}&key=${GOOGLE_API_KEY}`);
+        const statsData = statsResp.ok ? await statsResp.json() : { items: [] };
+        const statsMap = {};
+        for (const item of statsData.items || []) statsMap[item.id] = item;
+        if (!sessionTopicSearchCache[cacheKey]) sessionTopicSearchCache[cacheKey] = [];
+        const existingIds = new Set(sessionTopicSearchCache[cacheKey].map(v => v.id));
+        for (const item of items) {
+            const id = item.id.videoId;
+            if (existingIds.has(id)) continue;
+            const statItem = statsMap[id];
+            let durationSecs = 0;
+            const durMatch = statItem?.contentDetails?.duration?.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+            if (durMatch) {
+                durationSecs = parseInt(durMatch[1] || "0") * 3600 + parseInt(durMatch[2] || "0") * 60 + parseInt(durMatch[3] || "0");
+            }
+            const video = {
+                id,
+                title: item.snippet.title,
+                channelName: item.snippet.channelTitle,
+                channelId: item.snippet.channelId,
+                published: item.snippet.publishedAt ? Date.parse(item.snippet.publishedAt) : null,
+                duration: durationSecs,
+                viewCount: statItem?.statistics ? statItem.statistics.viewCount : null,
+                isDiscover: true
+            };
+            existingIds.add(id);
+            sessionTopicSearchCache[cacheKey].push(video);
+            if (isViewingTopicOrSearch(cacheKey)) appendStreamedDiscoverVideo(video, topicPhrase);
+        }
+    }
+    topicSearchLoading[cacheKey] = false;
+    updateStatusText("Ready");
+    if (!topicSearchPageTokens[cacheKey]) state.discoverMaxReached = true;
+    finishDiscoverBatch(cacheKey, offset);
+    return true;
+}
+
+async function searchDiscoveryViaScraperStream(topicPhrase, cacheKey, offset) {
+    updateStatusText(`Searching via yt-dlp for "${topicPhrase}"...`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    const body = Object.assign({
+        source: "youtube",
+        query: topicPhrase,
+        limit: DISCOVER_BATCH_SIZE,
+        offset,
+        days_back: 0,
+        require_transcript: false,
+        stream: true,
+        sort: "relevance"
+    }, (state.searchEraRange && typeof WGEraWindow !== "undefined" && WGEraWindow && WGEraWindow.isActive(state.searchEraRange))
+        ? WGEraWindow.applyToBody({}, state.searchEraRange)
+        : {});
+    const resp = await postScraperCollect(body, controller.signal);
+    clearTimeout(timeoutId);
+    if (!resp.ok) {
+        console.warn(`[Search Debug] Scraper-service returned status ${resp.status}. Falling back to HTML scraping.`);
+        return false;
+    }
+    if (!sessionTopicSearchCache[cacheKey]) sessionTopicSearchCache[cacheKey] = [];
+    const existingIds = new Set(sessionTopicSearchCache[cacheKey].map(v => v.id));
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+                const streamItem = JSON.parse(line);
+                if (streamItem.error) continue;
+                const video = {
+                    id: streamItem.video_id,
+                    title: streamItem.title,
+                    channelName: streamItem.channel,
+                    channelId: streamItem.channel_id || "",
+                    published: streamItem.published_at ? Date.parse(streamItem.published_at) : null,
+                    duration: streamItem.duration_secs,
+                    viewCount: streamItem.view_count,
+                    isDiscover: true
+                };
+                if (!sessionTopicSearchCache[cacheKey]) sessionTopicSearchCache[cacheKey] = [];
+                if (!existingIds.has(video.id)) {
+                    existingIds.add(video.id);
+                    sessionTopicSearchCache[cacheKey].push(video);
+                    if (isViewingTopicOrSearch(cacheKey)) appendStreamedDiscoverVideo(video, topicPhrase);
+                }
+            } catch (e) {
+                console.error("[Search Debug] Error parsing stream line:", e, line);
+            }
+        }
+    }
+    updateStatusText("Ready");
+    topicSearchLoading[cacheKey] = false;
+    if (sessionTopicSearchCache[cacheKey] && sessionTopicSearchCache[cacheKey].length >= DISCOVER_MAX_RESULTS) {
+        state.discoverMaxReached = true;
+    }
+    finishDiscoverBatch(cacheKey, offset);
+    return true;
+}
+
+async function searchDiscoveryViaHtml(topicPhrase) {
+    const url = `/youtube/results?search_query=${encodeURIComponent(topicPhrase)}&sp=CAI%3D`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    const resp = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (!resp.ok) throw new Error("Search request failed.");
+    const htmlText = await resp.text();
+    const parsed = parseYouTubeSearchHtml(htmlText, {
+        extractChannelId: true,
+        useRelativeTime: true,
+        includeShorts: true
+    });
+    if (!parsed) throw new Error("Could not parse search data.");
+    return parsed;
 }
 
 // Post-batch cleanup for discover fetches. Cards are appended incrementally
@@ -9903,6 +9634,8 @@ function finishDiscoverBatch(cacheKey, offset) {
     }
 }
 
+let _displayedSearchVideoIds = new Set();
+
 function appendStreamedDiscoverVideo(video, topicPhrase) {
     const grid = document.getElementById("video-grid");
     const emptyState = document.getElementById("empty-state");
@@ -9913,6 +9646,10 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
     const spinnerDiv = grid.querySelector(".empty-state");
     if (spinnerDiv && spinnerDiv.innerHTML.includes("Searching YouTube")) {
         grid.innerHTML = "";
+    }
+    if (video && video.id && _displayedSearchVideoIds.has(video.id)) {
+        _searchDrops.push({ id: video.id, why: "duplicate_subscription" });
+        return;
     }
     
     // Evaluate video score and matched topics
@@ -9943,6 +9680,7 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
         // Show up to 30 streaming short results
         if (shortsGrid.querySelectorAll(".discover-card").length < DISCOVER_BATCH_SIZE) {
             renderCard(enrichedVideo, shortsGrid);
+            if (enrichedVideo.id) _displayedSearchVideoIds.add(enrichedVideo.id);
         }
     } else {
         // Ensure discovery divider exists
@@ -9962,6 +9700,7 @@ function appendStreamedDiscoverVideo(video, topicPhrase) {
         }
 
         renderCard(enrichedVideo, grid);
+        if (enrichedVideo.id) _displayedSearchVideoIds.add(enrichedVideo.id);
     }
 }
 
@@ -10913,18 +10652,28 @@ function showToast(message, type) {
 // Infinite scroll for search/topic/brainstorm views
 // Dual mechanism: IntersectionObserver (primary) + scroll listener (backup)
 let infiniteScrollObserver = null;
+let _infiniteScrollObservedTrigger = null;
+let _infiniteScrollAttachedSection = null;
 let smartFeedScrollThrottle = false;
 
 function setupInfiniteScroll() {
     const trigger = document.getElementById("infinite-scroll-trigger");
     const feedSection = document.querySelector(".feed-section");
     if (!trigger) return;
-    
-    // Disconnect old observer if any
+
+    // Idempotent: reuse existing observer + scroll listener across renderFeed() calls.
+    if (
+        infiniteScrollObserver &&
+        _infiniteScrollObservedTrigger === trigger &&
+        _infiniteScrollAttachedSection === (feedSection || null)
+    ) {
+        return;
+    }
+
     if (infiniteScrollObserver) {
         infiniteScrollObserver.disconnect();
     }
-    
+
     // Primary: IntersectionObserver
     infiniteScrollObserver = new IntersectionObserver((entries) => {
         entries.forEach(entry => {
@@ -10937,16 +10686,15 @@ function setupInfiniteScroll() {
         root: feedSection || null,
         rootMargin: "800px"
     });
-    
+
     infiniteScrollObserver.observe(trigger);
-    
-    // Backup: Throttled scroll listener on the feed-section
-    // This guarantees infinite scroll works even if the IO fails to re-fire
-    if (feedSection) {
-        // Remove any previously attached listener to avoid duplicates
+    _infiniteScrollObservedTrigger = trigger;
+
+    if (feedSection && _infiniteScrollAttachedSection !== feedSection) {
         feedSection.removeEventListener("scroll", handleFeedScroll);
         feedSection.addEventListener("scroll", handleFeedScroll, { passive: true });
     }
+    _infiniteScrollAttachedSection = feedSection || null;
 }
 
 function handleFeedScroll() {
@@ -11021,9 +10769,6 @@ function handleTriggerIntersection() {
     debug(`[Infinite Scroll] Fetching batch ${state.discoverBatchIndex + 1} (offset: ${offset}) for "${queryTerm}"`);
     fetchTopicSearchDiscovery(queryTerm, offset);
 }
-
-// Initialize infinite scroll on load
-document.addEventListener("DOMContentLoaded", setupInfiniteScroll);
 
 // AI Topic Brainstorming Features — powered by lazy-tool-service backend
 
@@ -11260,18 +11005,37 @@ const OUTCOME_PROVEN_MIN_LIKE_WEIGHT = 0.5;   // 1 like stays >= 0.5 for 30 days
  * topic from retirement. Synthetic small-integer test timestamps (<= 1e11) do
  * not decay so deterministic unit fixtures keep exact integer counts.
  */
+let _topicLikeCountsCache = { refR: null, refM: null, rLen: -1, mLen: -1, bucket: -1, explicitNow: null, counts: null };
+
 function buildTopicLikeCounts(now) {
-    const counts = Object.create(null);
     const refNow = typeof now === "number" ? now : Date.now();
-    Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
-        if (!st || st.r !== 5) return;
+    const ratings = state.ratingStates || {};
+    const mined = state.minedVideos || {};
+    const rKeys = Object.keys(ratings);
+    const mKeys = Object.keys(mined);
+    const bucket = typeof now === "number" ? -1 : Math.floor(refNow / 60000);
+    if (
+        _topicLikeCountsCache.counts &&
+        _topicLikeCountsCache.refR === ratings &&
+        _topicLikeCountsCache.refM === mined &&
+        _topicLikeCountsCache.rLen === rKeys.length &&
+        _topicLikeCountsCache.mLen === mKeys.length &&
+        (typeof now === "number" ? _topicLikeCountsCache.explicitNow === now : _topicLikeCountsCache.bucket === bucket)
+    ) {
+        return _topicLikeCountsCache.counts;
+    }
+    const counts = Object.create(null);
+    for (let i = 0; i < rKeys.length; i++) {
+        const id = rKeys[i];
+        const st = ratings[id];
+        if (!st || st.r !== 5) continue;
         const labels = new Set();
         const v = st.v || {};
         if (v.discoveryTopic) labels.add(normalizeTopic(v.discoveryTopic));
         (v.matchedTopics || []).forEach(t => {
             if (isTopicMatchLabel(t)) labels.add(normalizeTopic(t));
         });
-        ((state.minedVideos || {})[id] || {}).topics?.forEach(t => labels.add(normalizeTopic(t)));
+        (mined[id] || {}).topics?.forEach(t => labels.add(normalizeTopic(t)));
         let weight = 1;
         if (typeof st.t === "number" && st.t > 1e11) {
             const ageMs = Math.max(0, refNow - st.t);
@@ -11280,7 +11044,11 @@ function buildTopicLikeCounts(now) {
         labels.forEach(l => {
             if (l) counts[l] = Math.round(((counts[l] || 0) + weight) * 1000) / 1000;
         });
-    });
+    }
+    _topicLikeCountsCache = {
+        refR: ratings, refM: mined, rLen: rKeys.length, mLen: mKeys.length,
+        bucket, explicitNow: typeof now === "number" ? now : null, counts
+    };
     return counts;
 }
 
@@ -12459,41 +12227,7 @@ const SLATE_DEFAULTS = {
  * (gap6 -> gap3 -> adjacent -> fill) fills only when supply is genuinely
  * short, and every step is counted + logged.
  */
-function composeHardSlate(cand, n, o) {
-    const rng = typeof o.rng === "function" ? o.rng : Math.random;
-    const temperature = (typeof o.temperature === "number" && o.temperature > 0) ? o.temperature : 0;
-    const minGap = (typeof o.minGap === "number" && o.minGap > 0) ? o.minGap : MIX_MIN_GAP;
-    const mixState = (o.mixState && typeof o.mixState === "object") ? o.mixState : buildMixState(Date.now());
-    const window = Array.isArray(o.mixWindow) ? o.mixWindow : (mixState.window || []);
-    if (!mixState.deficits || typeof mixState.deficits !== "object") mixState.deficits = {};
-    if (!mixState.relaxations || typeof mixState.relaxations !== "object") mixState.relaxations = {};
-    MIX_RELAX_STEPS.forEach(k => { if (typeof mixState.relaxations[k] !== "number") mixState.relaxations[k] = 0; });
-    const deficits = mixState.deficits;
-    const relaxCounts = MIX_RELAX_STEPS.reduce((acc, k) => { acc[k] = 0; return acc; }, {});
-
-    // Local DF fallback across candidates + trailing window so synthetic/unindexed
-    // pools drop ubiquitous tokens (e.g. "samelabel" in 100% of topics) cleanly.
-    const localTopics = new Set();
-    cand.forEach(c => { if (c.topic) localTopics.add(c.topic); });
-    window.forEach(r => { if (r && r.topic) localTopics.add(normalizeTopic(r.topic)); });
-    const localDf = {};
-    localTopics.forEach(t => {
-        new Set(subjectTokens(t)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; });
-    });
-    const stemsFor = (t) => topicDistinctiveStems(t, localDf, localTopics.size);
-
-    cand.forEach(c => {
-        c.cluster = o.clusterOf(c.topic);
-        c.sig = videoTitleSignature(c.v && c.v.title);
-        c.id = c.v && c.v.id;
-        c.stems = stemsFor(c.topic);
-    });
-    const clusterList = Array.from(new Set(cand.map(c => c.cluster)));
-
-    // ── Seat targets: tempered liked-cluster share, computed ONCE per cluster ──
-    // Excludes the synthetic unnamed leftover bucket from buildLikedClusters
-    // (which can lump 80%+ of singleton likes into one key) and never multiplies
-    // share by candidate video count in `cand`.
+function computeHardSlateSeatTargets(cand, clusterList, n, minGap, deficits) {
     const shares = {};
     const clusterTopics = new Map();
     cand.forEach(c => {
@@ -12548,32 +12282,24 @@ function composeHardSlate(cand, n, o) {
         rest.forEach(cl => { pShare[cl] += excess * (pShare[cl] / restSum); });
     }
     normalize();
-    // Fractional stride deficits: every cluster accumulates n * pShare[cl]
-    // instead of integer largestRemainderSlots, avoiding insertion-order tie
-    // starvation when clusterList.length > n.
     const seatCap = Math.max(1, Math.floor((n - 1) / minGap) + 1);
     clusterList.forEach(cl => {
         const target = Math.min(seatCap, n * (pShare[cl] || 0));
         deficits[cl] = MIX_DEFICIT_DECAY * (deficits[cl] || 0) + target;
     });
+    return seatCap;
+}
 
-    // ── Window indexes (gap checks are against the emitted stream) ──
+function buildHardSlateWindowIndexes(window, stemsFor) {
     const initCluster = new Map(), initChannel = new Map(), initTopic = new Map(), initSig = new Map(), initStem = new Map();
     const lastCluster = new Map(), lastChannel = new Map(), lastTopic = new Map(), lastSig = new Map(), lastStem = new Map();
     const topicSeen = new Map(), channelSeen = new Map(), fullClusterSeen = new Map();
     const windowIds = new Set();
-    const priorIds = (o.shownIds && typeof o.shownIds.has === "function") ? o.shownIds : null;
-    const recentChannels = (o.recentChannels && typeof o.recentChannels === "object") ? o.recentChannels : null;
-    const CROSS_CHANNEL_CAP = 3;
     window.forEach(r => {
-        initCluster.set(r.cluster, r.pos);
-        initChannel.set(r.channel, r.pos);
-        initTopic.set(r.topic, r.pos);
-        initSig.set(r.sig, r.pos);
-        lastCluster.set(r.cluster, r.pos);
-        lastChannel.set(r.channel, r.pos);
-        lastTopic.set(r.topic, r.pos);
-        lastSig.set(r.sig, r.pos);
+        initCluster.set(r.cluster, r.pos); lastCluster.set(r.cluster, r.pos);
+        initChannel.set(r.channel, r.pos); lastChannel.set(r.channel, r.pos);
+        initTopic.set(r.topic, r.pos); lastTopic.set(r.topic, r.pos);
+        initSig.set(r.sig, r.pos); lastSig.set(r.sig, r.pos);
         const rStems = Array.isArray(r.stems) && r.stems.length ? r.stems : stemsFor(r.topic);
         rStems.forEach(s => { initStem.set(s, r.pos); lastStem.set(s, r.pos); });
         topicSeen.set(r.topic, (topicSeen.get(r.topic) || 0) + 1);
@@ -12581,8 +12307,100 @@ function composeHardSlate(cand, n, o) {
         fullClusterSeen.set(r.cluster, (fullClusterSeen.get(r.cluster) || 0) + 1);
         if (r.id) windowIds.add(r.id);
     });
-    const basePos = window.length ? (window[window.length - 1].pos + 1) : 0;
+    return {
+        initCluster, initChannel, initTopic, initSig, initStem,
+        lastCluster, lastChannel, lastTopic, lastSig, lastStem,
+        topicSeen, channelSeen, fullClusterSeen, windowIds,
+        basePos: window.length ? (window[window.length - 1].pos + 1) : 0
+    };
+}
+
+function shuffleHardSlateLegally(chosen, winIdx, window, minGap, rng) {
+    const countViolations = (seq) => {
+        const lc = new Map(winIdx.initCluster), lch = new Map(winIdx.initChannel),
+              lt = new Map(winIdx.initTopic), lsg = new Map(winIdx.initSig), lst = new Map(winIdx.initStem);
+        let hard = 0, stemV = 0, minClGap = Infinity;
+        const tailWin = window.length ? window[window.length - 1] : null;
+        for (let i = 0; i < seq.length; i++) {
+            const c = seq[i];
+            const pos = winIdx.basePos + i;
+            const p = i > 0 ? seq[i - 1] : tailWin;
+            if (p && (p.cluster === c.cluster || p.channel === c.channel ||
+                p.topic === c.topic || p.sig === c.sig)) hard += 100;
+            if (lc.has(c.cluster)) {
+                const g = pos - lc.get(c.cluster) - 1;
+                if (g < minClGap) minClGap = g;
+                if (g < minGap) hard += 1;
+            }
+            if (lch.has(c.channel) && pos - lch.get(c.channel) - 1 < minGap) hard += 1;
+            if (lt.has(c.topic) && pos - lt.get(c.topic) - 1 < minGap) hard += 1;
+            if (lsg.has(c.sig) && pos - lsg.get(c.sig) - 1 < MIX_SIG_GAP) hard += 10;
+            (c.stems || []).forEach(s => {
+                if (lst.has(s) && pos - lst.get(s) - 1 < minGap) stemV += 1;
+            });
+            lc.set(c.cluster, pos); lch.set(c.channel, pos);
+            lt.set(c.topic, pos); lsg.set(c.sig, pos);
+            (c.stems || []).forEach(s => lst.set(s, pos));
+        }
+        return { hard, stemV, minClGap };
+    };
+    const baseV = countViolations(chosen);
+    const minGapFloor = Math.min(baseV.minClGap, 3);
+    for (let i = chosen.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        if (i === j) continue;
+        [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
+        const nextV = countViolations(chosen);
+        if (nextV.hard > baseV.hard || nextV.stemV > baseV.stemV || nextV.minClGap < minGapFloor) {
+            [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
+        }
+    }
+}
+
+/**
+ * Hard stream mixer: seat targets per cluster, a stride/deficit scheduler,
+ * and hard gap rules checked against the trailing emitted window.
+ */
+function composeHardSlate(cand, n, o) {
+    const rng = typeof o.rng === "function" ? o.rng : Math.random;
+    const temperature = (typeof o.temperature === "number" && o.temperature > 0) ? o.temperature : 0;
+    const minGap = (typeof o.minGap === "number" && o.minGap > 0) ? o.minGap : MIX_MIN_GAP;
+    const mixState = (o.mixState && typeof o.mixState === "object") ? o.mixState : buildMixState(Date.now());
+    const window = Array.isArray(o.mixWindow) ? o.mixWindow : (mixState.window || []);
+    if (!mixState.deficits || typeof mixState.deficits !== "object") mixState.deficits = {};
+    if (!mixState.relaxations || typeof mixState.relaxations !== "object") mixState.relaxations = {};
+    MIX_RELAX_STEPS.forEach(k => { if (typeof mixState.relaxations[k] !== "number") mixState.relaxations[k] = 0; });
+    const deficits = mixState.deficits;
+    const relaxCounts = MIX_RELAX_STEPS.reduce((acc, k) => { acc[k] = 0; return acc; }, {});
+
+    const localTopics = new Set();
+    cand.forEach(c => { if (c.topic) localTopics.add(c.topic); });
+    window.forEach(r => { if (r && r.topic) localTopics.add(normalizeTopic(r.topic)); });
+    const localDf = {};
+    localTopics.forEach(t => {
+        new Set(subjectTokens(t)).forEach(w => { localDf[w] = (localDf[w] || 0) + 1; });
+    });
+    const stemsFor = (t) => topicDistinctiveStems(t, localDf, localTopics.size);
+
+    // Pre-group candidates by cluster so bestIn/pickRelaxed iterate O(N) instead of O(C * N).
+    const candByCluster = new Map();
+    cand.forEach(c => {
+        c.cluster = o.clusterOf(c.topic);
+        c.sig = videoTitleSignature(c.v && c.v.title);
+        c.id = c.v && c.v.id;
+        c.stems = stemsFor(c.topic);
+        mapGetOrInit(candByCluster, c.cluster, () => []).push(c);
+    });
+    const clusterList = Array.from(candByCluster.keys());
+    const seatCap = computeHardSlateSeatTargets(cand, clusterList, n, minGap, deficits);
+    const winIdx = buildHardSlateWindowIndexes(window, stemsFor);
+    const { lastCluster, lastChannel, lastTopic, lastSig, lastStem, topicSeen, channelSeen, fullClusterSeen, windowIds, basePos } = winIdx;
+
+    const priorIds = (o.shownIds && typeof o.shownIds.has === "function") ? o.shownIds : null;
+    const recentChannels = (o.recentChannels && typeof o.recentChannels === "object") ? o.recentChannels : null;
+    const CROSS_CHANNEL_CAP = 3;
     const eraCount = {};
+    const targetEra = o.targetEra || ERA_TARGET_MIX;
     const chosen = [];
     const used = new Set();
     const batchCount = {};
@@ -12595,43 +12413,34 @@ function composeHardSlate(cand, n, o) {
         if (!recentChannels) return false;
         const chId = c.v && c.v.channelId;
         if (!c.channel && !chId) return false;
-        const prev = Math.max(
-            c.channel ? (recentChannels[c.channel] || 0) : 0,
-            chId ? (recentChannels[chId] || 0) : 0
-        );
-        const batchCh = c.channel ? (batchChannelCount[c.channel] || 0) : 0;
-        return (prev + batchCh) >= CROSS_CHANNEL_CAP;
+        const prev = Math.max(c.channel ? (recentChannels[c.channel] || 0) : 0, chId ? (recentChannels[chId] || 0) : 0);
+        return (prev + (c.channel ? (batchChannelCount[c.channel] || 0) : 0)) >= CROSS_CHANNEL_CAP;
     };
+    const withinGap = (map, key, pos, gap) => map.has(key) && (pos - map.get(key) - 1 < gap);
     const legal = (c, pos, gap, allowAdjacent, opts) => {
         if (used.has(c.i)) return false;
         if (c.id && (windowIds.has(c.id) || (priorIds && priorIds.has(c.id)))) return false;
-        const prev = chosen.length ? chosen[chosen.length - 1] : (window.length ? window[window.length - 1] : null);
+        const prev = chosen.length ? chosen[chosen.length - 1] : window[window.length - 1];
         if (!allowAdjacent && prev &&
-            (prev.cluster === c.cluster || prev.channel === c.channel ||
-             prev.topic === c.topic || prev.sig === c.sig)) return false;
-        const gapOk = (map, key) => (!map.has(key) || pos - map.get(key) - 1 >= gap);
-        if (!gapOk(lastCluster, c.cluster)) return false;
-        if (!gapOk(lastChannel, c.channel)) return false;
-        if (!gapOk(lastTopic, c.topic)) return false;
-        if (lastSig.has(c.sig) && pos - lastSig.get(c.sig) - 1 < MIX_SIG_GAP) return false;
-        if (opts && opts.enforceStem && c.stems && c.stems.length) {
-            for (let si = 0; si < c.stems.length; si++) {
-                if (!gapOk(lastStem, c.stems[si])) return false;
-            }
-        }
-        if (opts && opts.enforceChannelCap && channelOver24h(c)) return false;
-        return true;
+            (prev.cluster === c.cluster || prev.channel === c.channel || prev.topic === c.topic || prev.sig === c.sig)) return false;
+        if (withinGap(lastCluster, c.cluster, pos, gap) || withinGap(lastChannel, c.channel, pos, gap) ||
+            withinGap(lastTopic, c.topic, pos, gap) || withinGap(lastSig, c.sig, pos, MIX_SIG_GAP)) return false;
+        if (opts && opts.enforceStem && c.stems && c.stems.some(st => withinGap(lastStem, st, pos, gap))) return false;
+        return !(opts && opts.enforceChannelCap && channelOver24h(c));
     };
+    // Reuse shared klDivergence with a preallocated buffer (zero per-candidate allocations).
+    const qBuf = { recent: 0, mid: 0, classic: 0, vintage: 0 };
     const itemScore = (c) => {
         const total = chosen.length + 1;
-        const mixed = {};
-        ERA_BUCKETS.forEach(b => {
+        for (let bi = 0; bi < ERA_BUCKETS.length; bi++) {
+            const b = ERA_BUCKETS[bi];
+            const pk = targetEra[b] || 0;
             const q = ((eraCount[b] || 0) + (b === c.era ? 1 : 0)) / total;
-            mixed[b] = (1 - o.beta) * q + o.beta * ((o.targetEra || ERA_TARGET_MIX)[b] || 0);
-        });
+            qBuf[b] = (1 - o.beta) * q + o.beta * pk;
+        }
+        const kl = klDivergence(targetEra, qBuf, 1e-6, ERA_BUCKETS);
         const repeat = (topicSeen.get(c.topic) || 0) + (channelSeen.get(c.channel) || 0);
-        return (1 - o.lambda) * c.relN + o.lambda * (-klDivergence(o.targetEra || ERA_TARGET_MIX, mixed))
-            - o.repeatPenalty * repeat;
+        return (1 - o.lambda) * c.relN - o.lambda * kl - o.repeatPenalty * repeat;
     };
     const sampleGumbel = () => {
         const u = Math.min(1 - 1e-12, Math.max(1e-12, rng()));
@@ -12639,44 +12448,41 @@ function composeHardSlate(cand, n, o) {
     };
     const bestIn = (clusters, pos, gap, allowAdjacent, opts) => {
         let best = null, bestDef = -Infinity, bestScore = -Infinity;
-        clusters.forEach(cl => {
-            const baseDef = deficits[cl] || 0;
-            // Prefer clusters never seen in the trailing 60-card window over
-            // already-shown ones that just cleared minGap; cancels out between
-            // unseen clusters so Gumbel jitter still shuffles them freely.
+        for (let ci = 0; ci < clusters.length; ci++) {
+            const cl = clusters[ci];
+            const list = candByCluster.get(cl);
+            if (!list || !list.length) continue;
             const freshBoost = !fullClusterSeen.has(cl) ? (temperature > 0 ? 2.0 : 0.05) : 0;
             const jitter = temperature > 0 ? temperature * 1.5 * sampleGumbel() : 0;
-            const effDef = baseDef + freshBoost + jitter;
-            for (const c of cand) {
-                if (c.cluster !== cl || !legal(c, pos, gap, allowAdjacent, opts)) continue;
+            const effDef = (deficits[cl] || 0) + freshBoost + jitter;
+            for (let j = 0; j < list.length; j++) {
+                const c = list[j];
+                if (!legal(c, pos, gap, allowAdjacent, opts)) continue;
                 const sc = itemScore(c);
                 if (effDef > bestDef || (effDef === bestDef && sc > bestScore)) {
                     bestDef = effDef; bestScore = sc; best = c;
                 }
             }
-        });
+        }
         return best;
     };
-    // Anti-FIFO relaxation picker: when a gap threshold admits only a single
-    // cluster (the exact mechanism behind the 7-topic FIFO conveyor belt) and
-    // temperature > 0, sample randomly among the oldest non-adjacent clusters
-    // so small pools never loop in identical order.
     const pickRelaxed = (pos, stepGap) => {
         const passing = [];
-        clusterList.forEach(cl => {
-            if (cand.some(c => c.cluster === cl && legal(c, pos, stepGap, false, noExtraOpts))) {
-                passing.push(cl);
-            }
-        });
+        for (let ci = 0; ci < clusterList.length; ci++) {
+            const cl = clusterList[ci];
+            const list = candByCluster.get(cl);
+            if (list && list.some(c => legal(c, pos, stepGap, false, noExtraOpts))) passing.push(cl);
+        }
         if (!passing.length) return null;
         if (temperature > 0 && passing.length === 1) {
-            const nonAdj = clusterList.filter(cl =>
-                cand.some(c => c.cluster === cl && legal(c, pos, 1, false, noExtraOpts)));
+            const nonAdj = clusterList.filter(cl => {
+                const list = candByCluster.get(cl);
+                return list && list.some(c => legal(c, pos, 1, false, noExtraOpts));
+            });
             if (nonAdj.length >= 4) {
                 nonAdj.sort((a, b) => (lastCluster.get(a) ?? -Infinity) - (lastCluster.get(b) ?? -Infinity));
                 const k = Math.min(3, Math.max(2, Math.floor(nonAdj.length / 2)));
-                const pickCl = nonAdj[Math.floor(rng() * k)];
-                return bestIn([pickCl], pos, 1, false, noExtraOpts);
+                return bestIn([nonAdj[Math.floor(rng() * k)]], pos, 1, false, noExtraOpts);
             }
         }
         return bestIn(passing, pos, stepGap, false, noExtraOpts);
@@ -12699,15 +12505,12 @@ function composeHardSlate(cand, n, o) {
         (c.stems || []).forEach(s => lastStem.set(s, pos));
     };
 
-    // ── Explore seat: a zero-impression cluster, position jittered ──
     const trailing = new Set(window.slice(-MIX_EXPLORE_TRAILING).map(r => r.cluster));
     let exploreClusters = clusterList.filter(cl => !trailing.has(cl));
     if (!exploreClusters.length) exploreClusters = clusterList.filter(cl => !fullClusterSeen.has(cl));
     exploreClusters = exploreClusters.slice().sort((a, b) =>
         (fullClusterSeen.get(a) || 0) - (fullClusterSeen.get(b) || 0));
     if (temperature > 0 && exploreClusters.length > 1) {
-        // Shuffle within equal-impression tiers so the explore seat doesn't
-        // deterministically walk clusterList insertion order.
         for (let i = exploreClusters.length - 1; i > 0; i--) {
             const seenI = fullClusterSeen.get(exploreClusters[i]) || 0;
             let lo = i;
@@ -12719,11 +12522,22 @@ function composeHardSlate(cand, n, o) {
     const exploreSlot = Math.min(n - 1, Math.floor(rng() * n));
     let exploreDone = false;
 
+    const scanLastResort = (pos, allowSigRepeat, allowPrior) => {
+        let best = null, bestScore = -Infinity;
+        for (let i = 0; i < cand.length; i++) {
+            const c = cand[i];
+            if (used.has(c.i) || (c.id && windowIds.has(c.id))) continue;
+            if (!allowPrior && c.id && priorIds && priorIds.has(c.id)) continue;
+            if (!allowSigRepeat && lastSig.has(c.sig) && pos - lastSig.get(c.sig) - 1 < MIX_SIG_GAP) continue;
+            const sc = itemScore(c);
+            if (sc > bestScore) { bestScore = sc; best = c; }
+        }
+        return best;
+    };
+
     for (let slot = 0; slot < n; slot++) {
         const pos = basePos + slot;
         if (!exploreDone && slot === exploreSlot && exploreClusters.length) {
-            // Exposure first, deficit second: the explore seat exists to show
-            // a cluster the stream has not touched, not to feed the scheduler.
             let ex = null;
             for (const cl of exploreClusters) {
                 if ((batchCount[cl] || 0) >= seatCap) continue;
@@ -12735,8 +12549,6 @@ function composeHardSlate(cand, n, o) {
         const strictClusters = clusterList.filter(cl => (batchCount[cl] || 0) < seatCap);
         const pick = bestIn(strictClusters, pos, minGap, false, strictOpts);
         if (pick) { place(pick, pos); continue; }
-        // Relaxation ladder — relax distinctive-stem / 24h channel cap first,
-        // before ever shrinking hard cluster/topic/channel minGap.
         let step = null, relaxed = null;
         for (const s of MIX_RELAX_STEPS) {
             if (s === "stem") {
@@ -12753,28 +12565,10 @@ function composeHardSlate(cand, n, o) {
                 relaxed = bestIn(clusterList, pos, 1, false, noExtraOpts)
                     || bestIn(clusterList, pos, 1, true, noExtraOpts);
             } else {
-                // Try every cluster under the relaxed gap/adjacency rules
-                // first; legal() already rejects priorIds (recently shown).
-                relaxed = bestIn(clusterList, pos, 0, true, noExtraOpts);
-                if (!relaxed) {
-                    // Genuine last resort. Prefer an unseen candidate that
-                    // still clears the 50-position title-signature gap; only
-                    // when no such candidate exists allow a near-identical
-                    // title, and only then allow a recently shown video.
-                    const sigLegal = (c) => !lastSig.has(c.sig) || pos - lastSig.get(c.sig) - 1 >= MIX_SIG_GAP;
-                    const scan = (allowSigRepeat, allowPrior) => {
-                        let best = null, bestScore = -Infinity;
-                        cand.forEach(c => {
-                            if (used.has(c.i) || (c.id && windowIds.has(c.id))) return;
-                            if (!allowPrior && c.id && priorIds && priorIds.has(c.id)) return;
-                            if (!allowSigRepeat && !sigLegal(c)) return;
-                            const sc = itemScore(c);
-                            if (sc > bestScore) { bestScore = sc; best = c; }
-                        });
-                        return best;
-                    };
-                    relaxed = scan(false, false) || scan(true, false) || scan(true, true);
-                }
+                relaxed = bestIn(clusterList, pos, 0, true, noExtraOpts)
+                    || scanLastResort(pos, false, false)
+                    || scanLastResort(pos, true, false)
+                    || scanLastResort(pos, true, true);
             }
             if (relaxed) { step = s; break; }
         }
@@ -12785,54 +12579,9 @@ function composeHardSlate(cand, n, o) {
         place(relaxed, pos);
     }
 
-    // ── Legal batch ordering / shuffle pass (plan §4.4) ──
-    // Only active when temperature > 0 (live feed). Rejects any swap that
-    // introduces a new adjacency, cluster/channel/topic/sig, or stem violation
-    // relative to the initial trailing window and preceding batch slots.
     if (temperature > 0 && chosen.length > 1) {
-        const countViolations = (seq) => {
-            const lc = new Map(initCluster), lch = new Map(initChannel),
-                  lt = new Map(initTopic), lsg = new Map(initSig), lst = new Map(initStem);
-            let hard = 0, stemV = 0, minClGap = Infinity;
-            const tailWin = window.length ? window[window.length - 1] : null;
-            for (let i = 0; i < seq.length; i++) {
-                const c = seq[i];
-                const pos = basePos + i;
-                const p = i > 0 ? seq[i - 1] : tailWin;
-                if (p && (p.cluster === c.cluster || p.channel === c.channel ||
-                    p.topic === c.topic || p.sig === c.sig)) hard += 100;
-                if (lc.has(c.cluster)) {
-                    const g = pos - lc.get(c.cluster) - 1;
-                    if (g < minClGap) minClGap = g;
-                    if (g < minGap) hard += 1;
-                }
-                if (lch.has(c.channel) && pos - lch.get(c.channel) - 1 < minGap) hard += 1;
-                if (lt.has(c.topic) && pos - lt.get(c.topic) - 1 < minGap) hard += 1;
-                if (lsg.has(c.sig) && pos - lsg.get(c.sig) - 1 < MIX_SIG_GAP) hard += 10;
-                (c.stems || []).forEach(s => {
-                    if (lst.has(s) && pos - lst.get(s) - 1 < minGap) stemV += 1;
-                });
-                lc.set(c.cluster, pos); lch.set(c.channel, pos);
-                lt.set(c.topic, pos); lsg.set(c.sig, pos);
-                (c.stems || []).forEach(s => lst.set(s, pos));
-            }
-            return { hard, stemV, minClGap };
-        };
-        const baseV = countViolations(chosen);
-        const minGapFloor = Math.min(baseV.minClGap, 3);
-        for (let i = chosen.length - 1; i > 0; i--) {
-            const j = Math.floor(rng() * (i + 1));
-            if (i === j) continue;
-            [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
-            const nextV = countViolations(chosen);
-            if (nextV.hard > baseV.hard || nextV.stemV > baseV.stemV || nextV.minClGap < minGapFloor) {
-                [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
-            }
-        }
+        shuffleHardSlateLegally(chosen, winIdx, window, minGap, rng);
     }
-
-    // Carry the scheduler across batches: deficits decay per batch and the
-    // relaxation counters are the guardrail metric, both local-only.
     state.mixDeficits = deficits;
     state.mixRelaxations = mixState.relaxations;
     scheduleMixPersist();
@@ -13605,40 +13354,15 @@ async function fetchVideosForTopic(topic, opts) {
             clearTimeout(timeoutId);
             if (resp.ok) {
                 const htmlText = await resp.text();
-                const ytData = parseYtInitialDataFromScripts(htmlText);
-                
-                if (ytData) {
-                    const contents = ytData.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-                    for (const sec of contents) {
-                        const items = sec.itemSectionRenderer?.contents || [];
-                        for (const item of items) {
-                            if (item.videoRenderer) {
-                                const vr = item.videoRenderer;
-                                const videoId = vr.videoId;
-                                const title = vr.title?.runs?.[0]?.text || "";
-                                const channelName = vr.ownerText?.runs?.[0]?.text || "Unknown Channel";
-                                if (videoId && title) {
-                                    videos.push({
-                                        id: videoId,
-                                        title: title,
-                                        channelName: channelName,
-                                        // HTML-scrape fallback: the results page carries no
-                                        // stable UC… id worth trusting — name-only.
-                                        channelId: "",
-                                        published: parseYtAgeText(vr.publishedTimeText?.simpleText),
-                                        duration: parseYtDurationText(vr.lengthText?.simpleText),
-                                        viewCount: parseYtViewsText(vr.viewCountText?.simpleText),
-                                        isDiscover: true,
-                                        discoveryTopic: topic,
-                                        _form: "broad",
-                                        _fetchRank: videos.length
-                                    });
-                                    if (videos.length >= fetchCountPerRequest) break;
-                                }
-                            }
-                        }
-                        if (videos.length >= fetchCountPerRequest) break;
-                    }
+                const parsed = parseYouTubeSearchHtml(htmlText, {
+                    limit: fetchCountPerRequest,
+                    extractViewCount: true,
+                    discoveryTopic: topic,
+                    form: "broad",
+                    tagFetchRank: true
+                });
+                if (parsed) {
+                    videos.push(...parsed);
                     success = true;
                 }
             }
@@ -13664,10 +13388,7 @@ async function fetchVideosForTopic(topic, opts) {
  * channel's uploads, not answers to the topic query, so the search-result
  * relevance gate does not apply to them.
  */
-function gateAndRankDiscoveryVideos(videos, topic, policy, opts) {
-    // Option B instrumentation: liked-channel supply rows that belong to a
-    // finance-trusted channel are retagged so the ledger separates the arm.
-    // No gate reads _form; the map is built once, not per candidate.
+function createDiscoveryGateContext(videos, topic, policy, opts) {
     const trustMap = buildChannelFinanceTrust();
     (videos || []).forEach(v => {
         if (v && v._form === "liked-channel" && financeTrustForChannel(v.channelId, v.channelName, trustMap) > 0) {
@@ -13675,42 +13396,14 @@ function gateAndRankDiscoveryVideos(videos, topic, policy, opts) {
         }
     });
     const spamLikedChannels = new Set(getLikedChannelAffinity().keys());
-    const spamDropped = {};
-    const gateLog = {};
-    // Phase B2: per-channel quality gates beside isSpamShapedVideo. The
-    // liked-channel exemption is absolute — a channel the user liked is
-    // never dropped for channel history, same rule as the low-views floor.
-    const channelQuality = buildChannelQuality();
-    const channelPoolStats = buildChannelPoolStats();
-    // Gossip-channel gate: one profile per channel in this batch (extended by
-    // the cached history), one verdict per channel, seeds built once.
     const channelProfiles = buildChannelProfiles(videos);
     rememberChannelProfiles(channelProfiles);
     const gossipMusicTopic = isMusicDiscoveryTopic(topic);
     const gossipMusicArtists = new Set((getMusicSeeds().artists || []).map(compactArtistName).filter(Boolean));
-    const gossipVerdicts = new Map();
-    // Search-result relevance: a search row whose title shares no subject
-    // token with the query that fetched it is not about the topic it would be
-    // labelled with. Skipped for liked-channel supply, music topics (titles
-    // name artists/tracks, not the genre), topics under 2 subject tokens and
-    // titles under 2 tokens (too little text to judge).
     let topicSubject = subjectTokens(topic || "");
     if (!topicSubject.length) topicSubject = clusterTokens(topic || "");
     const topicSubjectSet = new Set(topicSubject);
     const relevanceGate = !(opts && opts.likedChannelSupply) && !gossipMusicTopic && topicSubjectSet.size >= 2;
-    let topicMismatchDropped = 0;
-    const isTopicMismatch = (v, likedExempt) => {
-        if (!relevanceGate || likedExempt) return false;
-        // A semantic verdict outranks the token test. NOVELTY/OFF_TOPIC rows
-        // are rejected below under their own reason, so any verdict skips it.
-        if (v._classification) return false;
-        const titleTokens = clusterTokens(v.title || "");
-        if (titleTokens.length < 2) return false;
-        return !titleTokens.some(t => topicSubjectSet.has(t));
-    };
-    // Ledger rows for every candidate this pipeline evaluates. Built here, not
-    // in recordFeedShown: the rejected half of the supply is the whole point
-    // (the pump gate's yield), and it never reaches the shown ledger.
     const rowByVideo = new Map();
     const rowFor = (v) => {
         let row = rowByVideo.get(v);
@@ -13723,8 +13416,6 @@ function gateAndRankDiscoveryVideos(videos, topic, policy, opts) {
     const rejectCandidate = (v, reason, verdict) => {
         const row = rowFor(v);
         row.rejected = reason;
-        // The pump gate's pattern string only counts when it CAUSED the
-        // rejection; a liked channel is exempt and is not a scam rejection.
         if (reason === "finance-scam") row.scam_pattern = reason;
         if (reason.startsWith("channel-gossip")) {
             row.channel_gate = reason;
@@ -13732,156 +13423,142 @@ function gateAndRankDiscoveryVideos(videos, topic, policy, opts) {
             row.channel_evidence = (verdict && verdict.evidence) || null;
         }
     };
-    const kept = videos.filter(v => {
-        // Hard spam-shape gate first — cheaper than scoring, far cheaper
-        // than the classifier call the survivors get.
-        const spamReason = isSpamShapedVideo(v, spamLikedChannels);
-        if (spamReason) {
-            spamDropped[spamReason] = (spamDropped[spamReason] || 0) + 1;
-            rejectCandidate(v, spamReason);
+    return {
+        topic,
+        policy,
+        spamLikedChannels,
+        spamDropped: {},
+        gateLog: {},
+        channelQuality: buildChannelQuality(),
+        channelPoolStats: buildChannelPoolStats(),
+        channelProfiles,
+        gossipMusicTopic,
+        gossipMusicArtists,
+        gossipVerdicts: new Map(),
+        topicSubjectSet,
+        relevanceGate,
+        topicMismatchDropped: 0,
+        rowByVideo,
+        rowFor,
+        rejectCandidate
+    };
+}
+
+function checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedChannel) {
+    if (cq && !likedExempt) {
+        if (cq.dislikes >= 2) { ctx.spamDropped["channel-dislikes"] = (ctx.spamDropped["channel-dislikes"] || 0) + 1; ctx.rejectCandidate(v, "channel-dislikes"); return false; }
+        if (cq.impressions >= 8 && cq.plays === 0) { ctx.spamDropped["channel-unengaged"] = (ctx.spamDropped["channel-unengaged"] || 0) + 1; ctx.rejectCandidate(v, "channel-unengaged"); return false; }
+    }
+    const profile = ctx.channelProfiles[channelProfileKey(v)];
+    if (!profile || likedExempt || blockedChannel) return true;
+    let verdict = ctx.gossipVerdicts.get(profile);
+    if (!verdict) {
+        verdict = shouldDropGossipChannel(profile, ctx.topic, { likedExempt, musicTopic: ctx.gossipMusicTopic, musicArtists: ctx.gossipMusicArtists });
+        ctx.gossipVerdicts.set(profile, verdict);
+    }
+    const gossipScope = ctx.gossipMusicTopic || verdict.evidence.brandHit === 1;
+    if (verdict.drop && gossipScope) {
+        ctx.spamDropped["channel-gossip"] = (ctx.spamDropped["channel-gossip"] || 0) + 1;
+        ctx.rejectCandidate(v, "channel-gossip", verdict);
+        return false;
+    }
+    if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) {
+        ctx.spamDropped["channel-gossip-similar"] = (ctx.spamDropped["channel-gossip-similar"] || 0) + 1;
+        ctx.rejectCandidate(v, "channel-gossip-similar", verdict);
+        return false;
+    }
+    return true;
+}
+
+function checkDiscoveryContentGates(v, ctx, likedExempt, blockedChannel) {
+    const titleLower = (v.title || "").toLowerCase();
+    const isExcludedFacet = ctx.policy.excludeFacets && ctx.policy.excludeFacets.some(f => titleLower.includes(f.toLowerCase()));
+    const rejectedFacetHit = isRejectedByFacet(v.title || "") || isRejectedByFacet(ctx.topic);
+    const isHardNovelty = WG_NOVELTY_RE.test(v.title || "") && !/\b(lego|minecraft|roblox|toy|brick)\b/i.test(ctx.topic);
+    if (isExcludedFacet || rejectedFacetHit || isHardNovelty) {
+        v._classification = "NOVELTY";
+        v._classificationReason = rejectedFacetHit ? `rejected facet (${rejectedFacetHit})` : (isExcludedFacet ? "excluded facet match" : "novelty pattern match");
+    }
+    if (blockedChannel) { ctx.rejectCandidate(v, "blocked-channel"); return false; }
+    if (state.watchedHistory && state.watchedHistory[v.id]) { ctx.rejectCandidate(v, "watched"); return false; }
+    if (state.videoRatings && state.videoRatings[v.id] < 0) { ctx.rejectCandidate(v, "disliked"); return false; }
+    if (rejectedFacetHit) { ctx.rejectCandidate(v, "rejected-facet"); return false; }
+    if (v.score <= -10) { ctx.rejectCandidate(v, "low-score"); return false; }
+    if (ctx.relevanceGate && !likedExempt && !v._classification) {
+        const titleTokens = clusterTokens(v.title || "");
+        if (titleTokens.length >= 2 && !titleTokens.some(t => ctx.topicSubjectSet.has(t))) {
+            ctx.topicMismatchDropped += 1;
+            ctx.rejectCandidate(v, "topic-mismatch");
             return false;
         }
-
-        const chanName = (v.channelName || "").toLowerCase();
-        const likedExempt = spamLikedChannels.has(chanName);
-        const cq = (v.channelId && channelQuality.get(v.channelId)) ||
-            (chanName && channelQuality.get(chanName)) || null;
-        if (cq && !likedExempt) {
-            if (cq.dislikes >= 2) {
-                spamDropped["channel-dislikes"] = (spamDropped["channel-dislikes"] || 0) + 1;
-                rejectCandidate(v, "channel-dislikes");
-                return false;
-            }
-            if (cq.impressions >= 8 && cq.plays === 0) {
-                spamDropped["channel-unengaged"] = (spamDropped["channel-unengaged"] || 0) + 1;
-                rejectCandidate(v, "channel-unengaged");
-                return false;
-            }
-        }
-
-        // Gossip-channel gate. A liked channel is never dropped; a blocked
-        // one is left to the blocked-channel rejection below so the ledger
-        // keeps that reason.
-        const profile = channelProfiles[channelProfileKey(v)];
-        if (profile && !likedExempt && !isChannelBlocked(v.channelId, v.channelName)) {
-            let verdict = gossipVerdicts.get(profile);
-            if (!verdict) {
-                verdict = shouldDropGossipChannel(profile, topic, {
-                    likedExempt, musicTopic: gossipMusicTopic, musicArtists: gossipMusicArtists
-                });
-                gossipVerdicts.set(profile, verdict);
-            }
-            // Outside music topics only an explicit gossip brand may drop:
-            // generic "podcast"/"news"/"interview" shapes must not kill a
-            // legitimate hobby channel.
-            const gossipScope = gossipMusicTopic || verdict.evidence.brandHit === 1;
-            if (verdict.drop && gossipScope) {
-                spamDropped["channel-gossip"] = (spamDropped["channel-gossip"] || 0) + 1;
-                rejectCandidate(v, "channel-gossip", verdict);
-                return false;
-            }
-            // Learned signatures stay inside the gossip scope: a block/dislike
-            // teaches a format, and applying it to an unrelated non-gossip
-            // channel outside music topics risks false drops.
-            if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) {
-                spamDropped["channel-gossip-similar"] = (spamDropped["channel-gossip-similar"] || 0) + 1;
-                rejectCandidate(v, "channel-gossip-similar", verdict);
-                return false;
-            }
-        }
-
-        const evaluation = getScoreAndMatches(v);
-        v.score = evaluation.score;
-        v.matchedTopics = evaluation.matches;
-
-        // Demote (never drop): a channel with >=3 pool videos ALL above 5M
-        // views and zero likes/plays is high-view spam — viral slop that is
-        // shown constantly and never chosen. No quality record at all means
-        // zero evidence too; a liked channel always has likes > 0 there.
-        if (!likedExempt) {
-            const likes = cq ? cq.likes : 0;
-            const plays = cq ? cq.plays : 0;
-            if (likes === 0 && plays === 0) {
-                const stats = (v.channelId && channelPoolStats[v.channelId]) ||
-                    (chanName && channelPoolStats[chanName]) || null;
-                if (stats && stats.count >= 3 && stats.allHighView) {
-                    v.score -= 2.5;
-                    gateLog["channel-highview-demote"] = (gateLog["channel-highview-demote"] || 0) + 1;
-                }
-            }
-        }
-
-        const isBlockedChannel = isChannelBlocked(v.channelId, v.channelName);
-
-        // Never resurface videos already watched (incl. synced from YouTube) or disliked
-        const isWatched = state.watchedHistory && state.watchedHistory[v.id];
-        const isDisliked = state.videoRatings && state.videoRatings[v.id] < 0;
-
-        // Deterministic hard exclusion: if title matches topic's excludeFacets, rejectedFacets, or novelty pattern
-        const titleLower = (v.title || "").toLowerCase();
-        const isExcludedFacet = policy.excludeFacets && policy.excludeFacets.some(f => titleLower.includes(f.toLowerCase()));
-        const rejectedFacetHit = isRejectedByFacet(v.title || "") || isRejectedByFacet(topic);
-        const isHardNovelty = WG_NOVELTY_RE.test(v.title || "") && !/\b(lego|minecraft|roblox|toy|brick)\b/i.test(topic);
-
-        if (isExcludedFacet || rejectedFacetHit || isHardNovelty) {
-            v._classification = "NOVELTY";
-            v._classificationReason = rejectedFacetHit ? `rejected facet (${rejectedFacetHit})` : (isExcludedFacet ? "excluded facet match" : "novelty pattern match");
-        }
-
-        if (isBlockedChannel) { rejectCandidate(v, "blocked-channel"); return false; }
-        if (isWatched) { rejectCandidate(v, "watched"); return false; }
-        if (isDisliked) { rejectCandidate(v, "disliked"); return false; }
-        if (rejectedFacetHit) { rejectCandidate(v, "rejected-facet"); return false; }
-        if (v.score <= -10) { rejectCandidate(v, "low-score"); return false; }
-        if (isTopicMismatch(v, likedExempt)) {
-            topicMismatchDropped += 1;
-            rejectCandidate(v, "topic-mismatch");
-            return false;
-        }
-        return true;
-    });
-
-    if (Object.keys(spamDropped).length) {
-        debug(`[Discovery] "${topic}": dropped spam-shaped ${JSON.stringify(spamDropped)}`);
     }
-    if (topicMismatchDropped) {
-        debug(`[Discovery] "${topic}": dropped ${topicMismatchDropped} topic-mismatch result(s)`);
-    }
-    if (Object.keys(gateLog).length) {
-        debug(`[Discovery] "${topic}": channel gates ${JSON.stringify(gateLog)}`);
-    }
+    return true;
+}
 
-    // The classifier is a ~10 s Jetson call per topic (measured 10.2 s for
-    // 30 candidates on 2026-09-06) and it sat on the critical path of every
-    // render: nothing appeared until the scraper AND the model had both
-    // answered. Candidates now ship on the heuristic rank; the verdicts
-    // land in the background and evict NOVELTY/OFF_TOPIC from the pool
-    // when they arrive (composeSlate re-ranks from `_classification` at
-    // every draw, so a late verdict still orders later slates).
-    scheduleLateClassification(topic, kept.slice(0, 30));
+function evaluateDiscoveryVideoGate(v, ctx) {
+    const spamReason = isSpamShapedVideo(v, ctx.spamLikedChannels);
+    if (spamReason) {
+        ctx.spamDropped[spamReason] = (ctx.spamDropped[spamReason] || 0) + 1;
+        ctx.rejectCandidate(v, spamReason);
+        return false;
+    }
+    const chanName = (v.channelName || "").toLowerCase();
+    const likedExempt = ctx.spamLikedChannels.has(chanName);
+    const cq = (v.channelId && ctx.channelQuality.get(v.channelId)) || (chanName && ctx.channelQuality.get(chanName)) || null;
+    const blockedChannel = isChannelBlocked(v.channelId, v.channelName);
+    if (!checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedChannel)) return false;
 
-    // Rank best-first so the downstream per-topic keep takes the top
-    // candidates instead of whatever arrived first.
-    const likedChannels = new Set(getLikedChannelAffinity().keys());
+    const evaluation = getScoreAndMatches(v);
+    v.score = evaluation.score;
+    v.matchedTopics = evaluation.matches;
+    if (!likedExempt && (!cq || (cq.likes === 0 && cq.plays === 0))) {
+        const stats = (v.channelId && ctx.channelPoolStats[v.channelId]) || (chanName && ctx.channelPoolStats[chanName]) || null;
+        if (stats && stats.count >= 3 && stats.allHighView) {
+            v.score -= 2.5;
+            ctx.gateLog["channel-highview-demote"] = (ctx.gateLog["channel-highview-demote"] || 0) + 1;
+        }
+    }
+    return checkDiscoveryContentGates(v, ctx, likedExempt, blockedChannel);
+}
+
+function rankAndSortDiscoverySurvivors(kept, ctx) {
+    scheduleLateClassification(ctx.topic, kept.slice(0, 30));
+
+    const likedChannels = ctx.spamLikedChannels;
     kept.forEach(v => {
-        const r = rankScoreFor(v, { topic, topicPolicy: policy, likedChannels, legacyScore: v.score });
+        const r = rankScoreFor(v, { topic: ctx.topic, topicPolicy: ctx.policy, likedChannels, legacyScore: v.score });
         v._rankScore = r.rankScore;
         v._rankBreakdown = r.breakdown;
     });
 
-    // Filter out outright NOVELTY and OFF_TOPIC candidates before feed cap
     const filteredKept = kept.filter(v => {
-        if (v._classification === "NOVELTY") { rejectCandidate(v, "novelty"); return false; }
-        if (v._classification === "OFF_TOPIC") { rejectCandidate(v, "off-topic"); return false; }
-        if (v._rankScore <= -5) { rejectCandidate(v, "low-rank"); return false; }
+        if (v._classification === "NOVELTY") { ctx.rejectCandidate(v, "novelty"); return false; }
+        if (v._classification === "OFF_TOPIC") { ctx.rejectCandidate(v, "off-topic"); return false; }
+        if (v._rankScore <= -5) { ctx.rejectCandidate(v, "low-rank"); return false; }
         return true;
     });
 
-    filteredKept.forEach(v => { rowFor(v).accepted = true; });
-    recordFeedCandidates(Array.from(rowByVideo.values()));
-
+    filteredKept.forEach(v => { ctx.rowFor(v).accepted = true; });
+    recordFeedCandidates(Array.from(ctx.rowByVideo.values()));
     filteredKept.sort((a, b) => b._rankScore - a._rankScore);
     return filteredKept;
+}
+
+function gateAndRankDiscoveryVideos(videos, topic, policy, opts) {
+    const ctx = createDiscoveryGateContext(videos, topic, policy, opts);
+    const kept = videos.filter(v => evaluateDiscoveryVideoGate(v, ctx));
+
+    if (Object.keys(ctx.spamDropped).length) {
+        debug(`[Discovery] "${topic}": dropped spam-shaped ${JSON.stringify(ctx.spamDropped)}`);
+    }
+    if (ctx.topicMismatchDropped) {
+        debug(`[Discovery] "${topic}": dropped ${ctx.topicMismatchDropped} topic-mismatch result(s)`);
+    }
+    if (Object.keys(ctx.gateLog).length) {
+        debug(`[Discovery] "${topic}": channel gates ${JSON.stringify(ctx.gateLog)}`);
+    }
+
+    return rankAndSortDiscoverySurvivors(kept, ctx);
 }
 
 /**
@@ -14320,6 +13997,7 @@ function startGroundingInterval() {
     _groundingInterval = setInterval(() => {
         if (!state.settings.groundingEnabled) return;
         if (_groundingInProgress) return;
+        if (isWatchModePlaying()) return;
         if (!(state.smartFeedTopicsQueue || []).length) return;
         sweepGroundingVerdicts();   // expiry must not wait for a page load
         groundNextQueuedTopics();
@@ -14533,8 +14211,16 @@ let _emptyFallbackAt = 0;
 // a retry is already pending — re-arming would push a pending retry back.
 function armSmartFeedPreloadRetry() {
     if (state.smartFeedPreloadLoading || smartFeedPreloadTimeout) return;
+    if (isWatchModePlaying()) {
+        _deferredPreloadPending = true;
+        return;
+    }
     smartFeedPreloadTimeout = setTimeout(() => {
         smartFeedPreloadTimeout = null;
+        if (isWatchModePlaying()) {
+            _deferredPreloadPending = true;
+            return;
+        }
         fillSmartFeedPreloadBuffer();
     }, SMART_FEED_PRELOAD_COOLDOWN_MS);
 }
@@ -14726,25 +14412,102 @@ function _preloadTopicOnce(topic, fast) {
     return promise;
 }
 
+function selectPreloadRoundTopics(queue, parallelCount, mixerOn) {
+    if (!mixerOn) return queue.slice(0, parallelCount);
+    const topicsToFetch = [];
+    const clusterImpressions = new Map();
+    Object.keys(state.topicSignals || {}).forEach(k => {
+        const rec = state.topicSignals[k];
+        if (!rec || !rec.c) return;
+        let imp = 0;
+        Object.values(rec.c).forEach(per => { imp += (per && per.imp) || 0; });
+        if (!imp) return;
+        const cl = topicClusterOf(k);
+        clusterImpressions.set(cl, (clusterImpressions.get(cl) || 0) + imp);
+    });
+    const zeroImpression = t => !(clusterImpressions.get(topicClusterOf(t)) > 0);
+    const recentWin = buildMixWindow(Date.now()).slice(-MIX_MIN_GAP);
+    const recentBlockedClusters = new Set(recentWin.map(r => r.cluster));
+    const recentBlockedStems = new Set();
+    recentWin.forEach(r => (r.stems || []).forEach(s => recentBlockedStems.add(s)));
+    const pooledClusters = new Set((state.smartFeedSuggestionPool || []).map(v =>
+        topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))));
+    const roundClusters = {};
+    const roundStems = new Set();
+    const takeRoundTopic = (t, maxPerCluster, avoidPooledAndBlocked, avoidStems) => {
+        if (!t || topicsToFetch.includes(t)) return false;
+        const cl = topicClusterOf(t);
+        if ((roundClusters[cl] || 0) >= maxPerCluster) return false;
+        if (avoidPooledAndBlocked && (pooledClusters.has(cl) || recentBlockedClusters.has(cl))) return false;
+        const stems = topicDistinctiveStems(t);
+        if (avoidStems && stems.some(s => roundStems.has(s) || recentBlockedStems.has(s))) return false;
+        roundClusters[cl] = (roundClusters[cl] || 0) + 1;
+        stems.forEach(s => roundStems.add(s));
+        topicsToFetch.push(t);
+        return true;
+    };
+    const zeroSeat = queue.find(t => zeroImpression(t) &&
+        !pooledClusters.has(topicClusterOf(t)) && !recentBlockedClusters.has(topicClusterOf(t)))
+        || queue.find(zeroImpression);
+    if (zeroSeat) takeRoundTopic(zeroSeat, 1, false, false);
+    const passes = [
+        [1, true, true],
+        [1, true, false],
+        [1, false, false],
+        [2, false, false]
+    ];
+    for (const [maxPerCl, avoidPB, avoidSt] of passes) {
+        if (topicsToFetch.length >= parallelCount) break;
+        for (const t of queue) {
+            if (topicsToFetch.length >= parallelCount) break;
+            takeRoundTopic(t, maxPerCl, avoidPB, avoidSt);
+        }
+    }
+    return topicsToFetch;
+}
+
+function absorbPreloadTopicResult({ topic, videos, crawledAt }, roundCtx) {
+    if (videos.length === 0) {
+        console.warn(`[Smart Feed Preload] No videos found for topic "${topic}".`);
+        return 0;
+    }
+    const cluster = topicClusterOf(topic);
+    videos.forEach(v => {
+        v._topic = topic;
+        v._cluster = cluster;
+        v.crawledAt = crawledAt || roundCtx.timestamp;
+    });
+    const keptBefore = roundCtx.keptPerTopic.get(topic) || 0;
+    const room = POOL_KEEP_PER_TOPIC - keptBefore;
+    const fresh = room > 0 ? videos.filter(v => !roundCtx.knownIds.has(v.id)) : [];
+    const limitedVideos = fresh.length ? composeSlate(fresh, room, {
+        ...roundCtx.slateCtx, caps: { channel: 2, topic: Infinity }, exploreSlots: 0
+    }).slate : [];
+    limitedVideos.forEach(v => roundCtx.knownIds.add(v.id));
+    state.smartFeedSuggestionPool.push(...limitedVideos);
+    roundCtx.totalAdded += limitedVideos.length;
+    roundCtx.keptPerTopic.set(topic, keptBefore + limitedVideos.length);
+    if (limitedVideos.length) {
+        if (!keptBefore) roundCtx.topicsWithVideos += 1;
+        if (roundCtx.mixerOn && !roundCtx.blockedAtRoundStart.has(cluster) && !roundCtx.pooledAtRoundStart.has(cluster)) {
+            roundCtx.roundAddedUnblocked = true;
+            roundCtx.pooledAtRoundStart.add(cluster);
+        }
+    }
+    return limitedVideos.length;
+}
+
 async function fillSmartFeedPreloadBuffer() {
     if (state.smartFeedPreloadLoading) {
         return currentPreloadPromise || Promise.resolve();
     }
-    // Pause background Discovery preloading while the user is browsing the
-    // Music Feed so Music Feed queries get 100% of scraper capacity.
     if (state.currentView === "music-feed" || state.musicFeedLoading) {
         return Promise.resolve();
     }
-    
-    // Do not pre-load if there are no positive topics added yet
     if (state.topics.filter(t => t.weight > 0).length === 0) {
         return Promise.resolve();
     }
-    
-    // Keep a compact 200-suggestion reservoir (~50 distinct topics at 4/topic)
-    // so newly mined topics and freshly fetched candidates reach the screen
-    // quickly with wide cluster breadth. If full with too few unblocked
-    // clusters, trim over-represented topics to reopen headroom instead of deadlocking.
+
     const targetPreloadCount = 200;
     const mixerOn = topicMixerOn();
     const unblockedBefore = mixerOn ? unblockedClusterCount(state.smartFeedSuggestionPool) : 0;
@@ -14760,63 +14523,28 @@ async function fillSmartFeedPreloadBuffer() {
             return Promise.resolve();
         }
     }
-    
-    // Clear any pending timeout to prevent duplicate schedules
+
     if (smartFeedPreloadTimeout) {
         clearTimeout(smartFeedPreloadTimeout);
         smartFeedPreloadTimeout = null;
     }
-    
-    // Check if we need to brainstorm more topics using LLM
-    const totalUpcoming = state.smartFeedTopicsQueue.length;
 
-    // DELIBERATELY NO BRAINSTORM HERE.
-    //
-    // This function re-invokes itself every 1.5s while the video pool is under
-    // 1000, and this gate used to ask for 100 fresh topics every 15s — roughly
-    // 400 topics/min produced against ~40/min consumed, at 8 LLM calls a pop.
-    // That single line was the bulk of the "it spawns topics while I browse"
-    // problem. The preloader now only fetches VIDEOS for topics that already
-    // earned their place; growing the pool is the queue flush's job alone.
-    if (totalUpcoming === 0 && !state.brainstormLoading) {
+    if (state.smartFeedTopicsQueue.length === 0 && !state.brainstormLoading) {
         notifyTopicQueueEmpty();
     }
-    
     if (state.smartFeedTopicsQueue.length === 0) {
         debug("[Smart Feed] Queue is empty! Repopulating from positive topics...");
-        // Same burn filter initSmartFeed applies — without it, a mid-session
-        // burn's reworded siblings walked straight back into the queue here.
         state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
     }
-    
-    // If pool is empty, low, or narrow in unblocked distinct clusters, fetch
-    // multiple topics in parallel for speed and topic breadth.
+
     const isPoolLow = state.smartFeedSuggestionPool.length < 24;
     const isPoolEmpty = state.smartFeedSuggestionPool.length === 0;
     const needsBreadth = mixerOn && unblockedBefore < MIX_TARGET_READY_CLUSTERS;
-    // Cold start is the latency-critical path: fan out so the first batch
-    // renders after ONE queue round-trip instead of several sequential rounds,
-    // but cap it at COLD_START_TOPIC_FAN and fetch each in fast mode (3 topics
-    // × 1 broad form = 3 requests, one wave on the scraper's 3-wide gate).
-    // SMART_FEED_BATCH_SIZE stays the row/cluster readiness target, not a
-    // request-concurrency budget. Later rounds fetch the full 4 forms — and
-    // so does any empty-pool round after the first fast fan of this feed, so
-    // a fan whose broad forms land nothing usable is not retried broad-only.
     const parallelCount = isPoolEmpty
         ? COLD_START_TOPIC_FAN
         : (needsBreadth ? SMART_FEED_BATCH_SIZE : (isPoolLow ? 2 : 1));
     const fastFan = isPoolEmpty && !_coldFastFanAttempted;
 
-    // Phase B4/B5: while the reservoir is low, opportunistically (a) top it
-    // up with uploads from the top liked channels and (b) enrich subscriber/
-    // verified stats for the most-shown pool channels. Both are guarded by
-    // their own in-flight flag + cache TTL, so the 1.5 s refill cadence
-    // cannot turn them into a hammer; neither blocks this fill. Started only
-    // after this round's topic fetches hold their scraper slots (the cold
-    // fan: once it has landed) — priority 2 orders the wait queue, but on an
-    // idle gate whoever asks first takes the slot. The cold fan's deferred
-    // start rechecks the Music Feed pause: a user who switched views while
-    // the fan was in flight leaves it to the next Discovery refill.
     const startPoolSideSupply = () => {
         if (!(isPoolLow || isPoolEmpty)) return;
         if (state.currentView === "music-feed" || state.musicFeedLoading) return;
@@ -14828,192 +14556,70 @@ async function fillSmartFeedPreloadBuffer() {
         }
     };
 
-    // Round selection (§4.5, tightened for gap-15):
-    // Pass 1: <= 1 topic per cluster, preferring clusters not already pooled or
-    // blocked by the trailing MIX_MIN_GAP window, and avoiding shared
-    // distinctive stems inside the same round (zero-impression seat first).
-    // Pass 2: relax stem / in-pool / blocked checks while keeping <= 1/cluster.
-    // Pass 3: short-catalog fallback allowing up to <= 2 per cluster.
-    // The cold fan walks queued topics whose stored fast answer still has rows
-    // after hydration first (stable; every pass rule still applies) so those
-    // rows can paint now.
     const fanStored = fastFan
         ? hydrateFastFanQueue(readFastFanCache(Date.now()), state.smartFeedTopicsQueue)
         : null;
     const queue = storedTopicsFirst(state.smartFeedTopicsQueue, fanStored);
-    const topicsToFetch = [];
     try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
-    if (mixerOn) {
-        const clusterImpressions = new Map();
-        Object.keys(state.topicSignals || {}).forEach(k => {
-            const rec = state.topicSignals[k];
-            if (!rec || !rec.c) return;
-            let imp = 0;
-            Object.values(rec.c).forEach(per => { imp += (per && per.imp) || 0; });
-            if (!imp) return;
-            const cl = topicClusterOf(k);
-            clusterImpressions.set(cl, (clusterImpressions.get(cl) || 0) + imp);
-        });
-        const zeroImpression = t => !(clusterImpressions.get(topicClusterOf(t)) > 0);
-        const recentWin = buildMixWindow(Date.now()).slice(-MIX_MIN_GAP);
-        const recentBlockedClusters = new Set(recentWin.map(r => r.cluster));
-        const recentBlockedStems = new Set();
-        recentWin.forEach(r => (r.stems || []).forEach(s => recentBlockedStems.add(s)));
-        const pooledClusters = new Set((state.smartFeedSuggestionPool || []).map(v =>
-            topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))));
-        const roundClusters = {};
-        const roundStems = new Set();
-        const takeRoundTopic = (t, maxPerCluster, avoidPooledAndBlocked, avoidStems) => {
-            if (!t || topicsToFetch.includes(t)) return false;
-            const cl = topicClusterOf(t);
-            if ((roundClusters[cl] || 0) >= maxPerCluster) return false;
-            if (avoidPooledAndBlocked && (pooledClusters.has(cl) || recentBlockedClusters.has(cl))) return false;
-            const stems = topicDistinctiveStems(t);
-            if (avoidStems && stems.some(s => roundStems.has(s) || recentBlockedStems.has(s))) return false;
-            roundClusters[cl] = (roundClusters[cl] || 0) + 1;
-            stems.forEach(s => roundStems.add(s));
-            topicsToFetch.push(t);
-            return true;
-        };
-        const zeroSeat = queue.find(t => zeroImpression(t) &&
-            !pooledClusters.has(topicClusterOf(t)) && !recentBlockedClusters.has(topicClusterOf(t)))
-            || queue.find(zeroImpression);
-        if (zeroSeat) takeRoundTopic(zeroSeat, 1, false, false);
-        const passes = [
-            [1, true, true],
-            [1, true, false],
-            [1, false, false],
-            [2, false, false]
-        ];
-        for (const [maxPerCl, avoidPB, avoidSt] of passes) {
-            if (topicsToFetch.length >= parallelCount) break;
-            for (const t of queue) {
-                if (topicsToFetch.length >= parallelCount) break;
-                takeRoundTopic(t, maxPerCl, avoidPB, avoidSt);
-            }
-        }
-    } else {
-        topicsToFetch.push(...queue.slice(0, parallelCount));
-    }
+    const topicsToFetch = selectPreloadRoundTopics(queue, parallelCount, mixerOn);
     if (topicsToFetch.length === 0) {
         startPoolSideSupply();
         return Promise.resolve();
     }
-    // Flag off: the fetched topics are the queue head, so slice() is the old
-    // shift() and keeps duplicate copies. Mixer on: remove every matching
-    // entry because takeRoundTopic may have pulled from anywhere in the queue.
     state.smartFeedTopicsQueue = mixerOn
         ? queue.filter(t => !topicsToFetch.includes(t))
         : queue.slice(topicsToFetch.length);
-    
+
     state.smartFeedPreloadLoading = true;
     if (fastFan) _coldFastFanAttempted = true;
     state.smartFeedUsedTopics.push(...topicsToFetch);
 
-    // NO scheduleGrounding here. This loop re-enters every ~1.5s while the
-    // video pool is under 1000, and scheduleGrounding is a DEBOUNCE — each
-    // pass cancelled the previous 5s timer, so grounding only ever fired when
-    // a fetch round happened to take longer than ~3.5s. The gate now runs on
-    // its own interval (startGroundingInterval), immune to this loop's pace.
-    
-    if (isPoolEmpty) {
-        debug(`[Smart Feed Preload] Cold start — parallel fetching ${topicsToFetch.length} topics: ${topicsToFetch.join(', ')}`);
-    } else {
-        debug(`[Smart Feed Preload] Pre-fetching discovery videos for ${topicsToFetch.length} topics: ${topicsToFetch.join(', ')}`);
-    }
-    
+    debug(isPoolEmpty
+        ? `[Smart Feed Preload] Cold start — parallel fetching ${topicsToFetch.length} topics: ${topicsToFetch.join(', ')}`
+        : `[Smart Feed Preload] Pre-fetching discovery videos for ${topicsToFetch.length} topics: ${topicsToFetch.join(', ')}`);
+
     currentPreloadPromise = (async () => {
         try {
             const timestamp = Date.now();
-            let totalAdded = 0;
-            let topicsWithVideos = 0;
-            // Rows kept per topic this round: a stored answer and its refresh
-            // share the topic's POOL_KEEP_PER_TOPIC budget.
-            const keptPerTopic = new Map();
-            let roundAddedUnblocked = false;
-            const blockedAtRoundStart = mixerOn
-                ? new Set(buildMixWindow(timestamp).slice(-MIX_MIN_GAP).map(r => r.cluster))
-                : new Set();
-            const pooledAtRoundStart = mixerOn
-                ? new Set((state.smartFeedSuggestionPool || []).map(v =>
-                    topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))))
-                : new Set();
-            const slateCtx = { now: timestamp, targetEra: deriveEraPrior(undefined, timestamp) };
-
-            // Dedupe against everything already in the pool or rendered in the feed
             const knownIds = new Set(state.smartFeedSuggestionPool.map(v => v.id));
             (state.smartFeedVideos || []).forEach(v => knownIds.add(v.id));
-
-            // Absorb each topic AS IT LANDS. The old Promise.all held every
-            // topic's videos until the slowest topic answered, so a cold start
-            // painted nothing for the full round trip; now the first topic
-            // back is the first chunk on screen and the rest fill the pool.
-            // `crawledAt`: a stored answer keeps its fetch time for pool expiry.
-            const absorb = ({ topic, videos, crawledAt }) => {
-                if (videos.length > 0) {
-                    const cluster = topicClusterOf(topic);
-                    videos.forEach(v => {
-                        v._topic = topic;
-                        v._cluster = cluster;
-                        v.crawledAt = crawledAt || timestamp;
-                    });
-
-                    // Keep at most POOL_KEEP_PER_TOPIC (4) per topic — selected
-                    // as a small era-calibrated, channel-capped slate so the
-                    // 200-video reservoir holds ~50 distinct topics instead of 25.
-                    const keptBefore = keptPerTopic.get(topic) || 0;
-                    const room = POOL_KEEP_PER_TOPIC - keptBefore;
-                    const fresh = room > 0 ? videos.filter(v => !knownIds.has(v.id)) : [];
-                    const limitedVideos = fresh.length ? composeSlate(fresh, room, {
-                        ...slateCtx, caps: { channel: 2, topic: Infinity }, exploreSlots: 0
-                    }).slate : [];
-                    limitedVideos.forEach(v => knownIds.add(v.id));
-                    state.smartFeedSuggestionPool.push(...limitedVideos);
-                    totalAdded += limitedVideos.length;
-                    keptPerTopic.set(topic, keptBefore + limitedVideos.length);
-                    if (limitedVideos.length) {
-                        if (!keptBefore) topicsWithVideos += 1;
-                        if (mixerOn && !blockedAtRoundStart.has(cluster) && !pooledAtRoundStart.has(cluster)) {
-                            roundAddedUnblocked = true;
-                            pooledAtRoundStart.add(cluster);
-                        }
+            const roundCtx = {
+                timestamp,
+                mixerOn,
+                totalAdded: 0,
+                topicsWithVideos: 0,
+                keptPerTopic: new Map(),
+                roundAddedUnblocked: false,
+                blockedAtRoundStart: mixerOn
+                    ? new Set(buildMixWindow(timestamp).slice(-MIX_MIN_GAP).map(r => r.cluster))
+                    : new Set(),
+                pooledAtRoundStart: mixerOn
+                    ? new Set((state.smartFeedSuggestionPool || []).map(v =>
+                        topicClusterOf(normalizeTopic(v && (v._topic || v.discoveryTopic || "")))))
+                    : new Set(),
+                slateCtx: { now: timestamp, targetEra: deriveEraPrior(undefined, timestamp) },
+                knownIds
+            };
+            const absorb = (entry) => {
+                const added = absorbPreloadTopicResult(entry, roundCtx);
+                if (added && state.currentView === "smart-feed" && !state.smartFeedLoading) {
+                    if (state.smartFeedVideos.length === 0 &&
+                        distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&
+                        (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) {
+                        loadNextSmartFeedBatch();
+                    } else if (mixerOn && state.smartFeedVideos.length < SMART_FEED_BATCH_SIZE) {
+                        loadNextSmartFeedBatch();
+                    } else if (state.smartFeedVideos.length > 0 && state.smartFeedAwaitingDiversity &&
+                        unblockedClusterCount(state.smartFeedSuggestionPool) >= SMART_FEED_BATCH_SIZE) {
+                        state.smartFeedAwaitingDiversity = false;
+                        _preloadStalledRounds = 0;
+                        loadNextSmartFeedBatch();
                     }
-
-                    // Progressive render: this topic's videos have landed in
-                    // the pool, so ask the existing batch append path to paint
-                    // now instead of waiting for this round's slowest topic.
-                    // loadNextSmartFeedBatch() keeps its own gates (a full first
-                    // batch needs 6 clusters, below that the mixer paints the
-                    // first row one card per unblocked cluster as topics land;
-                    // later rows wait for a full unblocked cluster batch),
-                    // dedupes against state.smartFeedVideos, and runs one
-                    // DocumentFragment append — no layout reads inside the loop.
-                    if (limitedVideos.length && state.currentView === "smart-feed" && !state.smartFeedLoading) {
-                        if (state.smartFeedVideos.length === 0 &&
-                            distinctTopicCount(state.smartFeedSuggestionPool) >= 2 &&
-                            (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) {
-                            loadNextSmartFeedBatch();
-                        } else if (mixerOn && state.smartFeedVideos.length < SMART_FEED_BATCH_SIZE) {
-                            loadNextSmartFeedBatch();
-                        } else if (state.smartFeedVideos.length > 0 && state.smartFeedAwaitingDiversity &&
-                            unblockedClusterCount(state.smartFeedSuggestionPool) >= SMART_FEED_BATCH_SIZE) {
-                            state.smartFeedAwaitingDiversity = false;
-                            _preloadStalledRounds = 0;
-                            loadNextSmartFeedBatch();
-                        }
-                    }
-                } else {
-                    console.warn(`[Smart Feed Preload] No videos found for topic "${topic}".`);
                 }
             };
 
-            // Cold fan: stored fast answers land first, synchronously, so the
-            // first row paints before any request; the fetches below refresh
-            // those topics (and the store) in the background.
             if (fanStored) absorbStoredFastFan(fanStored, topicsToFetch, absorb);
 
-            // Fire all topic fetches in parallel (shared memo: one request set
-            // per topic, not one per arm; one broad form on the cold fan).
             const fetchPromises = topicsToFetch.map(topic =>
                 _preloadTopicOnce(topic, fastFan)
                     .then(videos => ({ topic, videos: videos || [] }))
@@ -15022,32 +14628,21 @@ async function fillSmartFeedPreloadBuffer() {
                         return { topic, videos: [] };
                     })
             );
-            // Topic forms now hold their slots; side supply queues behind.
-            // The cold fan defers it to finally, after the fan has landed.
             if (!fastFan) startPoolSideSupply();
             await Promise.all(fetchPromises.map(p => p.then(absorb)));
 
-            // If every landing failed to reach two topics (scraper misses,
-            // single-topic queue), render anyway — waiting forever is worse
-            // than one topic's slate. No-op if the first render already fired.
             if (state.currentView === "smart-feed" && state.smartFeedVideos.length === 0 &&
                 state.smartFeedSuggestionPool.length > 0) {
                 loadNextSmartFeedBatch();
             }
-
-            if (totalAdded > 0) {
-                // No shuffle: the pool is a reservoir and composeSlate orders it.
+            if (roundCtx.totalAdded > 0) {
                 saveSmartFeedSuggestionPool();
-                
-                debug(`[Smart Feed Preload] Successfully preloaded ${totalAdded} videos from ${topicsWithVideos} topics. Pool size: ${state.smartFeedSuggestionPool.length}`);
+                debug(`[Smart Feed Preload] Successfully preloaded ${roundCtx.totalAdded} videos from ${roundCtx.topicsWithVideos} topics. Pool size: ${state.smartFeedSuggestionPool.length}`);
             }
             if (mixerOn) {
                 const unblockedAfter = unblockedClusterCount(state.smartFeedSuggestionPool);
-                if (roundAddedUnblocked || unblockedAfter > unblockedBefore) {
-                    _preloadStalledRounds = 0;
-                } else {
-                    _preloadStalledRounds += 1;
-                }
+                _preloadStalledRounds = (roundCtx.roundAddedUnblocked || unblockedAfter > unblockedBefore)
+                    ? 0 : (_preloadStalledRounds + 1);
             }
         } catch (err) {
             console.error(`[Smart Feed Preload] Failed preloading:`, err);
@@ -15058,16 +14653,13 @@ async function fillSmartFeedPreloadBuffer() {
             const resumeHeldBatch = _firstRowBatchDeferred;
             _firstRowBatchDeferred = false;
             if (state.currentView === "smart-feed") resumeSmartFeedAfterPreload(resumeHeldBatch);
-
             if (fastFan) startPoolSideSupply();
-
-            // Cooldown between fetches to protect from rate-limiting.
             if (state.smartFeedSuggestionPool.length < targetPreloadCount) {
                 armSmartFeedPreloadRetry();
             }
         }
     })();
-    
+
     return currentPreloadPromise;
 }
 
@@ -15185,174 +14777,130 @@ function preloadFillsFirstRow() {
 async function loadNextSmartFeedBatch() {
     if (state.smartFeedLoading) return;
     state.smartFeedLoading = true;
-    
-    // Target the dedicated suggestions grid, fall back to video-grid
+
     const suggestionsGrid = document.getElementById("suggestions-grid") || document.getElementById("video-grid");
     if (!suggestionsGrid) {
         state.smartFeedLoading = false;
         return;
     }
-    
-    // Check if we have suggestions in our persistent pool
-    if (state.smartFeedSuggestionPool.length > 0) {
-        // While the preloader is still landing topics, a single-topic pool
-        // would render a wall of that topic. Wait — absorb or the post-fetch
-        // fallback re-triggers this batch once diversity exists (or fails to).
-        // The cluster gate is the real one: a 6-card batch needs 6 distinct
-        // clusters to satisfy the gap-10 rule. Only the FIRST render waits;
-        // later batches render one card per available cluster.
-        const mixerOn = topicMixerOn();
-        // Progressive first row (see paintFirstRowCards); painting nothing
-        // falls through to the gates below unchanged.
-        if (mixerOn && paintFirstRowCards(suggestionsGrid) > 0) {
-            state.smartFeedLoading = false;
-            updateStatusText("Ready");
-            fillSmartFeedPreloadBuffer();
-            loadAnotherSmartFeedBatchIfNearBottom(true);
-            return;
-        }
-        if (state.smartFeedPreloadLoading && state.smartFeedVideos.length === 0 &&
-            (distinctTopicCount(state.smartFeedSuggestionPool) < 2 ||
-             (mixerOn && !canRenderFirstBatch(state.smartFeedSuggestionPool)))) {
-            state.smartFeedLoading = false;
-            return;
-        }
-        // Subsequent rows: do NOT silently relax into a repeating FIFO loop on
-        // the requestAnimationFrame self-feed while the user's catalog still
-        // holds unfetched distinct clusters. Pause with a compact loader and
-        // let fillSmartFeedPreloadBuffer() wake us once a full unblocked row
-        // lands (or escape immediately if the catalog is exhausted / stalled).
-        const batchSize = mixerOn ? SMART_FEED_BATCH_SIZE : LEGACY_SMART_FEED_BATCH_SIZE;
-        const unblockedClusters = mixerOn ? unblockedClusterCount(state.smartFeedSuggestionPool) : 0;
-        if (mixerOn && state.smartFeedVideos.length > 0 &&
-            unblockedClusters < batchSize && _preloadStalledRounds < 2 && canFetchFreshClusters()) {
-            state.smartFeedAwaitingDiversity = true;
-            const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;
-            if (!document.getElementById("smart-feed-scroll-loader")) {
-                const loader = document.createElement("div");
-                loader.id = "smart-feed-scroll-loader";
-                loader.className = "infinite-scroll-loader";
-                loader.innerHTML = `<div class="loader-spinner"></div><p>Discovering more diverse topics...</p>`;
-                if (suggestionsGrid.nextSibling) parentContainer.insertBefore(loader, suggestionsGrid.nextSibling);
-                else parentContainer.appendChild(loader);
-            }
-            state.smartFeedLoading = false;
-            updateStatusText("Discovering more topics...");
-            fillSmartFeedPreloadBuffer();
-            return;
-        }
-        state.smartFeedAwaitingDiversity = false;
-        const staleLoader = document.getElementById("smart-feed-scroll-loader");
-        if (staleLoader) staleLoader.remove();
 
-        const renderCount = mixerOn
-            ? Math.min(batchSize, Math.max(1, unblockedClusters >= batchSize ? batchSize : distinctClusterCount(state.smartFeedSuggestionPool)))
-            : Math.min(batchSize, state.smartFeedSuggestionPool.length);
-        const videosToRender = takeSlate(state.smartFeedSuggestionPool, renderCount);
-        
-        saveSmartFeedSuggestionPool();
-        
-        // Dynamic check against active preferences/blocks on-the-fly
-        const allowedVideos = videosToRender.filter(isSmartFeedCardAllowed);
-        
-        const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
-        const deduplicated = allowedVideos.filter(v => !existingIds.has(v.id));
-        
-        if (deduplicated.length > 0) {
-            state.smartFeedVideos.push(...deduplicated);
-            recordFeedShown(deduplicated);
-            
-            const fragment = document.createDocumentFragment();
-            deduplicated.forEach(video => {
-                renderCard(video, fragment);
-            });
-            appendSmartFeedCards(suggestionsGrid, fragment, deduplicated.length);
-        }
-        
-        state.smartFeedLoading = false;
-        updateStatusText("Ready");
-        
-        debug(`[Smart Feed Batch] Rendered ${deduplicated.length} cards (pool: ${state.smartFeedSuggestionPool.length}, total rendered: ${state.smartFeedVideos.length})`);
-        
-        // Trigger preloader asynchronously in background to replenish pool
-        fillSmartFeedPreloadBuffer();
-        
-        // Re-check: if the user is still near the bottom after rendering,
-        // schedule another batch immediately. This self-feeds until content
-        // fills the viewport, then stops naturally.
-        loadAnotherSmartFeedBatchIfNearBottom(true);
+    if (state.smartFeedSuggestionPool.length > 0) {
+        renderSmartFeedFromPool(suggestionsGrid);
         return;
     }
-    
-    // Fallback if buffer is empty
-    let scrollLoader = null;
+
     if (state.smartFeedVideos.length === 0) {
-        if (suggestionsGrid.querySelectorAll(".skeleton-card").length === 0) {
-            const fragment = document.createDocumentFragment();
-            for (let i = 0; i < 12; i++) {
-                const skeleton = document.createElement("div");
-                skeleton.className = "video-card skeleton-card";
-                skeleton.innerHTML = `
-                    <div class="skeleton-thumbnail"></div>
-                    <div class="skeleton-details">
-                        <div class="skeleton-text title" style="width: 90%;"></div>
-                        <div class="skeleton-text title" style="width: 70%;"></div>
-                        <div class="skeleton-text meta" style="width: 40%; margin-top: 1rem;"></div>
-                    </div>
-                `;
-                fragment.appendChild(skeleton);
-            }
-            suggestionsGrid.appendChild(fragment);
-        }
+        renderSmartFeedSkeletons(suggestionsGrid);
     }
-    // Cold start: the preloader's fan is already fetching and paints the
-    // first row from absorb/finally as topics land. An on-demand topic here
-    // would queue 4 more forms behind that fan on the scraper and paint one
-    // lone card, so keep the skeletons and let it paint. The preload's
-    // finally runs this batch if it leaves the pool empty.
     if (preloadFillsFirstRow()) {
         _firstRowBatchDeferred = true;
         state.smartFeedLoading = false;
         return;
     }
-    // The last fallback found nothing usable: inside the cooldown, hold this
-    // batch for the next preload round (armed here if none is pending)
-    // instead of firing another 4-form fetch back to back.
     if (Date.now() - _emptyFallbackAt < SMART_FEED_PRELOAD_COOLDOWN_MS) {
         _firstRowBatchDeferred = true;
         armSmartFeedPreloadRetry();
         state.smartFeedLoading = false;
         return;
     }
-    if (state.smartFeedVideos.length > 0) {
+    const scrollLoader = state.smartFeedVideos.length > 0
+        ? ensureSmartFeedScrollLoader(suggestionsGrid, "Discovering more videos...")
+        : null;
+
+    await fetchSmartFeedFallbackTopic(suggestionsGrid, scrollLoader);
+}
+
+function ensureSmartFeedScrollLoader(suggestionsGrid, message) {
+    let loader = document.getElementById("smart-feed-scroll-loader");
+    if (!loader) {
         const parentContainer = suggestionsGrid.parentNode || suggestionsGrid;
-        scrollLoader = document.getElementById("smart-feed-scroll-loader");
-        if (!scrollLoader) {
-            scrollLoader = document.createElement("div");
-            scrollLoader.id = "smart-feed-scroll-loader";
-            scrollLoader.className = "infinite-scroll-loader";
-            scrollLoader.innerHTML = `<div class="loader-spinner"></div><p>Discovering more videos...</p>`;
-            if (suggestionsGrid.nextSibling) {
-                parentContainer.insertBefore(scrollLoader, suggestionsGrid.nextSibling);
-            } else {
-                parentContainer.appendChild(scrollLoader);
-            }
-        }
+        loader = document.createElement("div");
+        loader.id = "smart-feed-scroll-loader";
+        loader.className = "infinite-scroll-loader";
+        loader.innerHTML = `<div class="loader-spinner"></div><p>${message}</p>`;
+        if (suggestionsGrid.nextSibling) parentContainer.insertBefore(loader, suggestionsGrid.nextSibling);
+        else parentContainer.appendChild(loader);
     }
-    
+    return loader;
+}
+
+function renderSmartFeedSkeletons(suggestionsGrid) {
+    if (suggestionsGrid.querySelectorAll(".skeleton-card").length > 0) return;
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < 12; i++) {
+        const skeleton = document.createElement("div");
+        skeleton.className = "video-card skeleton-card";
+        skeleton.innerHTML = `<div class="skeleton-thumbnail"></div><div class="skeleton-details"><div class="skeleton-text title" style="width: 90%;"></div><div class="skeleton-text title" style="width: 70%;"></div><div class="skeleton-text meta" style="width: 40%; margin-top: 1rem;"></div></div>`;
+        fragment.appendChild(skeleton);
+    }
+    suggestionsGrid.appendChild(fragment);
+}
+
+function renderSmartFeedFromPool(suggestionsGrid) {
+    const mixerOn = topicMixerOn();
+    if (mixerOn && paintFirstRowCards(suggestionsGrid) > 0) {
+        state.smartFeedLoading = false;
+        updateStatusText("Ready");
+        fillSmartFeedPreloadBuffer();
+        loadAnotherSmartFeedBatchIfNearBottom(true);
+        return;
+    }
+    if (state.smartFeedPreloadLoading && state.smartFeedVideos.length === 0 &&
+        (distinctTopicCount(state.smartFeedSuggestionPool) < 2 ||
+         (mixerOn && !canRenderFirstBatch(state.smartFeedSuggestionPool)))) {
+        state.smartFeedLoading = false;
+        return;
+    }
+
+    const batchSize = mixerOn ? SMART_FEED_BATCH_SIZE : LEGACY_SMART_FEED_BATCH_SIZE;
+    const unblockedClusters = mixerOn ? unblockedClusterCount(state.smartFeedSuggestionPool) : 0;
+    if (mixerOn && state.smartFeedVideos.length > 0 &&
+        unblockedClusters < batchSize && _preloadStalledRounds < 2 && canFetchFreshClusters()) {
+        state.smartFeedAwaitingDiversity = true;
+        ensureSmartFeedScrollLoader(suggestionsGrid, "Discovering more diverse topics...");
+        state.smartFeedLoading = false;
+        updateStatusText("Discovering more topics...");
+        fillSmartFeedPreloadBuffer();
+        return;
+    }
+    state.smartFeedAwaitingDiversity = false;
+    const staleLoader = document.getElementById("smart-feed-scroll-loader");
+    if (staleLoader) staleLoader.remove();
+
+    const renderCount = mixerOn
+        ? Math.min(batchSize, Math.max(1, unblockedClusters >= batchSize ? batchSize : distinctClusterCount(state.smartFeedSuggestionPool)))
+        : Math.min(batchSize, state.smartFeedSuggestionPool.length);
+    const videosToRender = takeSlate(state.smartFeedSuggestionPool, renderCount);
+    saveSmartFeedSuggestionPool();
+
+    const allowedVideos = videosToRender.filter(isSmartFeedCardAllowed);
+    const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
+    const deduplicated = allowedVideos.filter(v => !existingIds.has(v.id));
+
+    if (deduplicated.length > 0) {
+        state.smartFeedVideos.push(...deduplicated);
+        recordFeedShown(deduplicated);
+        const fragment = document.createDocumentFragment();
+        deduplicated.forEach(video => renderCard(video, fragment));
+        appendSmartFeedCards(suggestionsGrid, fragment, deduplicated.length);
+    }
+
+    state.smartFeedLoading = false;
+    updateStatusText("Ready");
+    debug(`[Smart Feed Batch] Rendered ${deduplicated.length} cards (pool: ${state.smartFeedSuggestionPool.length}, total rendered: ${state.smartFeedVideos.length})`);
+    fillSmartFeedPreloadBuffer();
+    loadAnotherSmartFeedBatchIfNearBottom(true);
+}
+
+async function fetchSmartFeedFallbackTopic(suggestionsGrid, scrollLoader) {
     if (state.smartFeedTopicsQueue.length === 0) {
         const positiveTopics = state.topics.filter(t => t.weight > 0);
         if (positiveTopics.length > 0) {
             debug("[Smart Feed] Queue is empty! Repopulating from positive topics...");
-            // The generateBrainstormTopics(true) that used to sit here was the
-            // last surviving automatic 100-topic brainstorm — unreachable only
-            // because this branch requires an empty queue AND a non-empty
-            // positive pool, and the line above always refilled the queue
-            // first. Deleted rather than left one edit from resurrection.
             state.smartFeedTopicsQueue = composeTopicQueue(state.topics);
         }
     }
-    
+
     const topic = state.smartFeedTopicsQueue.shift();
     if (!topic) {
         removeSmartFeedLoadingPlaceholders(suggestionsGrid, scrollLoader);
@@ -15360,19 +14908,14 @@ async function loadNextSmartFeedBatch() {
         return;
     }
     state.smartFeedUsedTopics.push(topic);
-    
     debug(`[Smart Feed] Fetching discovery videos for topic: "${topic}" (on-demand fallback)...`);
     updateStatusText(`Smart Feed: Discovering "${capitalizePhrase(topic)}"...`);
-    
+
     let progressed = false;
     try {
         const videos = await fetchVideosForTopic(topic);
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
         const deduplicated = videos.filter(v => !existingIds.has(v.id));
-        // Empty-pool fallback: with the mixer on, one topic's fetch is one
-        // cluster, so render ONE card (no adjacent repeat, no recently shown
-        // video) and let the preloader fetch other clusters. Flag off keeps
-        // the legacy 8-card fallback.
         const fallbackMixerOn = topicMixerOn();
         const fallbackShown = buildRecentShownVideoIds(Date.now()).ids;
         const fallbackCtx = {
@@ -15381,8 +14924,6 @@ async function loadNextSmartFeedBatch() {
             exploreSlots: 0, clusterOf: topicClusterOf, shownIds: fallbackShown
         };
         if (fallbackMixerOn) {
-            // Respect the stream gaps even for one card: a recently emitted
-            // cluster/channel/topic must not return inside the 10-card window.
             fallbackCtx.hardMix = true;
             fallbackCtx.minGap = MIX_MIN_GAP;
             fallbackCtx.mixWindow = buildMixWindow(Date.now());
@@ -15390,54 +14931,41 @@ async function loadNextSmartFeedBatch() {
         }
         const limited = composeSlate(deduplicated, fallbackMixerOn ? 1 : 8, fallbackCtx).slate;
         const limitedIds = new Set(limited.map(v => v.id));
-        
+
         if (limited.length > 0) {
             progressed = true;
             const cluster = topicClusterOf(topic);
             limited.forEach(v => { v._topic = topic; v._cluster = cluster; });
             state.smartFeedVideos.push(...limited);
             recordFeedShown(limited);
-            
-            // Also add remaining videos to the pool for future batches
+
             const remainingForPool = deduplicated.filter(v => !limitedIds.has(v.id));
             if (remainingForPool.length > 0) {
                 const timestamp = Date.now();
-                remainingForPool.forEach(v => {
-                    v._topic = topic;
-                    v.crawledAt = timestamp;
-                });
+                remainingForPool.forEach(v => { v._topic = topic; v.crawledAt = timestamp; });
                 state.smartFeedSuggestionPool.push(...remainingForPool);
                 saveSmartFeedSuggestionPool();
             }
-            
+
             const fragment = document.createDocumentFragment();
-            limited.forEach(video => {
-                renderCard(video, fragment);
-            });
+            limited.forEach(video => renderCard(video, fragment));
             suggestionsGrid.appendChild(fragment);
         }
     } catch (err) {
         console.error(`[Smart Feed] Fallback fetch failed for "${topic}":`, err);
     } finally {
         removeSmartFeedLoadingPlaceholders(suggestionsGrid, scrollLoader);
-        
         state.smartFeedLoading = false;
         updateStatusText("Ready");
-        
         if (progressed) {
             _emptyFallbackAt = 0;
             fillSmartFeedPreloadBuffer();
         } else {
-            // Nothing usable: an immediate refill would cancel the cooldown
-            // and start another full round back to back. Restart the
-            // cooldown from now; the recheck below is held until it expires.
             _emptyFallbackAt = Date.now();
             clearTimeout(smartFeedPreloadTimeout);
             smartFeedPreloadTimeout = null;
             armSmartFeedPreloadRetry();
         }
-        
-        // Re-check: if user is still near the bottom, load another batch
         loadAnotherSmartFeedBatchIfNearBottom(false);
     }
 }
@@ -15478,19 +15006,7 @@ async function replenishSmartFeed(count, appendToDom = true) {
         const videosToRender = takeSlate(pool, count);
         saveSmartFeedSuggestionPool();
         
-        // Filter allowed videos on-the-fly
-        const allowedVideos = videosToRender.filter(v => {
-            const evaluation = getScoreAndMatches(v);
-            v.score = evaluation.score;
-            v.matchedTopics = evaluation.matches;
-            
-            const isBlockedChannel = isChannelBlocked(v.channelId, v.channelName);
-            
-            // Both scales gate here: the legacy keyword score (-10 floor) and
-            // the unified rank the slate was composed on (-5 floor).
-            const rankOk = typeof v._rankScore !== "number" || v._rankScore > -5;
-            return !isBlockedChannel && v.score > -10 && rankOk;
-        });
+        const allowedVideos = videosToRender.filter(isSmartFeedCardAllowed);
         
         const existingIds = new Set(state.smartFeedVideos.map(v => v.id));
         const deduplicated = allowedVideos.filter(v => !existingIds.has(v.id));
@@ -16623,6 +16139,7 @@ function markVideoWatched(videoId) {
     if (!state.watchedHistory) state.watchedHistory = {};
     state.watchedHistory[videoId] = Date.now();
     localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+    schedulePushRemoteState();
 }
 
 /** The subscription-cache copy of a video, or null. */
@@ -16719,10 +16236,8 @@ function persistAndRerenderSyncedRating(includeLikedVideos) {
     }
 }
 
-function handleExtensionSyncEvent(payload) {
-    if (!payload || !payload.action) return;
-
-    if (payload.action === 'FYP_AVOID_BATCH') {
+const EXTENSION_SYNC_HANDLERS = {
+    FYP_AVOID_BATCH(payload) {
         if (!state.avoidedVideos) state.avoidedVideos = {};
         const items = Array.isArray(payload.items) ? payload.items : [];
         let added = false;
@@ -16737,19 +16252,12 @@ function handleExtensionSyncEvent(payload) {
                 added = true;
             }
         });
-        if (added) {
-            saveAvoidedVideos();
-            if (state.smartFeedVideos) {
-                state.smartFeedVideos = state.smartFeedVideos.filter(v => !state.avoidedVideos[v.id]);
-            }
-            if (state.smartFeedSuggestionPool) {
-                state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => !state.avoidedVideos[v.id]);
-            }
-        }
-        return;
-    }
-
-    if (payload.action === 'NOT_INTERESTED') {
+        if (!added) return;
+        saveAvoidedVideos();
+        if (state.smartFeedVideos) state.smartFeedVideos = state.smartFeedVideos.filter(v => !state.avoidedVideos[v.id]);
+        if (state.smartFeedSuggestionPool) state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => !state.avoidedVideos[v.id]);
+    },
+    NOT_INTERESTED(payload) {
         if (!payload.videoId) return;
         if (!state.avoidedVideos) state.avoidedVideos = {};
         state.avoidedVideos[payload.videoId] = {
@@ -16758,146 +16266,68 @@ function handleExtensionSyncEvent(payload) {
             reason: "not_interested"
         };
         saveAvoidedVideos();
-
         if (!state.videoRatings) state.videoRatings = {};
         state.videoRatings[payload.videoId] = -5;
-        if (state.likedVideos) {
-            state.likedVideos = state.likedVideos.filter(v => v.id !== payload.videoId);
-        }
-
+        if (state.likedVideos) state.likedVideos = state.likedVideos.filter(v => v.id !== payload.videoId);
         if (state.ontologyGraph) {
             graphProcessRating(state.ontologyGraph, { id: payload.videoId, channelName: payload.channelName }, -1);
             saveOntologyGraph();
         }
-
         saveVideoRatings();
         if (typeof saveLikedVideos === "function") saveLikedVideos();
-
-        if (state.smartFeedVideos) {
-            state.smartFeedVideos = state.smartFeedVideos.filter(v => v.id !== payload.videoId);
-        }
-        if (state.smartFeedSuggestionPool) {
-            state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => !state.avoidedVideos[v.id]);
-        }
-
-        if (typeof renderFeed === "function" && state.currentView === "smart-feed") {
-            renderFeed();
-        }
-        if (typeof showToast === "function") {
-            showToast("Video marked Not Interested (synced)", "info");
-        }
-        return;
-    }
-
-    if (payload.action === 'BLOCK_CHANNEL') {
-        if (payload.channelName) {
-            const lc = payload.channelName.toLowerCase();
-            if (!state.blockedChannels.some(bc => (bc.name || "").toLowerCase() === lc)) {
-                state.blockedChannels.push({ name: payload.channelName, id: payload.channelId || "" });
-                saveBlocked();
-                recordChannelNegative(payload.channelName, payload.channelId || "", "block", payload.title ? [payload.title] : []);
-                if (typeof renderFeed === "function") renderFeed();
-                if (typeof showToast === "function") {
-                    showToast(`Blocked channel ${payload.channelName} (synced)`, "info");
-                }
-            }
-        }
-        return;
-    }
-
-    if (!payload.videoId) return;
-
-    debug("[Wallgarden Sync] Received extension event:", payload);
-
-    if (payload.action === 'LIKE') {
-        state.videoRatings[payload.videoId] = 5;
-        
-        // Full video metadata when known, else a stub from the payload.
-        const likedVideo = findVideoById(payload.videoId) ||
-            syncedVideoStub(payload, "Liked Video (Synced)", payload.description || "Synced from YouTube Likes.");
-        if (!state.likedVideos.some(v => v.id === likedVideo.id)) {
-            state.likedVideos.push(likedVideo);
-        }
-
-        recordPositiveGraphRating(likedVideo);
-        persistAndRerenderSyncedRating(true);
-        
+        if (state.smartFeedVideos) state.smartFeedVideos = state.smartFeedVideos.filter(v => v.id !== payload.videoId);
+        if (state.smartFeedSuggestionPool) state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => !state.avoidedVideos[v.id]);
+        if (typeof renderFeed === "function" && state.currentView === "smart-feed") renderFeed();
+        if (typeof showToast === "function") showToast("Video marked Not Interested (synced)", "info");
+    },
+    BLOCK_CHANNEL(payload) {
+        if (!payload.channelName) return;
+        const added = blockChannelByInfo(payload.channelId || "", payload.channelName, {
+            titles: payload.title ? [payload.title] : []
+        });
+        if (!added) return;
+        if (typeof renderFeed === "function") renderFeed();
+        if (typeof showToast === "function") showToast(`Blocked channel ${payload.channelName} (synced)`, "info");
+    },
+    LIKE(payload) {
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Liked Video (Synced)", payload.description || "Synced from YouTube Likes.");
+        applyVideoRating(video, 5, { fromExtension: true });
         showToast("Synced Like from YouTube", "success");
-        if (state.currentlyPlayingId === payload.videoId) {
-            const likeBtn = document.querySelector(".sidebar-btn-like");
-            const dislikeBtn = document.querySelector(".sidebar-btn-dislike");
-            if (likeBtn) likeBtn.classList.add("active");
-            if (dislikeBtn) dislikeBtn.classList.remove("active");
-        }
-    } else if (payload.action === 'UNLIKE') {
-        delete state.videoRatings[payload.videoId];
-        state.likedVideos = state.likedVideos.filter(v => v.id !== payload.videoId);
-        
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, { id: payload.videoId }, -1); // Reverse like
-            saveOntologyGraph();
-        }
-        
-        persistAndRerenderSyncedRating(true);
-        
+    },
+    UNLIKE(payload) {
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Liked Video (Synced)", "");
+        applyVideoRating(video, 0, { fromExtension: true });
         showToast("Removed Like synced from YouTube", "info");
-        if (state.currentlyPlayingId === payload.videoId) {
-            const likeBtn = document.querySelector(".sidebar-btn-like");
-            if (likeBtn) likeBtn.classList.remove("active");
-        }
-    } else if (payload.action === 'DISLIKE') {
-        state.videoRatings[payload.videoId] = -5;
-        state.likedVideos = state.likedVideos.filter(v => v.id !== payload.videoId);
-
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, { id: payload.videoId }, -1);
-            saveOntologyGraph();
-        }
-        
-        persistAndRerenderSyncedRating(true);
-        
+    },
+    DISLIKE(payload) {
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Disliked Video (Synced)", "");
+        applyVideoRating(video, -5, { fromExtension: true });
         showToast("Synced Dislike from YouTube", "info");
-        if (state.currentlyPlayingId === payload.videoId) {
-            const likeBtn = document.querySelector(".sidebar-btn-like");
-            const dislikeBtn = document.querySelector(".sidebar-btn-dislike");
-            if (likeBtn) likeBtn.classList.remove("active");
-            if (dislikeBtn) dislikeBtn.classList.add("active");
-        }
-    } else if (payload.action === 'UNDISLIKE') {
-        delete state.videoRatings[payload.videoId];
-        
-        if (state.ontologyGraph) {
-            graphProcessRating(state.ontologyGraph, { id: payload.videoId }, 1); // Reverse dislike
-            saveOntologyGraph();
-        }
-        
-        persistAndRerenderSyncedRating(false);
-        
+    },
+    UNDISLIKE(payload) {
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Disliked Video (Synced)", "");
+        applyVideoRating(video, 0, { fromExtension: true });
         showToast("Removed Dislike synced from YouTube", "info");
-        if (state.currentlyPlayingId === payload.videoId) {
-            const dislikeBtn = document.querySelector(".sidebar-btn-dislike");
-            if (dislikeBtn) dislikeBtn.classList.remove("active");
-        }
-    } else if (payload.action === 'WATCHED') {
+    },
+    WATCHED(payload) {
         markVideoWatched(payload.videoId);
         showToast("Synced Watch Completion from YouTube", "success");
-    } else if (payload.action === 'WATCHLIST_ADD' || payload.action === 'PLAYLIST_SAVE') {
-        // User saved a video to Watch Later / a playlist on YouTube —
-        // mirror it into the wallgarden queue and treat it as a positive
-        // taste signal for the ontology graph.
+    },
+    WATCHLIST_ADD(payload) {
         const video = findVideoById(payload.videoId) ||
-            syncedVideoStub(payload, "Saved Video (Synced)", payload.playlistName
-                ? `Synced from YouTube playlist "${payload.playlistName}".`
-                : "Synced from YouTube Watch Later.");
-
+            syncedVideoStub(payload, "Saved Video (Synced)", "Synced from YouTube Watch Later.");
         const alreadyQueued = !enqueueIfAbsent(video);
         recordPositiveGraphRating(video);
-
-        const label = payload.action === 'WATCHLIST_ADD'
-            ? "⏳ Synced Watch Later from YouTube"
-            : `Synced save to "${payload.playlistName || 'playlist'}" from YouTube`;
-        showToast(alreadyQueued ? "Already in Watchlist (synced)" : label, alreadyQueued ? "info" : "success");
-    } else if (payload.action === 'WATCHLIST_REMOVE') {
+        showToast(alreadyQueued ? "Already in Watchlist (synced)" : "⏳ Synced Watch Later from YouTube", alreadyQueued ? "info" : "success");
+    },
+    PLAYLIST_SAVE(payload) {
+        const video = findVideoById(payload.videoId) ||
+            syncedVideoStub(payload, "Saved Video (Synced)", `Synced from YouTube playlist "${payload.playlistName || "playlist"}".`);
+        const alreadyQueued = !enqueueIfAbsent(video);
+        recordPositiveGraphRating(video);
+        showToast(alreadyQueued ? "Already in Watchlist (synced)" : `Synced save to "${payload.playlistName || "playlist"}" from YouTube`, alreadyQueued ? "info" : "success");
+    },
+    WATCHLIST_REMOVE(payload) {
         const before = state.queue.length;
         state.queue = state.queue.filter(v => v.id !== payload.videoId);
         if (state.queue.length !== before) {
@@ -16905,15 +16335,12 @@ function handleExtensionSyncEvent(payload) {
             renderQueueUI();
             showToast("Removed from Watchlist (synced from YouTube)", "info");
         }
-    } else if (payload.action === 'WALLGARDEN_SAVE') {
-        // Explicit save from the extension's on-page "Save to Wallgarden"
-        // button. Routes into a specific playlist when one was chosen from the
-        // picker, otherwise into the watchlist/queue.
+    },
+    WALLGARDEN_SAVE(payload) {
         const video = findVideoById(payload.videoId) ||
             syncedVideoStub(payload, "Saved Video (Synced)", payload.playlistName
                 ? `Saved from YouTube to "${payload.playlistName}".`
                 : "Saved from YouTube via Wallgarden button.");
-
         const targetPlaylist = payload.playlistId ? state.playlists[payload.playlistId] : null;
         if (targetPlaylist) {
             if (!targetPlaylist.videos) targetPlaylist.videos = [];
@@ -16923,18 +16350,26 @@ function handleExtensionSyncEvent(payload) {
                 savePlaylists();
                 if (state.currentView === "playlists") renderPlaylistsView();
             }
-            showToast(already
-                ? `Already in "${targetPlaylist.name}"`
-                : `🌿 Saved to "${targetPlaylist.name}" from YouTube`, already ? "info" : "success");
+            showToast(already ? `Already in "${targetPlaylist.name}"` : `🌿 Saved to "${targetPlaylist.name}" from YouTube`, already ? "info" : "success");
         } else {
             const already = !enqueueIfAbsent(video);
-            showToast(already
-                ? "Already in Watchlist"
-                : "🌿 Saved to Watchlist from YouTube", already ? "info" : "success");
+            showToast(already ? "Already in Watchlist" : "🌿 Saved to Watchlist from YouTube", already ? "info" : "success");
         }
-
         recordPositiveGraphRating(video);
     }
+};
+
+const EXTENSION_SYNC_NO_VIDEO_ID = new Set(["FYP_AVOID_BATCH", "NOT_INTERESTED", "BLOCK_CHANNEL"]);
+
+function handleExtensionSyncEvent(payload) {
+    if (!payload || !payload.action) return;
+    const handler = EXTENSION_SYNC_HANDLERS[payload.action];
+    if (!handler) return;
+    if (!EXTENSION_SYNC_NO_VIDEO_ID.has(payload.action)) {
+        if (!payload.videoId) return;
+        debug("[Wallgarden Sync] Received extension event:", payload);
+    }
+    handler(payload);
 }
 
 window.addEventListener("message", (event) => {
@@ -16943,11 +16378,40 @@ window.addEventListener("message", (event) => {
     handleExtensionSyncEvent(event.data.data);
 });
 
-// ── Ontology Graph Rendering ──
+// ── Ontology Graph Rendering (lazy-loads ontologyRenderer.js on demand) ──
+let _ontologyRendererLoadPromise = null;
+function ensureOntologyRendererLoaded() {
+    if (typeof OntologyGraphCanvas === "function") return Promise.resolve();
+    if (_ontologyRendererLoadPromise) return _ontologyRendererLoadPromise;
+    _ontologyRendererLoadPromise = new Promise((resolve, reject) => {
+        if (typeof document === "undefined" || !document.head) {
+            reject(new Error("document unavailable"));
+            return;
+        }
+        const ver = (document.documentElement && document.documentElement.getAttribute("data-asset-version")) || "";
+        const script = document.createElement("script");
+        script.src = ver ? `ontologyRenderer.js?v=${encodeURIComponent(ver)}` : "ontologyRenderer.js";
+        script.onload = () => resolve();
+        script.onerror = (err) => {
+            _ontologyRendererLoadPromise = null;
+            reject(err);
+        };
+        document.head.appendChild(script);
+    });
+    return _ontologyRendererLoadPromise;
+}
+
 function renderOntologyView() {
     const container = document.getElementById('ontology-graph-container');
     const statsEl = document.getElementById('ontology-stats');
     if (!container || !state.ontologyGraph) return;
+
+    if (typeof OntologyGraphCanvas !== "function") {
+        ensureOntologyRendererLoaded()
+            .then(() => renderOntologyView())
+            .catch(err => console.warn("[Ontology] Failed to load renderer:", err));
+        return;
+    }
 
     const gNodes = state.ontologyGraph.nodes || {};
     const gEdges = state.ontologyGraph.edges || {};

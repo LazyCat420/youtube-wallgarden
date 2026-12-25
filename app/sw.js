@@ -22,10 +22,22 @@ if (
     // Block ALL fetch interception in dev mode (else branch holds prod listeners)
 } else {
 
-const CACHE_NAME = 'wallgarden-v5';
+const CACHE_NAME = 'wallgarden-v6';
 const APP_SHELL = [
     '/',
     '/manifest.json',
+];
+const BYPASS_PREFIXES = [
+    '/sync/',
+    '/music-api/',
+    '/youtube-feed/',
+    '/scraper/',
+    '/api/',
+    '/agent/',
+    '/vllm/',
+    '/youtube/',
+    '/vault/',
+    '/reddit/',
 ];
 
 // ── Install: Pre-cache the app shell ──
@@ -47,17 +59,15 @@ self.addEventListener('activate', (event) => {
     );
 });
 
-// ── Fetch: Network-first with cached fallback for navigations ──
+// ── Fetch: Cache-first for versioned static assets, network-first for HTML ──
 self.addEventListener('fetch', (event) => {
     const url = new URL(event.request.url);
 
-    // Never cache API/sync requests, non-GET, or cross-origin
+    // Never cache API/sync/proxy requests, non-GET, or cross-origin
     if (
         url.origin !== self.location.origin ||
         event.request.method !== 'GET' ||
-        url.pathname.startsWith('/sync/') ||
-        url.pathname.startsWith('/music-api/') ||
-        url.pathname.startsWith('/youtube-feed/')
+        BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))
     ) {
         return;
     }
@@ -79,6 +89,29 @@ self.addEventListener('fetch', (event) => {
         event.waitUntil(handled.then(() => cacheWritePromise, () => {}));
         event.respondWith(handled.catch(() => fallback()));
     };
+
+    // Versioned ?v= JS/CSS assets are immutable: serve from CacheStorage without
+    // a redundant network round-trip or cache write on warm loads.
+    if (url.searchParams.has('v') && /\.(js|css)$/i.test(url.pathname)) {
+        event.respondWith(
+            caches.match(event.request).then((cached) => {
+                if (cached) return cached;
+                let cacheWritePromise = Promise.resolve();
+                const fetched = fetch(event.request).then((response) => {
+                    if (response.ok) {
+                        const copy = response.clone();
+                        cacheWritePromise = caches.open(CACHE_NAME)
+                            .then((cache) => cache.put(event.request, copy))
+                            .catch((err) => console.warn('[SW] cache write failed:', event.request.url, err));
+                    }
+                    return response;
+                });
+                event.waitUntil(fetched.then(() => cacheWritePromise, () => {}));
+                return fetched;
+            })
+        );
+        return;
+    }
 
     if (event.request.mode === 'navigate') {
         networkFirst('/', () => caches.match('/'));

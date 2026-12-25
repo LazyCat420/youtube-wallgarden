@@ -198,10 +198,15 @@ body {
     padding: 0.5rem 2.5rem 0.5rem 2.5rem;
     background: transparent;
     border-bottom: 1px solid transparent;
-    transition: background 0.25s ease, border-color 0.25s ease;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
+}
+
+.main-header.is-scrolled {
+    background: var(--bg-base);
+    border-bottom-color: var(--border);
 }
 
 .header-top-row {
@@ -682,7 +687,7 @@ body {
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: all 0.2s;
+    transition: background-color 0.2s, color 0.2s, border-color 0.2s;
 }
 
 .title-rating-btn:hover {
@@ -948,6 +953,7 @@ body {
     background: var(--bg-base);
     border-bottom: 1px solid var(--card-border);
     flex-shrink: 0;
+    contain: layout style;
     animation: playerFadeIn 0.3s ease both;
 }
 
@@ -1188,7 +1194,7 @@ body {
     font-weight: 500;
     cursor: pointer;
     border-bottom: 2px solid transparent;
-    transition: all 0.2s;
+    transition: color 0.2s, border-color 0.2s, background-color 0.2s;
     font-family: var(--font-stack);
 }
 .settings-tab-button:hover {
@@ -1293,7 +1299,7 @@ body {
     cursor: pointer;
     font-size: 0.9rem;
     color: var(--text-secondary);
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 }
 
 .file-drop-zone:hover, .file-drop-zone.dragover {
@@ -1848,7 +1854,7 @@ body {
     flex-direction: column;
     gap: 0.75rem;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: border-color 0.2s ease, background-color 0.2s ease;
     position: relative;
 }
 
@@ -2298,6 +2304,7 @@ body {
 .video-card {
     content-visibility: auto;
     contain-intrinsic-size: auto 300px;
+    contain: layout style;
 }
 
 /* ── AI Brainstorming View Styles ── */
@@ -2343,7 +2350,7 @@ body {
     justify-content: space-between;
     gap: 1rem;
     min-height: 180px;
-    transition: all 0.3s ease;
+    transition: border-color 0.3s ease, background-color 0.3s ease, opacity 0.3s ease;
     position: relative;
     overflow: hidden;
 }
@@ -2388,7 +2395,7 @@ body {
     font-size: 0.85rem;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
 }
 
 .btn-vote.upvote:hover {
@@ -2451,7 +2458,7 @@ body {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
 }
 
 .discover-action-btn:hover {
@@ -2648,7 +2655,7 @@ body {
     justify-content: space-between;
     gap: 1rem;
     position: relative;
-    transition: all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
+    transition: border-color 0.3s cubic-bezier(0.25, 0.8, 0.25, 1), background-color 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
 }
 
 .discover-channel-card:hover {
@@ -3139,7 +3146,7 @@ body.miniplayer-mode #inline-player .player-bar-actions button {
         border-radius: var(--radius);
         font-size: 0.9rem;
         cursor: pointer;
-        transition: all 0.2s ease;
+        transition: background-color 0.2s ease, color 0.2s ease;
         margin-left: auto;
     }
 
@@ -3381,7 +3388,7 @@ body.miniplayer-mode #inline-player .player-bar-actions button {
     align-items: center;
     justify-content: center;
     border-radius: var(--radius);
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
     font-size: 0.8rem;
 }
 
@@ -3429,7 +3436,7 @@ body.miniplayer-mode #inline-player .player-bar-actions button {
     font-weight: 500;
     outline: none;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: border-color 0.2s ease, background-color 0.2s ease, color 0.2s ease;
     appearance: none;
     -webkit-appearance: none;
     -moz-appearance: none;

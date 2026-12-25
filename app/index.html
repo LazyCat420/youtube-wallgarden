@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-asset-version="20261225-v92">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -10,9 +10,12 @@
     <link rel="apple-touch-icon" href="/icon-192.png">
     <title>🌿 Wallgarden — Dashboard</title>
 
-    <!-- Non-blocking Google Fonts via preload pattern -->
+    <!-- Non-blocking Google Fonts + YouTube embed/thumbnail preconnects -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://www.youtube.com">
+    <link rel="preconnect" href="https://i.ytimg.com" crossorigin>
+    <link rel="preconnect" href="https://www.youtube-nocookie.com">
     <link rel="preload" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400..700&display=swap" as="style" onload="this.onload=null;this.rel='stylesheet'">
     <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400..700&display=swap"></noscript>
 
@@ -317,8 +320,8 @@
     </style>
 
     <!-- Non-blocking full CSS via preload pattern -->
-    <link rel="preload" href="app.min.css?v=20261216-v88" as="style" onload="this.onload=null;this.rel='stylesheet'">
-    <noscript><link rel="stylesheet" href="app.min.css?v=20261216-v88"></noscript>
+    <link rel="preload" href="app.min.css?v=20261225-v92" as="style" onload="this.onload=null;this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="app.min.css?v=20261225-v92"></noscript>
 </head>
 <body>
     <div class="app-layout">
@@ -807,6 +810,16 @@
                         </div>
                         <div class="filter-option settings-row">
                             <div>
+                                <label class="form-label">Prefer Direct Stream Proxy</label>
+                                <span class="form-hint">Off by default for fast adaptive YouTube playback. Turn on to try direct yt-dlp HTML5 streams before YouTube embed.</span>
+                            </div>
+                            <label class="switch-toggle">
+                                <input type="checkbox" id="toggle-prefer-direct-stream">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <div class="filter-option settings-row">
+                            <div>
                                 <label class="form-label">Alternative Embed Player Instance</label>
                                 <span class="form-hint">Specify a public Invidious or Piped instance URL used to bypass age restrictions.</span>
                             </div>
@@ -984,13 +997,12 @@
         </div>
     </div>
 
-    <script src="ontology.js?v=20261216-v88" defer></script>
-    <script src="ontologyRenderer.js?v=20261216-v88" defer></script>
-    <script src="taxonomy.js?v=20261216-v88" defer></script>
-    <script src="eraWindow.js?v=20261216-v88" defer></script>
-    <script src="discoverPersonalize.js?v=20261216-v88" defer></script>
-    <script src="discoverFeed.js?v=20261216-v88" defer></script>
-    <script src="app.min.js?v=20261216-v88" defer></script>
+    <script src="ontology.js?v=20261225-v92" defer></script>
+    <script src="taxonomy.js?v=20261225-v92" defer></script>
+    <script src="eraWindow.js?v=20261225-v92" defer></script>
+    <script src="discoverPersonalize.js?v=20261225-v92" defer></script>
+    <script src="discoverFeed.js?v=20261225-v92" defer></script>
+    <script src="app.min.js?v=20261225-v92" defer></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {

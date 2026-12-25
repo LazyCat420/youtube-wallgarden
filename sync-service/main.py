@@ -31,11 +31,12 @@ Merge model — signals are EVENTS, not a set:
 
 import json
 import os
+import re
 import threading
 import urllib.request
 from datetime import datetime, timezone
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import MongoClient
 
@@ -78,6 +79,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["ETag"],
 )
 
 
@@ -391,13 +393,49 @@ def post_feed_candidates(body: dict = Body(default={})):
     return record_candidates(rows)
 
 
+def _if_none_match_matches(header_value: str, current_etag: str) -> bool:
+    """RFC 9110 §13.1.2 & §5.6.1.2 weak comparison for If-None-Match (handles '*', quoted lists, empty elements)."""
+    raw = (header_value or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target_match = re.fullmatch(r'(?:W/)?"([^"]*)"', current_etag.strip())
+    target_opaque = target_match.group(1) if target_match else current_etag.strip().strip('"')
+    pos = 0
+    matched = False
+    for m in re.finditer(r'(?:W/)?"([^"]*)"', raw):
+        between = raw[pos:m.start()]
+        if not re.fullmatch(r'[\s,]*', between):
+            return False
+        if pos > 0 and "," not in between:
+            return False
+        if m.group(1) == target_opaque:
+            matched = True
+        pos = m.end()
+    if pos == 0 or not re.fullmatch(r'[\s,]*', raw[pos:]):
+        return False
+    return matched
+
+
 # The {profile} segment is accepted for URL/nginx compatibility but ignored:
 # there is one global document. Old per-profile clients therefore all converge
 # onto the same shared state.
 @app.get("/sync/{profile}")
-def get_state(profile: str = "global"):
+def get_state(profile: str = "global", request: Request = None, response: Response = None):
     doc = _load_state_doc()
-    return {"fields": _syncable_fields(doc), "updatedAt": doc.get("updatedAt")}
+    updated_at = doc.get("updatedAt")
+    if updated_at:
+        etag = f'"{updated_at}"'
+        if request is not None and _if_none_match_matches(request.headers.get("if-none-match") or "", etag):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "no-cache"},
+            )
+        if response is not None:
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
+    return {"fields": _syncable_fields(doc), "updatedAt": updated_at}
 
 
 # Music-player feed: only the ratings that classify as music, with the artist /
