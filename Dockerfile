@@ -5,11 +5,14 @@ WORKDIR /app
 COPY extension extension
 RUN zip -r wallgarden.zip extension
 
-# ── Build stage: minify app.js / app.css ──
+# ── Build stage: minify app.js / app.css and secondary scripts ──
 FROM node:20-alpine AS minifier
 WORKDIR /build
 COPY app/ app/
 RUN npx --yes terser@5.27.0 app/app.js -o app/app.min.js --compress --mangle \
+    && for f in ontology.js ontologyRenderer.js taxonomy.js eraWindow.js discoverPersonalize.js discoverFeed.js; do \
+         npx --yes terser@5.27.0 "app/$f" -o "app/$f" --compress --mangle; \
+       done \
     && npx --yes clean-css-cli@5.6.3 app/app.css -o app/app.min.css
 
 # ── Final image: nginx (static + proxies) AND the Python sync API, together,
@@ -36,6 +39,12 @@ COPY --from=builder /app/wallgarden.zip /usr/share/nginx/html/wallgarden.zip
 COPY app/ /usr/share/nginx/html/
 COPY --from=minifier /build/app/app.min.js /usr/share/nginx/html/app.min.js
 COPY --from=minifier /build/app/app.min.css /usr/share/nginx/html/app.min.css
+COPY --from=minifier /build/app/ontology.js /usr/share/nginx/html/ontology.js
+COPY --from=minifier /build/app/ontologyRenderer.js /usr/share/nginx/html/ontologyRenderer.js
+COPY --from=minifier /build/app/taxonomy.js /usr/share/nginx/html/taxonomy.js
+COPY --from=minifier /build/app/eraWindow.js /usr/share/nginx/html/eraWindow.js
+COPY --from=minifier /build/app/discoverPersonalize.js /usr/share/nginx/html/discoverPersonalize.js
+COPY --from=minifier /build/app/discoverFeed.js /usr/share/nginx/html/discoverFeed.js
 
 # Run both processes
 COPY supervisord.conf /etc/supervisor/conf.d/wallgarden.conf

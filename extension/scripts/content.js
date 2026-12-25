@@ -226,11 +226,102 @@ document.addEventListener('yt-navigate-finish', () => {
     if (window.location.pathname === '/playlist' && window.location.search.includes('list=LL')) {
         setTimeout(syncLikedPlaylistPage, 2000);
     }
+    if (typeof _refreshVideoWatchTracker === 'function') {
+        _refreshVideoWatchTracker();
+        setTimeout(_refreshVideoWatchTracker, 500);
+    }
 });
 
 // ============================================================
 //  SMART BLOCKLIST: "Not Interested" / "Don't Recommend" Interceptor
 // ============================================================
+
+// Set true during local debugging to emit verbose DOM/sync trace logs.
+const WG_DEBUG = false;
+function wgLog(...args) {
+    if (WG_DEBUG) console.log(...args);
+}
+
+/** Skip mutations inside YouTube's active video player or live chat iframe. */
+function isIgnoredPlayerMutation(node) {
+    const el = node && node.nodeType === Node.ELEMENT_NODE ? node : (node && node.parentElement);
+    if (!el || typeof el.closest !== 'function') return false;
+    return !!el.closest('.html5-video-player, ytd-player, yt-live-chat-app');
+}
+
+const WG_POPUP_CONTAINER_SELECTOR =
+    'ytd-popup-container, tp-yt-iron-dropdown, ytd-menu-popup-renderer, ' +
+    'ytd-add-to-playlist-renderer, ytd-menu-service-item-renderer, ' +
+    'tp-yt-paper-item, ytd-playlist-add-to-option-renderer';
+
+function wirePopupMenuNode(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
+    const isPopupRelated = (node.matches && node.matches(WG_POPUP_CONTAINER_SELECTOR)) ||
+        (node.closest && node.closest('ytd-popup-container, tp-yt-iron-dropdown, ytd-add-to-playlist-renderer'));
+    if (!isPopupRelated) return;
+
+    const menuItems = node.matches && node.matches('ytd-menu-service-item-renderer, tp-yt-paper-item')
+        ? [node]
+        : (node.querySelectorAll ? node.querySelectorAll('ytd-menu-service-item-renderer, tp-yt-paper-item') : []);
+    menuItems.forEach(item => {
+        const text = item.textContent.trim().toLowerCase();
+        if (text.includes('not interested') || text.includes("don't recommend")) {
+            if (!item.dataset.wallgardenHooked) {
+                item.dataset.wallgardenHooked = 'true';
+                item.addEventListener('click', () => {
+                    handleRejection(text, lastMenuTarget);
+                });
+            }
+        } else if (text.includes('watch later')) {
+            if (!item.dataset.wallgardenSyncHooked) {
+                item.dataset.wallgardenSyncHooked = 'true';
+                item.addEventListener('click', () => {
+                    const ctx = getActionContext();
+                    wgLog("[Wallgarden Sync] WATCHLIST_ADD via menu item:", ctx);
+                    if (ctx) sendSyncEvent('WATCHLIST_ADD', ctx);
+                });
+            }
+        } else if (text.includes('save to playlist') || text.includes('save to queue')) {
+            if (!item.dataset.wallgardenSyncHooked) {
+                item.dataset.wallgardenSyncHooked = 'true';
+                item.addEventListener('click', () => {
+                    pendingSaveContext = getActionContext();
+                    wgLog("[Wallgarden Sync] Save dialog opening for:", pendingSaveContext);
+                });
+            }
+        }
+    });
+
+    const saveOptions = node.matches && node.matches('ytd-playlist-add-to-option-renderer')
+        ? [node]
+        : (node.querySelectorAll ? node.querySelectorAll('ytd-playlist-add-to-option-renderer') : []);
+    saveOptions.forEach(opt => {
+        if (opt.dataset.wallgardenPlHooked) return;
+        opt.dataset.wallgardenPlHooked = 'true';
+        opt.addEventListener('click', () => {
+            setTimeout(() => {
+                const checkbox = opt.querySelector('tp-yt-paper-checkbox, #checkbox');
+                const checked = checkbox && (
+                    checkbox.hasAttribute('checked') ||
+                    checkbox.getAttribute('aria-checked') === 'true'
+                );
+                const label = (opt.querySelector('#label')?.textContent || '').trim();
+                const ctx = pendingSaveContext || getActionContext();
+                if (!ctx) {
+                    console.warn("[Wallgarden Sync] Save dialog toggle but no video context");
+                    return;
+                }
+                if (label.toLowerCase() === 'watch later') {
+                    wgLog(`[Wallgarden Sync] Watch Later ${checked ? 'ADD' : 'REMOVE'}:`, ctx);
+                    sendSyncEvent(checked ? 'WATCHLIST_ADD' : 'WATCHLIST_REMOVE', ctx);
+                } else if (checked) {
+                    wgLog(`[Wallgarden Sync] PLAYLIST_SAVE to "${label}":`, ctx);
+                    sendSyncEvent('PLAYLIST_SAVE', { ...ctx, playlistName: label });
+                }
+            }, 150);
+        });
+    });
+}
 
 // Track the video card that triggered the 3-dot menu so we can extract its data
 let lastMenuTarget = null;
@@ -252,7 +343,7 @@ function startMenuInterceptor() {
             );
             if (videoCard) {
                 lastMenuTarget = videoCard;
-                console.log('[Wallgarden] Menu opened on card');
+                wgLog('[Wallgarden] Menu opened on card');
 
                 // Wait for YouTube to populate the popup, then inject our item
                 setTimeout(() => tryInjectBlockItem(), 300);
@@ -260,82 +351,6 @@ function startMenuInterceptor() {
             }
         }
     }, true);
-
-    // Also watch for "Not interested" / "Don't recommend" in any mutation
-    const menuObserver = new MutationObserver((mutations) => {
-        mutations.forEach(mutation => {
-            mutation.addedNodes.forEach(node => {
-                if (node.nodeType !== Node.ELEMENT_NODE) return;
-                const menuItems = node.querySelectorAll
-                    ? node.querySelectorAll('ytd-menu-service-item-renderer, tp-yt-paper-item')
-                    : [];
-                menuItems.forEach(item => {
-                    const text = item.textContent.trim().toLowerCase();
-                    if (text.includes('not interested') || text.includes("don't recommend")) {
-                        if (!item.dataset.wallgardenHooked) {
-                            item.dataset.wallgardenHooked = 'true';
-                            item.addEventListener('click', () => {
-                                handleRejection(text, lastMenuTarget);
-                            });
-                        }
-                    } else if (text.includes('watch later')) {
-                        // Direct "Save to Watch later" menu item (cards + watch page)
-                        if (!item.dataset.wallgardenSyncHooked) {
-                            item.dataset.wallgardenSyncHooked = 'true';
-                            item.addEventListener('click', () => {
-                                const ctx = getActionContext();
-                                console.log("[Wallgarden Sync] WATCHLIST_ADD via menu item:", ctx);
-                                if (ctx) sendSyncEvent('WATCHLIST_ADD', ctx);
-                            });
-                        }
-                    } else if (text.includes('save to playlist') || text.includes('save to queue')) {
-                        // Opens the "Save video to..." dialog — capture which video it's for.
-                        // The actual add/remove is detected on the dialog checkboxes below.
-                        if (!item.dataset.wallgardenSyncHooked) {
-                            item.dataset.wallgardenSyncHooked = 'true';
-                            item.addEventListener('click', () => {
-                                pendingSaveContext = getActionContext();
-                                console.log("[Wallgarden Sync] Save dialog opening for:", pendingSaveContext);
-                            });
-                        }
-                    }
-                });
-
-                // "Save video to..." dialog: each playlist row is a checkbox option.
-                // Detect toggles on "Watch later" (and other playlists) with accurate state.
-                const saveOptions = node.querySelectorAll
-                    ? node.querySelectorAll('ytd-playlist-add-to-option-renderer')
-                    : [];
-                saveOptions.forEach(opt => {
-                    if (opt.dataset.wallgardenPlHooked) return;
-                    opt.dataset.wallgardenPlHooked = 'true';
-                    opt.addEventListener('click', () => {
-                        setTimeout(() => {
-                            const checkbox = opt.querySelector('tp-yt-paper-checkbox, #checkbox');
-                            const checked = checkbox && (
-                                checkbox.hasAttribute('checked') ||
-                                checkbox.getAttribute('aria-checked') === 'true'
-                            );
-                            const label = (opt.querySelector('#label')?.textContent || '').trim();
-                            const ctx = pendingSaveContext || getActionContext();
-                            if (!ctx) {
-                                console.warn("[Wallgarden Sync] Save dialog toggle but no video context");
-                                return;
-                            }
-                            if (label.toLowerCase() === 'watch later') {
-                                console.log(`[Wallgarden Sync] Watch Later ${checked ? 'ADD' : 'REMOVE'}:`, ctx);
-                                sendSyncEvent(checked ? 'WATCHLIST_ADD' : 'WATCHLIST_REMOVE', ctx);
-                            } else if (checked) {
-                                console.log(`[Wallgarden Sync] PLAYLIST_SAVE to "${label}":`, ctx);
-                                sendSyncEvent('PLAYLIST_SAVE', { ...ctx, playlistName: label });
-                            }
-                        }, 150);
-                    });
-                });
-            });
-        });
-    });
-    menuObserver.observe(document.body, { childList: true, subtree: true });
 }
 
 /**
@@ -1033,24 +1048,9 @@ function syncCollapseClasses() {
  * has lost its bar and put it back — debounced, and cheap enough to sit
  * alongside the heuristics observer.
  */
+/** Collapse bar re-injection is driven by the unified DOM observer. */
 function startCollapseWatcher() {
-    let pending = null;
-    const observer = new MutationObserver(() => {
-        if (pending) return;
-        pending = setTimeout(() => {
-            pending = null;
-            const missing = COLLAPSIBLE_PANELS.some(p => {
-                const host = document.querySelector(p.hostSelector);
-                return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
-            });
-            if (missing) injectCollapseBars();
-        }, 400);
-    });
-    // Scope to the watch-page content container when present: the panels live
-    // under it, so there's no need to wake on masthead/guide/popup churn
-    // elsewhere in <body>. Falls back to body before #page-manager mounts.
-    const root = document.getElementById('page-manager') || document.body;
-    observer.observe(root, { childList: true, subtree: true });
+    // Handled by startObserver()'s unified debounced watch-page maintenance pass.
 }
 
 // ============================================================
@@ -1449,19 +1449,9 @@ function renderCommentFilterBar() {
     bar.append(summary, breakdown, btn);
 }
 
-/** Comments lazy-load forever, so this watcher runs for the life of the page. */
+/** Comment filtering on lazy-loaded threads is driven by the unified DOM observer. */
 function startCommentFilterWatcher() {
-    let pending = null;
-    const observer = new MutationObserver(() => {
-        if (!settings.filterComments) return;
-        if (pending) return;
-        pending = setTimeout(() => {
-            pending = null;
-            filterComments();
-        }, 250);
-    });
-    const root = document.getElementById('page-manager') || document.body;
-    observer.observe(root, { childList: true, subtree: true });
+    // Handled by startObserver()'s unified debounced watch-page maintenance pass.
 }
 
 /** A new video means a new comment section: drop the per-page tallies. */
@@ -1477,49 +1467,96 @@ function resetCommentFilterState() {
 }
 
 // ============================================================
-//  MutationObserver — Heuristics + Smart Blocklist + Text Blocking
+//  Unified MutationObserver — Heuristics + Blocklist + Menus + Watch Page
 // ============================================================
+let _unifiedObserverStarted = false;
 function startObserver() {
+    if (_unifiedObserverStarted) return;
+    _unifiedObserverStarted = true;
     const videoSelectors = 'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer';
+    const fypCardSelectors = 'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, yt-lockup-view-model';
     const shelfSelectors = 'ytd-shelf-renderer, ytd-rich-shelf-renderer, ytd-rich-section-renderer';
 
-    // Debounced MutationObserver — batch rapid DOM mutations
-    let pendingMutations = [];
+    let pendingAddedNodes = [];
     let rafId = null;
+    let watchMaintTimer = null;
+
+    const runWatchPageMaintenance = () => {
+        watchMaintTimer = null;
+        if (location.pathname.startsWith('/watch')) {
+            const missingBar = COLLAPSIBLE_PANELS.some(p => {
+                const host = document.querySelector(p.hostSelector);
+                return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
+            });
+            if (missingBar) injectCollapseBars();
+            if (settings.filterComments) filterComments();
+            ensureWatchPageButton();
+            if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
+        }
+    };
 
     const observer = new MutationObserver((mutations) => {
-        pendingMutations.push(...mutations);
-        if (!rafId) {
+        let sawNonPlayerMutation = false;
+        for (let i = 0; i < mutations.length; i++) {
+            const mutation = mutations[i];
+            if (isIgnoredPlayerMutation(mutation.target)) continue;
+            sawNonPlayerMutation = true;
+            const added = mutation.addedNodes;
+            for (let j = 0; j < added.length; j++) {
+                const node = added[j];
+                if (node && node.nodeType === Node.ELEMENT_NODE) {
+                    pendingAddedNodes.push(node);
+                }
+            }
+        }
+
+        if (!sawNonPlayerMutation) return;
+
+        if (!rafId && pendingAddedNodes.length > 0) {
             rafId = requestAnimationFrame(() => {
-                const allMutations = pendingMutations;
-                pendingMutations = [];
+                const nodes = pendingAddedNodes;
+                pendingAddedNodes = [];
                 rafId = null;
 
                 const newVideoNodes = [];
+                const newFypNodes = [];
                 const newShelfNodes = [];
 
-                allMutations.forEach(mutation => {
-                    mutation.addedNodes.forEach(node => {
-                        if (node.nodeType !== Node.ELEMENT_NODE) return;
+                for (let i = 0; i < nodes.length; i++) {
+                    const node = nodes[i];
+                    if (!node.isConnected) continue;
 
-                        if (node.matches && node.matches(videoSelectors)) {
-                            newVideoNodes.push(node);
-                        } else if (node.querySelectorAll) {
-                            node.querySelectorAll(videoSelectors).forEach(v => newVideoNodes.push(v));
-                        }
+                    wirePopupMenuNode(node);
 
-                        if (node.matches && node.matches(shelfSelectors)) {
-                            newShelfNodes.push(node);
-                        } else if (node.querySelectorAll) {
-                            node.querySelectorAll(shelfSelectors).forEach(s => newShelfNodes.push(s));
-                        }
-                    });
-                });
+                    if (node.matches && node.matches(videoSelectors)) {
+                        newVideoNodes.push(node);
+                    } else if (node.querySelectorAll) {
+                        node.querySelectorAll(videoSelectors).forEach(v => newVideoNodes.push(v));
+                    }
+
+                    if (node.matches && node.matches(fypCardSelectors)) {
+                        newFypNodes.push(node);
+                    } else if (node.querySelectorAll) {
+                        node.querySelectorAll(fypCardSelectors).forEach(v => newFypNodes.push(v));
+                    }
+
+                    if (node.matches && node.matches(shelfSelectors)) {
+                        newShelfNodes.push(node);
+                    } else if (node.querySelectorAll) {
+                        node.querySelectorAll(shelfSelectors).forEach(s => newShelfNodes.push(s));
+                    }
+                }
 
                 if (newVideoNodes.length > 0) processVideos(newVideoNodes);
                 if (newShelfNodes.length > 0) processShelves(newShelfNodes);
-
+                if (newFypNodes.length > 0 && typeof observeFypCardElements === 'function') {
+                    observeFypCardElements(newFypNodes);
+                }
             });
+        }
+
+        if (!watchMaintTimer && location.pathname.startsWith('/watch')) {
+            watchMaintTimer = setTimeout(runWatchPageMaintenance, 300);
         }
     });
 
@@ -1528,10 +1565,13 @@ function startObserver() {
     // Initial scan
     processVideos(document.querySelectorAll(videoSelectors));
     processShelves(document.querySelectorAll(shelfSelectors));
+    if (location.pathname.startsWith('/watch')) {
+        runWatchPageMaintenance();
+    }
 
     // Periodic rescan ONLY on homepage for lazy-loaded yt-lockup-view-model cards
     setInterval(() => {
-        if (location.pathname !== '/') return; // Only homepage needs rescan
+        if (location.pathname !== '/') return;
         const cards = document.querySelectorAll(videoSelectors);
         const unprocessed = [];
         cards.forEach(card => {
@@ -1992,10 +2032,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 });
 
+let _refreshVideoWatchTracker = null;
+
 function startSyncObservers() {
-    // 1. Watch Progress (Video Element)
-    // YouTube is an SPA and can replace the <video> element on navigation, so
-    // track the current element rather than latching a one-shot boolean.
+    // 1. Watch Progress (Video Element) — attached on navigation + unified observer
     let trackedVideoEl = null;
     let trackedVideoId = '';
     let watchedListeners = null;
@@ -2016,7 +2056,7 @@ function startSyncObservers() {
         sendSyncEvent('WATCHED', { videoId: currentVideoId });
         watchedSynced = true;
     };
-    setInterval(() => {
+    const refreshVideoWatchTracker = () => {
         const videoEl = document.querySelector('video.html5-main-video');
         const currentVideoId = getVideoIdFromUrl() || '';
         if (!videoEl) {
@@ -2026,16 +2066,12 @@ function startSyncObservers() {
             watchedSynced = false;
             return;
         }
-        // Same <video> element means the same media until loadeddata confirms
-        // a new load; an early URL change must not re-label the old player.
         if (videoEl === trackedVideoEl) return;
         detachTrackedVideo();
         trackedVideoEl = videoEl;
         trackedVideoId = currentVideoId;
         watchedSynced = false;
 
-        // Capture the identity this player instance belongs to; loadeddata can
-        // advance it when YouTube reuses the same <video> element for a new video.
         let observedVideoId = currentVideoId;
         const listeners = {
             ended: () => markWatched(videoEl, observedVideoId),
@@ -2059,17 +2095,22 @@ function startSyncObservers() {
         videoEl.addEventListener('ended', listeners.ended);
         videoEl.addEventListener('timeupdate', listeners.timeupdate);
         videoEl.addEventListener('loadeddata', listeners.loadeddata);
-    }, 2000);
+    };
+    _refreshVideoWatchTracker = refreshVideoWatchTracker;
+    refreshVideoWatchTracker();
+    // Lightweight fallback check (early-returns in O(1) when element is unchanged)
+    // alongside yt-navigate-finish and unified observer hooks.
+    setInterval(refreshVideoWatchTracker, 5000);
 
     // 2. DOM Observers for Clicks (Likes, Subscriptions, Playlists)
     document.addEventListener('click', (e) => {
         if (e.target.closest('.wg-block-menu-item')) return; // Never intercept our own items
 
         const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-        
-        // Log all clicks in DevTools to assist debugging
-        const pathTagNames = path.map(el => el.tagName ? el.tagName.toLowerCase() : '').filter(Boolean);
-        console.log("[Wallgarden Sync] Clicked path:", pathTagNames);
+        if (WG_DEBUG) {
+            const pathTagNames = path.map(el => el.tagName ? el.tagName.toLowerCase() : '').filter(Boolean);
+            wgLog("[Wallgarden Sync] Clicked path:", pathTagNames);
+        }
 
         // Like/Dislike detection — layered from most to least specific.
         let hasLike = false;
@@ -2218,6 +2259,16 @@ function rememberFypTerminal(videoId) {
     }
 }
 
+function observeFypCardElements(cards) {
+    if (!_fypObserver || !cards) return;
+    cards.forEach(card => {
+        if (card && card.dataset && !card.dataset.wgFypObserved) {
+            card.dataset.wgFypObserved = 'true';
+            _fypObserver.observe(card);
+        }
+    });
+}
+
 function startFypAvoidanceTracker() {
     if (_fypObserver) {
         _fypObserver.disconnect();
@@ -2265,16 +2316,10 @@ function startFypAvoidanceTracker() {
         const cards = document.querySelectorAll(
             'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, yt-lockup-view-model'
         );
-        cards.forEach(card => {
-            if (!card.dataset.wgFypObserved) {
-                card.dataset.wgFypObserved = 'true';
-                _fypObserver.observe(card);
-            }
-        });
+        observeFypCardElements(cards);
     };
 
     observeCards();
-    setInterval(observeCards, 4000);
 
     // Flush unclicked suggestions that have been observed for >= 15 seconds
     const flushUnclicked = () => {
@@ -2562,20 +2607,9 @@ function ensureWatchPageButton() {
 }
 
 /**
- * Watch-page metadata is torn down/rebuilt on navigation and mounts late.
- * A debounced observer re-inserts the button whenever it goes missing.
+ * Watch-page button re-injection is handled by the unified DOM observer.
  */
 function startWatchButtonWatcher() {
-    let pending = null;
-    const observer = new MutationObserver(() => {
-        if (pending) return;
-        pending = setTimeout(() => {
-            pending = null;
-            ensureWatchPageButton();
-        }, 400);
-    });
-    const root = document.getElementById('page-manager') || document.body;
-    observer.observe(root, { childList: true, subtree: true });
     ensureWatchPageButton();
 }
 

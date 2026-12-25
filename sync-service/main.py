@@ -35,7 +35,7 @@ import threading
 import urllib.request
 from datetime import datetime, timezone
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import MongoClient
 
@@ -78,6 +78,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["ETag"],
 )
 
 
@@ -395,9 +396,24 @@ def post_feed_candidates(body: dict = Body(default={})):
 # there is one global document. Old per-profile clients therefore all converge
 # onto the same shared state.
 @app.get("/sync/{profile}")
-def get_state(profile: str = "global"):
+def get_state(profile: str = "global", request: Request = None, response: Response = None):
     doc = _load_state_doc()
-    return {"fields": _syncable_fields(doc), "updatedAt": doc.get("updatedAt")}
+    updated_at = doc.get("updatedAt")
+    if updated_at:
+        etag = f'"{updated_at}"'
+        if request is not None:
+            inm = (request.headers.get("if-none-match") or "").strip()
+            if inm.startswith("W/"):
+                inm = inm[2:].strip()
+            if inm == etag or inm.strip('"') == str(updated_at):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
+        if response is not None:
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
+    return {"fields": _syncable_fields(doc), "updatedAt": updated_at}
 
 
 # Music-player feed: only the ratings that classify as music, with the artist /

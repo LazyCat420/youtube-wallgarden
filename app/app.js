@@ -156,6 +156,7 @@ let state = {
     currentlyPlayingId: null, // ID of currently playing video to avoid restarts on state updates
     currentlyPlayingVideo: null, // Full metadata object of currently playing video
     isMiniplayer: false, // Whether the player is in floating bottom-right miniplayer mode
+    isVideoPlaying: false, // True while inline HTML5/YouTube video is actively playing
     brainstormTopics: [], // Brainstormed topics from LLM
     brainstormLoading: false,
     lastBrainstormTime: 0,
@@ -185,6 +186,7 @@ let state = {
         useGoogleApiSearch: false,
         useYtdlp: true,
         muteShorts: false,
+        preferDirectStream: false,
         altPlayerInstance: "https://yewtu.be",
         weatherCity: "",
         llmEndpoint: "/agent/",
@@ -1365,15 +1367,89 @@ function initSmartFeed() {
 // /scraper/collect channel traffic never races the cold topic fan.
 const BOOT_FEED_SYNC_MAX_WAIT_MS = 5000;
 const BOOT_FEED_SYNC_POLL_MS = 250;
+const BOOT_FEED_SYNC_FRESH_MS = 30 * 60e3;
+let _deferredBootSyncPending = false;
+let _deferredPreloadPending = false;
+
+/** True while a video is actively playing in full Watch Mode (not Miniplayer). */
+function isWatchModePlaying() {
+    return !!(state.currentlyPlayingId && state.isVideoPlaying && !state.isMiniplayer);
+}
+
+/** Resume background work deferred while a video was playing in Watch Mode. */
+function onPlaybackInactive() {
+    if (isWatchModePlaying()) return;
+    if (_deferredBootSyncPending) {
+        _deferredBootSyncPending = false;
+        syncFeeds();
+    }
+    if (_deferredPreloadPending) {
+        _deferredPreloadPending = false;
+        if (state.currentView === "smart-feed" && !state.smartFeedPreloadLoading) {
+            armSmartFeedPreloadRetry();
+        }
+    }
+}
+
+/** Schedule low-priority work when the main thread is idle. */
+function scheduleIdleTask(fn, timeoutMs) {
+    if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(() => fn(), { timeout: timeoutMs || 300 });
+    } else {
+        setTimeout(fn, 50);
+    }
+}
+
+/** Ensure the Discovery Feed header + #suggestions-grid exist inside #video-grid. */
+function ensureSmartFeedGrid(grid) {
+    const targetGrid = grid || (typeof document !== "undefined" ? document.getElementById("video-grid") : null);
+    if (!targetGrid) return null;
+    let suggestionsHeader = targetGrid.querySelector(".suggestions-section-header");
+    let suggestionsGrid = document.getElementById("suggestions-grid");
+    if (!suggestionsHeader || !suggestionsGrid) {
+        targetGrid.innerHTML = "";
+        suggestionsHeader = document.createElement("div");
+        suggestionsHeader.className = "suggestions-section-header";
+        suggestionsHeader.style.gridColumn = "1 / -1";
+        suggestionsHeader.innerHTML = `
+                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
+                    <div style="display: flex; align-items: center; gap: 0.5rem;">
+                        <h2 class="discover-section-title" style="font-size: 1.15rem; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 0.5rem;">
+                            <span>Discovery Feed</span>
+                        </h2>
+                        <span class="suggestions-badge">AI Discovery</span>
+                    </div>
+                    <span style="font-size: 0.8rem; color: var(--text-muted);">Based on your topics & interests</span>
+                </div>
+            `;
+        targetGrid.appendChild(suggestionsHeader);
+
+        suggestionsGrid = document.createElement("div");
+        suggestionsGrid.id = "suggestions-grid";
+        suggestionsGrid.className = "video-grid";
+        targetGrid.appendChild(suggestionsGrid);
+    }
+    return suggestionsGrid;
+}
 
 /** Run the load-time syncFeeds once the first Discovery row is up, or after
- *  BOOT_FEED_SYNC_MAX_WAIT_MS; any other view syncs at once. */
+ *  BOOT_FEED_SYNC_MAX_WAIT_MS; skips when the cached subscriptions are fresh
+ *  (<30 min) and defers if actively watching in Watch Mode. */
 function scheduleBootFeedSync() {
+    const lastSync = (state.cache && state.cache.lastSync) || 0;
+    if (lastSync > 0 && (Date.now() - lastSync) < BOOT_FEED_SYNC_FRESH_MS) {
+        debug("[Boot Sync] Subscription cache is fresh; skipping boot syncFeeds.");
+        return;
+    }
     const started = Date.now();
     const tick = () => {
         const rowReady = state.currentView !== "smart-feed" ||
             (state.smartFeedVideos || []).length >= SMART_FEED_BATCH_SIZE;
         if (rowReady || Date.now() - started >= BOOT_FEED_SYNC_MAX_WAIT_MS) {
+            if (isWatchModePlaying()) {
+                _deferredBootSyncPending = true;
+                return;
+            }
             syncFeeds();
             return;
         }
@@ -1384,15 +1460,17 @@ function scheduleBootFeedSync() {
 
 /** Boot work that must not delay the first paint: runs one task after renderFeed. */
 function runDeferredBootWork() {
-    // Event wiring and cross-browser sync are not needed for the first paint;
-    // bind them on the next task after renderFeed so clicks/keyboard still
-    // work before any realistic user interaction.
+    // Event wiring and suggestions run right away so the UI is interactive;
+    // low-priority background network calls yield to idle time so they never
+    // compete with the cold-start 3-topic fan and initial thumbnails.
     setupEventListeners();
-    startCrossBrowserSync();
-    fetchWallgardenModels();
     renderSearchSuggestions();
-    fetchWeather();
-    fetchGoogleApiKey();
+    scheduleIdleTask(() => {
+        startCrossBrowserSync();
+        fetchWallgardenModels();
+        fetchWeather();
+        fetchGoogleApiKey();
+    }, 300);
 }
 
 // Initialize Application
@@ -1404,6 +1482,12 @@ document.addEventListener("DOMContentLoaded", () => {
     // Existing profiles carry a topic pool that has been growing unbounded
     // since day one; clear the silt before anything reads from it.
     pruneTopicPool();
+    // Pre-create #suggestions-grid before initSmartFeed() so synchronous
+    // fast-fan cache hits paint directly into it instead of being wiped and
+    // rebuilt by renderFeed() a millisecond later.
+    if (state.currentView === "smart-feed" && (state.topics || []).some(t => t && t.weight > 0)) {
+        ensureSmartFeedGrid();
+    }
     initSmartFeed();
     updateSubCount();
 
@@ -2368,8 +2452,11 @@ function initProfiles() {
         state.profiles.unshift("default");
     }
     
-    // Save sanitized list back to storage
-    localStorage.setItem("wallgarden_profiles", JSON.stringify(state.profiles));
+    // Save sanitized list back to storage only when it actually changed
+    const serializedProfiles = JSON.stringify(state.profiles);
+    if (rawProfiles !== serializedProfiles) {
+        localStorage.setItem("wallgarden_profiles", serializedProfiles);
+    }
     
     const rawCurrentProfile = localStorage.getItem("wallgarden_current_profile");
     state.currentProfile = rawCurrentProfile || "default";
@@ -2608,18 +2695,20 @@ function loadState() {
     //      for ~50 distinct topics instead of ~25.
     const WG_POOL_VERSION = "6";
     const storedPoolVer = getStoredItem("pool_version");
-    if (storedPoolVer !== JSON.stringify(WG_POOL_VERSION) && state.smartFeedSuggestionPool.length > 0) {
-        if (storedPoolVer === JSON.stringify("5")) {
-            const beforeTrim = state.smartFeedSuggestionPool.length;
-            state.smartFeedSuggestionPool = trimPoolPerTopic(state.smartFeedSuggestionPool, POOL_KEEP_PER_TOPIC);
-            debug(`[Smart Feed] Pool version -> 6: trimmed pool per-topic (${beforeTrim} -> ${state.smartFeedSuggestionPool.length}).`);
-        } else {
-            debug(`[Smart Feed] Pool version changed — flushing ${state.smartFeedSuggestionPool.length} pre-ranking suggestions.`);
-            state.smartFeedSuggestionPool = [];
+    if (storedPoolVer !== JSON.stringify(WG_POOL_VERSION)) {
+        if (state.smartFeedSuggestionPool.length > 0) {
+            if (storedPoolVer === JSON.stringify("5")) {
+                const beforeTrim = state.smartFeedSuggestionPool.length;
+                state.smartFeedSuggestionPool = trimPoolPerTopic(state.smartFeedSuggestionPool, POOL_KEEP_PER_TOPIC);
+                debug(`[Smart Feed] Pool version -> 6: trimmed pool per-topic (${beforeTrim} -> ${state.smartFeedSuggestionPool.length}).`);
+            } else {
+                debug(`[Smart Feed] Pool version changed — flushing ${state.smartFeedSuggestionPool.length} pre-ranking suggestions.`);
+                state.smartFeedSuggestionPool = [];
+            }
+            saveSmartFeedSuggestionPool();
         }
-        saveSmartFeedSuggestionPool();
+        persistField("pool_version", WG_POOL_VERSION);
     }
-    persistField("pool_version", WG_POOL_VERSION);
 
     // Discard expired cached suggestions older than 3 days or belonging to ignored topics.
     // Pools saved by the old code carry frozen _score values — strip them so
@@ -2680,6 +2769,8 @@ function loadState() {
     if (groundingToggle) groundingToggle.checked = state.settings.groundingEnabled !== false;
     const statsToggle = document.getElementById("toggle-stats-prompt");
     if (statsToggle) statsToggle.checked = state.settings.statsPromptEnabled !== false;
+    const directStreamToggle = document.getElementById("toggle-prefer-direct-stream");
+    if (directStreamToggle) directStreamToggle.checked = state.settings.preferDirectStream === true;
     const altPlayerInput = document.getElementById("input-alt-player-instance");
     if (altPlayerInput) {
         altPlayerInput.value = state.settings.altPlayerInstance || "https://yewtu.be";
@@ -4136,12 +4227,16 @@ function _wgApplyRemoteFields(fields) {
             Object.entries(fields.topicSignals).forEach(([k, rec]) => {
                 if (rec && (rec.t || 0) >= (state.resetAt || 0)) live[k] = rec;
             });
+            const beforeSignals = JSON.stringify(state.topicSignals || {});
             state.topicSignals = mergeTopicSignals(state.topicSignals, live);
-            persistField("topic_signals", state.topicSignals);
+            if (JSON.stringify(state.topicSignals || {}) !== beforeSignals) {
+                persistField("topic_signals", state.topicSignals);
+            }
         }
         if (fields.ratings) {
             if (!state.ratingStates) state.ratingStates = {};
             const changed = new Set();
+            let ratingStatesMutated = false;
             Object.entries(fields.ratings).forEach(([id, rec]) => {
                 if (!rec || typeof rec.t !== "number") return;
                 const cur = state.ratingStates[id];
@@ -4149,23 +4244,17 @@ function _wgApplyRemoteFields(fields) {
                     // Newer decision from elsewhere wins (incl. unlike r=0, dislike r=-5)
                     if (!cur || cur.r !== rec.r) changed.add(id);
                     state.ratingStates[id] = rec;
+                    ratingStatesMutated = true;
                 }
             });
-            persistField("rating_states", state.ratingStates);
-            _wgRebuildFromRatingStates(changed);
+            if (ratingStatesMutated) {
+                persistField("rating_states", state.ratingStates);
+                _wgRebuildFromRatingStates(changed);
+            }
 
             // In-place UI update for rating buttons on already-rendered cards
             if (changed && changed.size > 0 && typeof document !== "undefined") {
-                changed.forEach(vidId => {
-                    const rating = state.videoRatings ? state.videoRatings[vidId] : undefined;
-                    const card = document.querySelector(`.video-card[data-video-id="${vidId}"]`);
-                    if (card) {
-                        const upBtn = card.querySelector(".thumb-up");
-                        const downBtn = card.querySelector(".thumb-down");
-                        if (upBtn) upBtn.classList.toggle("active", rating === 5);
-                        if (downBtn) downBtn.classList.toggle("active", rating === -5);
-                    }
-                });
+                changed.forEach(vidId => syncVideoCardRatingUI(vidId));
             }
         }
         if (fields.queue) {
@@ -4299,10 +4388,18 @@ function _wgApplyRemoteFields(fields) {
         }
         if (fields.watched) {
             if (!state.watchedHistory) state.watchedHistory = {};
+            let watchedChanged = false;
             Object.entries(fields.watched).forEach(([vid, ts]) => {
-                state.watchedHistory[vid] = Math.max(state.watchedHistory[vid] || 0, ts || 0);
+                const prev = state.watchedHistory[vid] || 0;
+                const next = Math.max(prev, ts || 0);
+                if (next !== prev) {
+                    state.watchedHistory[vid] = next;
+                    watchedChanged = true;
+                }
             });
-            localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+            if (watchedChanged) {
+                localStorage.setItem("wallgarden_watched", JSON.stringify(state.watchedHistory));
+            }
         }
         if (fields.mined) _wgReplayMinedFields(fields.mined);
         if (fields.profile && fields.profile.generatedAt) {
@@ -4374,6 +4471,9 @@ function schedulePushRemoteState() {
     _wgPushTimer = setTimeout(pushRemoteState, 1500);
 }
 
+let _lastRemoteSyncUpdatedAt = null;
+let _initialSyncPushDone = false;
+
 async function pushRemoteState() {
     if (!WG_SYNC_ENABLED) return;
     try {
@@ -4384,6 +4484,9 @@ async function pushRemoteState() {
         });
         if (syncResponse.ok) {
             const syncPayload = await syncResponse.json();
+            if (syncPayload && syncPayload.updatedAt) {
+                _lastRemoteSyncUpdatedAt = syncPayload.updatedAt;
+            }
             _wgApplyRemoteFields(syncPayload.fields);  // pick up other browsers' merged changes
         }
     } catch (e) {
@@ -4394,12 +4497,28 @@ async function pushRemoteState() {
 async function pullRemoteState() {
     if (!WG_SYNC_ENABLED) return;
     try {
-        const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`);
+        const headers = {};
+        if (_lastRemoteSyncUpdatedAt) {
+            headers["If-None-Match"] = `"${_lastRemoteSyncUpdatedAt}"`;
+        }
+        const syncResponse = await fetch(`/sync/${WG_SYNC_KEY}`, { headers });
+        if (syncResponse.status === 304) {
+            return;
+        }
         if (syncResponse.ok) {
             const syncPayload = await syncResponse.json();
+            const remoteUpdatedAt = (syncPayload && syncPayload.updatedAt) || null;
+            if (remoteUpdatedAt && remoteUpdatedAt === _lastRemoteSyncUpdatedAt) {
+                return;
+            }
+            _lastRemoteSyncUpdatedAt = remoteUpdatedAt;
             _wgApplyRemoteFields(syncPayload.fields);
-            // Upload our local-only decisions so the server has the full picture
-            schedulePushRemoteState();
+            // Upload local-only decisions once after initial pull so the server
+            // has the full picture without bouncing a PUT on every 45s poll.
+            if (!_initialSyncPushDone) {
+                _initialSyncPushDone = true;
+                schedulePushRemoteState();
+            }
         }
     } catch (e) {
         debug("[Sync] pull failed:", e && e.message);
@@ -4618,6 +4737,11 @@ function setupNavListeners() {
             } else if (state.currentView === "discover-feed") {
                 if (typeof WGDiscover !== "undefined" && WGDiscover && typeof WGDiscover.mount === "function") {
                     WGDiscover.mount();
+                }
+            } else if (state.currentView === "subscription-feed" || state.currentView === "subscriptions") {
+                const lastSync = (state.cache && state.cache.lastSync) || 0;
+                if (!isSyncingFeeds && (!lastSync || (Date.now() - lastSync) >= BOOT_FEED_SYNC_FRESH_MS)) {
+                    syncFeeds();
                 }
             }
             
@@ -5004,6 +5128,16 @@ function setupSettingsToggleListeners() {
                 : "Prompts back to the flat context - compare with wgPromptAB()", "info");
         });
     }
+    const directStreamToggleEl = document.getElementById("toggle-prefer-direct-stream");
+    if (directStreamToggleEl) {
+        directStreamToggleEl.addEventListener("change", (e) => {
+            state.settings.preferDirectStream = e.target.checked;
+            saveSettings();
+            showToast(e.target.checked
+                ? "Player will try direct stream proxy first"
+                : "Player will use fast YouTube adaptive embed first", "info");
+        });
+    }
     const selectLlmModel = document.getElementById("select-llm-model");
     if (selectLlmModel) {
         selectLlmModel.addEventListener("change", (e) => {
@@ -5183,25 +5317,23 @@ function setupSearchListeners() {
 }
 
 function setupHeaderAndLikedListeners() {
-    // Scroll listener for sticky main header background color / backdrop filter fade
+    // Passive, rAF-gated scroll class toggle for sticky header (no backdrop-filter blur)
     const feedSection = document.querySelector(".feed-section");
     const mainHeader = document.querySelector(".main-header");
     if (feedSection && mainHeader) {
+        let headerScrollRaf = 0;
+        let lastScrolled = false;
         feedSection.addEventListener("scroll", () => {
-            const scrollTop = feedSection.scrollTop;
-            const maxScroll = 100;
-            const ratio = Math.min(scrollTop / maxScroll, 1);
-            
-            // Background opacity goes from 0 to 0.85
-            const bgOpacity = ratio * 0.85;
-            // Blur goes from 0 to 12px
-            const blurAmt = ratio * 12;
-            
-            mainHeader.style.background = `rgba(3, 7, 18, ${bgOpacity})`;
-            mainHeader.style.backdropFilter = `blur(${blurAmt}px)`;
-            mainHeader.style.webkitBackdropFilter = `blur(${blurAmt}px)`;
-            mainHeader.style.borderColor = `rgba(59, 130, 246, ${ratio * 0.12})`;
-        });
+            if (headerScrollRaf) return;
+            headerScrollRaf = requestAnimationFrame(() => {
+                headerScrollRaf = 0;
+                const scrolled = feedSection.scrollTop > 12;
+                if (scrolled !== lastScrolled) {
+                    lastScrolled = scrolled;
+                    mainHeader.classList.toggle("is-scrolled", scrolled);
+                }
+            });
+        }, { passive: true });
     }
 
     // Liked Videos controls
@@ -7700,32 +7832,7 @@ function renderFeed() {
             return;
         }
 
-        let suggestionsHeader = grid.querySelector(".suggestions-section-header");
-        let suggestionsGrid = document.getElementById("suggestions-grid");
-
-        if (!suggestionsHeader || !suggestionsGrid) {
-            grid.innerHTML = "";
-            suggestionsHeader = document.createElement("div");
-            suggestionsHeader.className = "suggestions-section-header";
-            suggestionsHeader.style.gridColumn = "1 / -1";
-            suggestionsHeader.innerHTML = `
-                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
-                    <div style="display: flex; align-items: center; gap: 0.5rem;">
-                        <h2 class="discover-section-title" style="font-size: 1.15rem; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 0.5rem;">
-                            <span>Discovery Feed</span>
-                        </h2>
-                        <span class="suggestions-badge">AI Discovery</span>
-                    </div>
-                    <span style="font-size: 0.8rem; color: var(--text-muted);">Based on your topics & interests</span>
-                </div>
-            `;
-            grid.appendChild(suggestionsHeader);
-            
-            suggestionsGrid = document.createElement("div");
-            suggestionsGrid.id = "suggestions-grid";
-            suggestionsGrid.className = "video-grid";
-            grid.appendChild(suggestionsGrid);
-        }
+        const suggestionsGrid = ensureSmartFeedGrid(grid);
 
         if (state.smartFeedVideos.length > 0) {
             // Find existing cards currently in the DOM
@@ -8168,6 +8275,216 @@ function renderFeed() {
     }
 }
 }
+let _playRequestSeq = 0;
+let _playStatsAbort = null;
+let _playStreamAbort = null;
+let _ytCurrentVideoId = null;
+
+/** Sync rendered feed card rating button states for a video without rebuilding the grid. */
+function syncVideoCardRatingUI(vidId) {
+    if (!vidId || typeof document === "undefined") return;
+    const rating = state.videoRatings ? state.videoRatings[vidId] : undefined;
+    const card = document.querySelector(`.video-card[data-video-id="${vidId}"]`);
+    if (!card) return;
+    const upBtn = card.querySelector(".thumb-up");
+    const downBtn = card.querySelector(".thumb-down");
+    if (upBtn) upBtn.classList.toggle("active", rating === 5);
+    if (downBtn) downBtn.classList.toggle("active", rating === -5);
+}
+
+/** Sync inline player sidebar like/dislike buttons for the active video. */
+function syncPlayerSidebarRatingUI(vidId) {
+    if (!vidId || state.currentlyPlayingId !== vidId || typeof document === "undefined") return;
+    const sidebarLike = document.querySelector(".sidebar-btn-like");
+    const sidebarDislike = document.querySelector(".sidebar-btn-dislike");
+    if (!sidebarLike || !sidebarDislike) return;
+    const currentRating = state.videoRatings ? state.videoRatings[vidId] : undefined;
+    sidebarLike.classList.toggle("active", currentRating === 5);
+    sidebarDislike.classList.toggle("active", currentRating === -5);
+}
+
+/** Fetch YouTube Data API statistics for the active video (sequence & abort guarded). */
+function fetchAndRenderVideoStats(video, statsEl, reqSeq) {
+    if (!GOOGLE_API_KEY || !video || !video.id) return;
+    if (_playStatsAbort) {
+        try { _playStatsAbort.abort(); } catch (e) {}
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    _playStatsAbort = controller;
+    fetch(`https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=${video.id}&key=${GOOGLE_API_KEY}`, controller ? { signal: controller.signal } : undefined)
+        .then(res => res.json())
+        .then(data => {
+            if (reqSeq !== _playRequestSeq || state.currentlyPlayingId !== video.id) return;
+            if (data.items && data.items.length > 0 && statsEl) {
+                const stats = data.items[0].statistics;
+                const snippet = data.items[0].snippet;
+                const views = stats.viewCount ? Number(stats.viewCount).toLocaleString() : 'N/A';
+                const likes = stats.likeCount ? Number(stats.likeCount).toLocaleString() : 'N/A';
+                const publishedAt = snippet.publishedAt ? new Date(snippet.publishedAt).toLocaleDateString() : 'N/A';
+                statsEl.textContent = `${views} views • ${likes} likes • Published ${publishedAt}`;
+            }
+        })
+        .catch(err => {
+            if (err && err.name === "AbortError") return;
+            console.error("[Google API] Failed to fetch stats:", err);
+        });
+}
+
+/** Render and wire the inline player sidebar without restarting playback or rebuilding the feed. */
+function renderPlayerSidebar(inlinePlayer, video) {
+    const sidebar = inlinePlayer && inlinePlayer.querySelector(".inline-player-sidebar");
+    if (!sidebar) return;
+
+    const videoChannelId = video.channelId || "";
+    const videoChannelName = video.channelName || "Unknown Channel";
+    const isSubscribed = state.channels && state.channels.some(ch =>
+        ch && (
+            (ch.id && videoChannelId && ch.id === videoChannelId) ||
+            (ch.name && videoChannelName && ch.name.toLowerCase() === videoChannelName.toLowerCase())
+        )
+    );
+    const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
+    const currentRating = state.videoRatings[video.id];
+    const isTopicActive = videoTopic ? state.topics.some(t => t.phrase.toLowerCase() === videoTopic.toLowerCase()) : false;
+
+    let topicBtnHtml = '';
+    if (videoTopic) {
+        if (isTopicActive) {
+            topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic"><svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>Remove Topic: ${capitalizePhrase(videoTopic)}</button>`;
+        } else {
+            topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic" disabled style="opacity: 0.5;"><svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>Topic Removed</button>`;
+        }
+    }
+
+    sidebar.innerHTML = buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml);
+
+    const btnAddPlaylist = sidebar.querySelector(".sidebar-btn-playlist");
+    if (btnAddPlaylist) {
+        btnAddPlaylist.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            showPlaylistModal(video);
+        });
+    }
+
+    const btnLike = sidebar.querySelector(".sidebar-btn-like");
+    if (btnLike) {
+        btnLike.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            let graphRating;
+            const previousRating = state.videoRatings[video.id];
+            if (previousRating === 5) {
+                delete state.videoRatings[video.id];
+                state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
+                graphRating = -1;
+            } else {
+                if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
+                state.videoRatings[video.id] = 5;
+                if (!state.likedVideos.some(v => v.id === video.id)) {
+                    state.likedVideos.push(video);
+                }
+                graphRating = 1;
+            }
+            graphProcessRating(state.ontologyGraph, {
+                ...video,
+                matchedTopics: video._matchedTopics || video.matchedTopics || []
+            }, graphRating);
+            saveOntologyGraph();
+            saveVideoRatings();
+            saveLikedVideos();
+            syncPlayerSidebarRatingUI(video.id);
+            syncVideoCardRatingUI(video.id);
+            if (state.currentView === "liked-videos") renderLikedVideosView();
+        });
+    }
+
+    const btnDislike = sidebar.querySelector(".sidebar-btn-dislike");
+    if (btnDislike) {
+        btnDislike.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            let graphRating;
+            if (state.videoRatings[video.id] === -5) {
+                delete state.videoRatings[video.id];
+                revokeChannelNegative(video.channelName, video.channelId || "");
+                graphRating = 1;
+            } else {
+                state.videoRatings[video.id] = -5;
+                state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
+                graphRating = -1;
+                evictPoolForDislike(
+                    video.discoveryTopic || video._topic || video.topic,
+                    video.channelName
+                );
+                recordChannelNegativeFromVideo(video, "dislike");
+            }
+            graphProcessRating(state.ontologyGraph, {
+                ...video,
+                matchedTopics: video._matchedTopics || video.matchedTopics || []
+            }, graphRating);
+            saveOntologyGraph();
+            saveVideoRatings();
+            saveLikedVideos();
+            syncPlayerSidebarRatingUI(video.id);
+            syncVideoCardRatingUI(video.id);
+            if (state.currentView === "liked-videos") renderLikedVideosView();
+        });
+    }
+
+    const btnSub = sidebar.querySelector(".sidebar-btn-subscribe");
+    if (btnSub) {
+        btnSub.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (isSubscribed) {
+                state.channels = state.channels.filter(ch => ch.id !== videoChannelId && ch.name !== videoChannelName);
+            } else {
+                state.channels.push({ id: videoChannelId, name: videoChannelName });
+            }
+            saveChannels();
+            updateSubCount();
+            renderChannelsList();
+            renderPlayerSidebar(inlinePlayer, video);
+        });
+    }
+
+    const btnTopic = sidebar.querySelector(".sidebar-btn-topic");
+    if (btnTopic && isTopicActive) {
+        btnTopic.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (videoTopic) {
+                state.topics = state.topics.filter(t => t.phrase.toLowerCase() !== videoTopic.toLowerCase());
+                saveTopics();
+                renderTopicsList();
+                if (typeof renderPreferencesLists === 'function') {
+                    renderPreferencesLists(document.getElementById("input-topic-search")?.value || "");
+                }
+                renderPlayerSidebar(inlinePlayer, video);
+            }
+        });
+    }
+
+    const btnBlock = sidebar.querySelector(".sidebar-btn-block");
+    if (btnBlock) {
+        btnBlock.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!state.blockedChannels.some(bc => bc.id === videoChannelId)) {
+                state.blockedChannels.push({ id: videoChannelId, name: videoChannelName });
+                saveBlocked();
+                recordChannelNegativeFromVideo(video, "block");
+                renderBlockedList();
+            }
+            showToast(`Blocked ${videoChannelName}`, "danger");
+            closePlayer();
+            renderFeed();
+        });
+    }
+    renderQueueUI();
+}
+
 // Display Video in Inline Player (above feed, no overlay)
 function playVideo(video) {
     // Get or create the inline player element
@@ -8183,177 +8500,35 @@ function playVideo(video) {
     if (channelEl) channelEl.textContent = video.channelName;
     if (statsEl) statsEl.textContent = "";
 
-    // Fetch YouTube API Statistics if key is available
-    if (GOOGLE_API_KEY && video.id) {
-        fetch(`https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=${video.id}&key=${GOOGLE_API_KEY}`)
-            .then(res => res.json())
-            .then(data => {
-                if (data.items && data.items.length > 0) {
-                    const stats = data.items[0].statistics;
-                    const snippet = data.items[0].snippet;
-                    if (statsEl) {
-                        const views = stats.viewCount ? Number(stats.viewCount).toLocaleString() : 'N/A';
-                        const likes = stats.likeCount ? Number(stats.likeCount).toLocaleString() : 'N/A';
-                        const publishedAt = snippet.publishedAt ? new Date(snippet.publishedAt).toLocaleDateString() : 'N/A';
-                        statsEl.textContent = `${views} views • ${likes} likes • Published ${publishedAt}`;
-                    }
-                }
-            })
-            .catch(err => console.error("[Google API] Failed to fetch stats:", err));
+    const isSameVideo = state.currentlyPlayingId === video.id;
+    const reqSeq = ++_playRequestSeq;
+    if (_playStreamAbort) {
+        try { _playStreamAbort.abort(); } catch (e) {}
+        _playStreamAbort = null;
     }
 
-    const isSameVideo = state.currentlyPlayingId === video.id;
     state.currentlyPlayingId = video.id;
+    state.currentlyPlayingVideo = video;
+
+    fetchAndRenderVideoStats(video, statsEl, reqSeq);
 
     if (playerWrapper && !isSameVideo) {
-        // Clear previous player/iframe
-        playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; background: #000; color: var(--text-muted); font-size: 0.9rem;">Loading player...</div>';
-        
-        // Try stream proxy first (bypasses age restrictions), then fall back to YouTube embed
-        playViaStreamProxy(video.id, playerWrapper).catch(() => {
-            debug("[Player] Stream proxy failed, falling back to YouTube embed");
-            playViaYouTubeEmbed(video.id, playerWrapper);
-        });
+        if (state.settings && state.settings.preferDirectStream === true) {
+            playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px; display: flex; align-items: center; justify-content: center; background: #000; color: var(--text-muted); font-size: 0.9rem;">Loading player...</div>';
+            playViaStreamProxy(video.id, playerWrapper, reqSeq).catch(() => {
+                if (reqSeq !== _playRequestSeq) return;
+                debug("[Player] Stream proxy failed, falling back to YouTube embed");
+                playViaYouTubeEmbed(video.id, playerWrapper, reqSeq);
+            });
+        } else {
+            // Default: YouTube native adaptive embed first (fast start + ABR,
+            // reuses existing YT.Player iframe); restricted videos (101/150/152)
+            // fall back automatically to /scraper/stream inside onError.
+            playViaYouTubeEmbed(video.id, playerWrapper, reqSeq);
+        }
     }
 
-    const sidebar = inlinePlayer.querySelector(".inline-player-sidebar");
-    if (sidebar) {
-        const videoChannelId = video.channelId || "";
-        const videoChannelName = video.channelName || "Unknown Channel";
-        const isSubscribed = state.channels && state.channels.some(ch => 
-            ch && (
-                (ch.id && videoChannelId && ch.id === videoChannelId) || 
-                (ch.name && videoChannelName && ch.name.toLowerCase() === videoChannelName.toLowerCase())
-            )
-        );
-        const videoTopic = video.discoveryTopic || (video.matchedTopics ? video.matchedTopics.find(isTopicMatchLabel) : null) || "";
-        const currentRating = state.videoRatings[video.id];
-
-        // pubDateStr removed
-
-        const isTopicActive = videoTopic ? state.topics.some(t => t.phrase.toLowerCase() === videoTopic.toLowerCase()) : false;
-        let topicBtnHtml = '';
-        if (videoTopic) {
-            if (isTopicActive) {
-                topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic"><svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>Remove Topic: ${capitalizePhrase(videoTopic)}</button>`;
-            } else {
-                topicBtnHtml = `<button type="button" class="btn btn-sm sidebar-btn-topic" disabled style="opacity: 0.5;"><svg class="icon-svg" style="width: 14px; height: 14px; margin-right: 6px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>Topic Removed</button>`;
-            }
-        }
-
-        sidebar.innerHTML = buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml);
-
-        const btnAddPlaylist = sidebar.querySelector(".sidebar-btn-playlist");
-        if (btnAddPlaylist) {
-            btnAddPlaylist.addEventListener("click", (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                showPlaylistModal(video);
-            });
-        }
-
-        sidebar.querySelector(".sidebar-btn-like").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            let graphRating;
-            const previousRating = state.videoRatings[video.id];
-            if (previousRating === 5) {
-                delete state.videoRatings[video.id];
-                state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
-                graphRating = -1; // Reverse like
-            } else {
-                if (previousRating === -5) revokeChannelNegative(video.channelName, video.channelId || "");
-                state.videoRatings[video.id] = 5;
-                if (!state.likedVideos.some(v => v.id === video.id)) {
-                    state.likedVideos.push(video);
-                }
-                graphRating = 1; // Apply like
-            }
-            graphProcessRating(state.ontologyGraph, {
-                ...video,
-                matchedTopics: video._matchedTopics || video.matchedTopics || []
-            }, graphRating);
-            saveOntologyGraph();
-
-            saveVideoRatings();
-            saveLikedVideos();
-            playVideo(video);
-            renderFeed();
-        });
-        sidebar.querySelector(".sidebar-btn-dislike").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            let graphRating;
-            if (state.videoRatings[video.id] === -5) {
-                delete state.videoRatings[video.id];
-                revokeChannelNegative(video.channelName, video.channelId || "");
-                graphRating = 1; // Reverse dislike
-            } else {
-                state.videoRatings[video.id] = -5;
-                state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
-                graphRating = -1; // Apply dislike
-                // Same eviction the card button performs — otherwise the
-                // behaviour would depend on WHICH dislike button was pressed.
-                evictPoolForDislike(
-                    video.discoveryTopic || video._topic || video.topic,
-                    video.channelName
-                );
-                recordChannelNegativeFromVideo(video, "dislike");
-            }
-            graphProcessRating(state.ontologyGraph, {
-                ...video,
-                matchedTopics: video._matchedTopics || video.matchedTopics || []
-            }, graphRating);
-            saveOntologyGraph();
-
-            saveVideoRatings();
-            saveLikedVideos();
-            playVideo(video);
-            renderFeed();
-        });
-        sidebar.querySelector(".sidebar-btn-subscribe").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (isSubscribed) {
-                state.channels = state.channels.filter(ch => ch.id !== videoChannelId && ch.name !== videoChannelName);
-            } else {
-                state.channels.push({ id: videoChannelId, name: videoChannelName });
-            }
-            saveChannels();
-            renderChannelsList();
-            playVideo(video);
-            renderFeed();
-        });
-        const btnTopic = sidebar.querySelector(".sidebar-btn-topic");
-        if (btnTopic && isTopicActive) {
-            btnTopic.addEventListener("click", (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (videoTopic) {
-                    state.topics = state.topics.filter(t => t.phrase.toLowerCase() !== videoTopic.toLowerCase());
-                    saveTopics();
-                    renderTopicsList();
-                    if (typeof renderPreferencesLists === 'function') {
-                        renderPreferencesLists(document.getElementById("input-topic-search")?.value || "");
-                    }
-                    playVideo(video);
-                }
-            });
-        }
-        sidebar.querySelector(".sidebar-btn-block").addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (!state.blockedChannels.some(bc => bc.id === videoChannelId)) {
-                state.blockedChannels.push({ id: videoChannelId, name: videoChannelName });
-                saveBlocked();
-                recordChannelNegativeFromVideo(video, "block");
-                renderBlockedList();
-            }
-            showToast(`Blocked ${videoChannelName}`, "danger");
-            closePlayer();
-            renderFeed();
-        });
-    }
+    renderPlayerSidebar(inlinePlayer, video);
 
     // Show and animate in
     state.isMiniplayer = false;
@@ -8378,14 +8553,10 @@ function playVideo(video) {
     }
 
     // Playing a video is the STRONGEST browse signal, but it is still browsing:
-    // it counts, it does not generate. The old code fired /similar here on a 3s
-    // timer that was never cleared — clicking through five videos queued five
-    // concurrent calls and pushed five raw video TITLES into the topic pool.
+    // it counts, it does not generate.
     const playedTopic = video.discoveryTopic || video._topic || video.topic;
     if (playedTopic) recordTopicSignal(playedTopic, "play", undefined, state.currentView || "watch");
     markFeedEvent(video.id, "play");
-
-    renderQueueUI();
 }
 
 function ensureInlinePlayer() {
@@ -8444,8 +8615,10 @@ function ensureInlinePlayer() {
         }
     }
 
-    // Setup resizer dragging logic (pointer events)
+    // Setup resizer dragging logic (pointer events, rAF-throttled, persist on pointerup)
     let isDragging = false;
+    let resizeRaf = 0;
+    let pendingRightWidth = null;
     resizer.addEventListener("pointerdown", (e) => {
         e.preventDefault();
         isDragging = true;
@@ -8463,18 +8636,28 @@ function ensureInlinePlayer() {
         const minLeft = 400;  // minimum width of inline-player in px
 
         let rightWidth = rect.right - e.clientX;
-
         if (rightWidth < minRight) rightWidth = minRight;
         if (rect.width - rightWidth < minLeft) rightWidth = rect.width - minLeft;
 
-        mainContent.style.gridTemplateColumns = `1fr 6px ${rightWidth}px`;
-        localStorage.setItem("watch-sidebar-width", rightWidth);
+        pendingRightWidth = Math.round(rightWidth);
+        if (!resizeRaf) {
+            resizeRaf = requestAnimationFrame(() => {
+                resizeRaf = 0;
+                if (pendingRightWidth !== null) {
+                    mainContent.style.gridTemplateColumns = `1fr 6px ${pendingRightWidth}px`;
+                }
+            });
+        }
     });
 
     const stopDragging = (e) => {
         if (isDragging) {
             isDragging = false;
             resizer.classList.remove("dragging");
+            if (pendingRightWidth !== null) {
+                localStorage.setItem("watch-sidebar-width", String(pendingRightWidth));
+                pendingRightWidth = null;
+            }
             try {
                 resizer.releasePointerCapture(e.pointerId);
             } catch (err) {}
@@ -8556,6 +8739,8 @@ function setMiniplayerMode(enable) {
             mainContent.style.gridTemplateColumns = ""; // Restore full-width feed
         }
         updateMiniplayerButtonState(true);
+        // Miniplayer mode lets background preloading resume while browsing.
+        onPlaybackInactive();
     } else {
         document.body.classList.remove("miniplayer-mode");
         inlinePlayer.classList.remove("is-miniplayer");
@@ -8714,38 +8899,43 @@ function buildPlayerSidebarHtml(video, currentRating, isSubscribed, topicBtnHtml
     `;
 }
 
-// ── Stream Proxy Player (bypasses age restrictions) ─────────
-async function playViaStreamProxy(videoId, playerWrapper) {
+// ── Stream Proxy Player (bypasses age/embed restrictions) ─────────
+async function playViaStreamProxy(videoId, playerWrapper, reqSeq) {
+    const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
     debug(`[Stream Proxy] Attempting direct stream for ${videoId}...`);
-    
+
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3000); // 3s timeout
-    
+    _playStreamAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+
     try {
         const response = await fetch(`/scraper/stream/${videoId}`, {
             signal: controller.signal
         });
         clearTimeout(timeoutId);
-        
+        if (expectedSeq !== _playRequestSeq) return;
+
         if (!response.ok) {
             const errText = await response.text().catch(() => "");
             throw new Error(`Stream proxy returned ${response.status}: ${errText.substring(0, 200)}`);
         }
-        
+
         const streamInfo = await response.json();
-        
+        if (expectedSeq !== _playRequestSeq) return;
+
         if (!streamInfo.url) {
             throw new Error("No stream URL in response");
         }
-        
+
         debug(`[Stream Proxy] Got direct URL for ${videoId} (${streamInfo.width || "?"}x${streamInfo.height || "?"}, cached: ${streamInfo.cached})`);
-        
+
         // Destroy any existing YT player
         if (window.ytPlayer) {
             try { window.ytPlayer.destroy(); } catch (e) {}
             window.ytPlayer = null;
         }
-        
+        _ytCurrentVideoId = null;
+
         // Create native HTML5 video player
         playerWrapper.innerHTML = `
             <video id="yt-player-element"
@@ -8757,63 +8947,117 @@ async function playViaStreamProxy(videoId, playerWrapper) {
                    controlsList="nodownload">
                 Your browser does not support HTML5 video.
             </video>`;
-        
+
         const videoEl = playerWrapper.querySelector("video");
         if (videoEl) {
-            videoEl.addEventListener("play", () => updateMiniplayerPlayButton(true));
-            videoEl.addEventListener("pause", () => updateMiniplayerPlayButton(false));
+            videoEl.addEventListener("play", () => {
+                state.isVideoPlaying = true;
+                updateMiniplayerPlayButton(true);
+            });
+            videoEl.addEventListener("pause", () => {
+                state.isVideoPlaying = false;
+                updateMiniplayerPlayButton(false);
+                onPlaybackInactive();
+            });
 
             // Handle video end -> play next from queue
             videoEl.addEventListener("ended", () => {
+                state.isVideoPlaying = false;
+                onPlaybackInactive();
                 playNextFromQueue();
             });
-            
-            // Handle playback errors (likely CORS) -> fall back to YouTube embed
+
+            // Handle playback errors (likely CORS / 403) -> fall back to YouTube embed
             videoEl.addEventListener("error", (e) => {
+                if (expectedSeq !== _playRequestSeq) return;
                 console.warn(`[Stream Proxy] Video playback error for ${videoId}:`, e);
                 debug("[Stream Proxy] Falling back to YouTube embed due to playback error");
-                playViaYouTubeEmbed(videoId, playerWrapper);
+                playViaYouTubeEmbed(videoId, playerWrapper, expectedSeq);
             });
-            
+
             // Attempt to start playback
             videoEl.play().catch(err => {
                 console.warn(`[Stream Proxy] Autoplay blocked for ${videoId}:`, err.message);
-                // Don't fall back — user can click play manually
             });
         }
-        
+
         showToast("Playing via direct stream (bypasses restrictions)", "info");
-        
+
     } catch (err) {
         clearTimeout(timeoutId);
+        if (err && err.name === "AbortError" && expectedSeq !== _playRequestSeq) return;
         console.warn(`[Stream Proxy] Failed for ${videoId}:`, err.message);
-        throw err; // Propagate so the caller falls back to YouTube embed
+        throw err; // Propagate so the caller falls back
+    } finally {
+        if (_playStreamAbort === controller) _playStreamAbort = null;
     }
 }
 
-// ── YouTube IFrame API Embed (standard player) ──────────────
-function playViaYouTubeEmbed(videoId, playerWrapper) {
+function renderRestrictedVideoFallback(videoId, playerWrapper) {
+    const host = (playerWrapper && playerWrapper.querySelector("#yt-player-element")) || playerWrapper;
+    if (host) {
+        const target = host.id === "yt-player-element" && host.parentNode ? host.parentNode : host;
+        target.innerHTML = `
+            <div class="restricted-mode-panel" style="display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; min-height: 360px; background: var(--bg-elevated); border: 1px solid var(--card-border); border-radius: 8px; text-align: center; padding: 2rem;">
+                <div class="empty-icon">${icon("tv", 48)}</div>
+                <h3 style="margin-bottom: 0.5rem; color: var(--text-primary);">Playing in New Tab</h3>
+                <p style="color: var(--text-muted); margin-bottom: 1.5rem; max-width: 400px;">This video is restricted and has opened in a new tab.</p>
+                <button class="btn btn-primary" onclick="window.open('https://www.youtube.com/watch?v=${videoId}', '_blank'); if(window.logYouTubeLaunch) window.logYouTubeLaunch('${videoId}');">Re-open Tab</button>
+            </div>
+        `;
+    }
+    if (window.logYouTubeLaunch) window.logYouTubeLaunch(videoId);
+    window.open(`https://www.youtube.com/watch?v=${videoId}`, '_blank');
+}
+
+// ── YouTube IFrame API Embed (primary adaptive player, reused in-place) ──
+function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
+    const expectedSeq = typeof reqSeq === "number" ? reqSeq : _playRequestSeq;
+    if (expectedSeq !== _playRequestSeq) return;
     debug(`[Player] Using YouTube IFrame embed for ${videoId}`);
-    
-    // Clean up any HTML5 video element
+
+    // Clean up any HTML5 video element from a previous direct-stream fallback
     const existingVideo = playerWrapper.querySelector("video");
     if (existingVideo) {
         existingVideo.pause();
         existingVideo.src = "";
     }
-    
+
+    // Reuse existing YT.Player iframe via loadVideoById() instead of destroying
+    // and recreating the entire YouTube iframe on every video switch.
+    if (
+        !existingVideo &&
+        window.ytPlayer &&
+        typeof window.ytPlayer.loadVideoById === "function" &&
+        typeof window.ytPlayer.getIframe === "function"
+    ) {
+        try {
+            const iframe = window.ytPlayer.getIframe();
+            const isMounted = iframe && (!playerWrapper.contains || playerWrapper.contains(iframe) || iframe.parentNode === playerWrapper);
+            if (isMounted) {
+                _ytCurrentVideoId = videoId;
+                window.ytPlayer.loadVideoById(videoId);
+                return;
+            }
+        } catch (err) {
+            debug("[Player] Could not reuse existing ytPlayer, recreating:", err && err.message);
+        }
+    }
+
     playerWrapper.innerHTML = '<div id="yt-player-element" style="width: 100%; height: 100%; min-height: 360px;"></div>';
-    
+
     loadYouTubeApi().then((YT) => {
+        if (expectedSeq !== _playRequestSeq || !YT || !YT.Player) return;
         const playerEl = document.getElementById("yt-player-element");
         if (!playerEl) return;
-        
+
         // Clean up old player if it existed
         if (window.ytPlayer) {
             try { window.ytPlayer.destroy(); } catch (e) {}
             window.ytPlayer = null;
         }
-        
+
+        _ytCurrentVideoId = videoId;
         window.ytPlayer = new YT.Player('yt-player-element', {
             height: '100%',
             width: '100%',
@@ -8827,30 +9071,36 @@ function playViaYouTubeEmbed(videoId, playerWrapper) {
             events: {
                 onStateChange: (event) => {
                     if (event.data === YT.PlayerState.ENDED) {
+                        state.isVideoPlaying = false;
+                        onPlaybackInactive();
                         playNextFromQueue();
                     } else if (event.data === YT.PlayerState.PLAYING) {
+                        state.isVideoPlaying = true;
                         updateMiniplayerPlayButton(true);
                     } else if (event.data === YT.PlayerState.PAUSED) {
+                        state.isVideoPlaying = false;
                         updateMiniplayerPlayButton(false);
+                        onPlaybackInactive();
                     }
                 },
                 onError: (event) => {
-                    console.warn(`[Player] YouTube embed failed with error code ${event.data} for ${videoId}`);
-                    showToast("YouTube embed restricted. Opening popup...", "warning");
-                    
-                    const playerEl = document.getElementById("yt-player-element");
-                    if (playerEl && playerEl.parentNode) {
-                        playerEl.parentNode.innerHTML = `
-                            <div class="restricted-mode-panel" style="display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; min-height: 360px; background: var(--bg-elevated); border: 1px solid var(--card-border); border-radius: 8px; text-align: center; padding: 2rem;">
-                                <div class="empty-icon">${icon("tv", 48)}</div>
-                                <h3 style="margin-bottom: 0.5rem; color: var(--text-primary);">Playing in New Tab</h3>
-                                <p style="color: var(--text-muted); margin-bottom: 1.5rem; max-width: 400px;">This video is restricted and has opened in a new tab.</p>
-                                <button class="btn btn-primary" onclick="window.open('https://www.youtube.com/watch?v=${videoId}', '_blank'); if(window.logYouTubeLaunch) window.logYouTubeLaunch('${videoId}');">Re-open Tab</button>
-                            </div>
-                        `;
+                    const activeId = _ytCurrentVideoId || videoId;
+                    const code = event && event.data;
+                    console.warn(`[Player] YouTube embed failed with error code ${code} for ${activeId}`);
+                    // Codes 101 / 150 / 152 indicate owner embed restriction or age gate:
+                    // fall back to /scraper/stream automatically before opening a new tab.
+                    if (code === 101 || code === 150 || code === 152) {
+                        const fallbackSeq = _playRequestSeq;
+                        showToast("Embed restricted — trying direct stream...", "info");
+                        playViaStreamProxy(activeId, playerWrapper, fallbackSeq).catch(() => {
+                            if (fallbackSeq !== _playRequestSeq) return;
+                            showToast("YouTube embed restricted. Opening popup...", "warning");
+                            renderRestrictedVideoFallback(activeId, playerWrapper);
+                        });
+                        return;
                     }
-                    if (window.logYouTubeLaunch) window.logYouTubeLaunch(videoId);
-                    window.open(`https://www.youtube.com/watch?v=${videoId}`, '_blank');
+                    showToast("YouTube embed restricted. Opening popup...", "warning");
+                    renderRestrictedVideoFallback(activeId, playerWrapper);
                 }
             }
         });
@@ -8860,10 +9110,16 @@ function playViaYouTubeEmbed(videoId, playerWrapper) {
 function closePlayer() {
     const inlinePlayer = document.getElementById("inline-player");
     if (!inlinePlayer) return;
+    _playRequestSeq += 1;
+    if (_playStatsAbort) { try { _playStatsAbort.abort(); } catch (e) {} _playStatsAbort = null; }
+    if (_playStreamAbort) { try { _playStreamAbort.abort(); } catch (e) {} _playStreamAbort = null; }
+    _ytCurrentVideoId = null;
+
     document.body.classList.remove("watch-mode");
     document.body.classList.remove("miniplayer-mode");
     inlinePlayer.classList.remove("is-miniplayer");
     state.isMiniplayer = false;
+    state.isVideoPlaying = false;
     
     // Reset gridTemplateColumns on close
     const mainContent = document.querySelector(".main-content");
@@ -8874,7 +9130,9 @@ function closePlayer() {
     inlinePlayer.classList.add("closing");
     state.currentlyPlayingId = null;
     state.currentlyPlayingVideo = null;
+    onPlaybackInactive();
     setTimeout(() => {
+        if (state.currentlyPlayingId) return; // A new video started before close animation finished
         inlinePlayer.classList.add("hidden");
         inlinePlayer.classList.remove("closing");
         const pw = inlinePlayer.querySelector(".player-wrapper-box");
@@ -10913,18 +11171,28 @@ function showToast(message, type) {
 // Infinite scroll for search/topic/brainstorm views
 // Dual mechanism: IntersectionObserver (primary) + scroll listener (backup)
 let infiniteScrollObserver = null;
+let _infiniteScrollObservedTrigger = null;
+let _infiniteScrollAttachedSection = null;
 let smartFeedScrollThrottle = false;
 
 function setupInfiniteScroll() {
     const trigger = document.getElementById("infinite-scroll-trigger");
     const feedSection = document.querySelector(".feed-section");
     if (!trigger) return;
-    
-    // Disconnect old observer if any
+
+    // Idempotent: reuse existing observer + scroll listener across renderFeed() calls.
+    if (
+        infiniteScrollObserver &&
+        _infiniteScrollObservedTrigger === trigger &&
+        _infiniteScrollAttachedSection === (feedSection || null)
+    ) {
+        return;
+    }
+
     if (infiniteScrollObserver) {
         infiniteScrollObserver.disconnect();
     }
-    
+
     // Primary: IntersectionObserver
     infiniteScrollObserver = new IntersectionObserver((entries) => {
         entries.forEach(entry => {
@@ -10937,16 +11205,15 @@ function setupInfiniteScroll() {
         root: feedSection || null,
         rootMargin: "800px"
     });
-    
+
     infiniteScrollObserver.observe(trigger);
-    
-    // Backup: Throttled scroll listener on the feed-section
-    // This guarantees infinite scroll works even if the IO fails to re-fire
-    if (feedSection) {
-        // Remove any previously attached listener to avoid duplicates
+    _infiniteScrollObservedTrigger = trigger;
+
+    if (feedSection && _infiniteScrollAttachedSection !== feedSection) {
         feedSection.removeEventListener("scroll", handleFeedScroll);
         feedSection.addEventListener("scroll", handleFeedScroll, { passive: true });
     }
+    _infiniteScrollAttachedSection = feedSection || null;
 }
 
 function handleFeedScroll() {
@@ -11021,9 +11288,6 @@ function handleTriggerIntersection() {
     debug(`[Infinite Scroll] Fetching batch ${state.discoverBatchIndex + 1} (offset: ${offset}) for "${queryTerm}"`);
     fetchTopicSearchDiscovery(queryTerm, offset);
 }
-
-// Initialize infinite scroll on load
-document.addEventListener("DOMContentLoaded", setupInfiniteScroll);
 
 // AI Topic Brainstorming Features — powered by lazy-tool-service backend
 
@@ -14320,6 +14584,7 @@ function startGroundingInterval() {
     _groundingInterval = setInterval(() => {
         if (!state.settings.groundingEnabled) return;
         if (_groundingInProgress) return;
+        if (isWatchModePlaying()) return;
         if (!(state.smartFeedTopicsQueue || []).length) return;
         sweepGroundingVerdicts();   // expiry must not wait for a page load
         groundNextQueuedTopics();
@@ -14533,8 +14798,16 @@ let _emptyFallbackAt = 0;
 // a retry is already pending — re-arming would push a pending retry back.
 function armSmartFeedPreloadRetry() {
     if (state.smartFeedPreloadLoading || smartFeedPreloadTimeout) return;
+    if (isWatchModePlaying()) {
+        _deferredPreloadPending = true;
+        return;
+    }
     smartFeedPreloadTimeout = setTimeout(() => {
         smartFeedPreloadTimeout = null;
+        if (isWatchModePlaying()) {
+            _deferredPreloadPending = true;
+            return;
+        }
         fillSmartFeedPreloadBuffer();
     }, SMART_FEED_PRELOAD_COOLDOWN_MS);
 }
@@ -16943,11 +17216,40 @@ window.addEventListener("message", (event) => {
     handleExtensionSyncEvent(event.data.data);
 });
 
-// ── Ontology Graph Rendering ──
+// ── Ontology Graph Rendering (lazy-loads ontologyRenderer.js on demand) ──
+let _ontologyRendererLoadPromise = null;
+function ensureOntologyRendererLoaded() {
+    if (typeof OntologyGraphCanvas === "function") return Promise.resolve();
+    if (_ontologyRendererLoadPromise) return _ontologyRendererLoadPromise;
+    _ontologyRendererLoadPromise = new Promise((resolve, reject) => {
+        if (typeof document === "undefined" || !document.head) {
+            reject(new Error("document unavailable"));
+            return;
+        }
+        const ver = (document.documentElement && document.documentElement.getAttribute("data-asset-version")) || "";
+        const script = document.createElement("script");
+        script.src = ver ? `ontologyRenderer.js?v=${encodeURIComponent(ver)}` : "ontologyRenderer.js";
+        script.onload = () => resolve();
+        script.onerror = (err) => {
+            _ontologyRendererLoadPromise = null;
+            reject(err);
+        };
+        document.head.appendChild(script);
+    });
+    return _ontologyRendererLoadPromise;
+}
+
 function renderOntologyView() {
     const container = document.getElementById('ontology-graph-container');
     const statsEl = document.getElementById('ontology-stats');
     if (!container || !state.ontologyGraph) return;
+
+    if (typeof OntologyGraphCanvas !== "function") {
+        ensureOntologyRendererLoaded()
+            .then(() => renderOntologyView())
+            .catch(err => console.warn("[Ontology] Failed to load renderer:", err));
+        return;
+    }
 
     const gNodes = state.ontologyGraph.nodes || {};
     const gEdges = state.ontologyGraph.edges || {};
