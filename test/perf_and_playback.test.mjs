@@ -517,43 +517,62 @@ function bootRich({ fetchImpl } = {}) {
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(hR2.openCalls.length, 0, "discarded native video error after embed fallback does not trigger terminal popup");
 
-  // R1-F4: stale ENDED from old video_id on reused player must not close/advance
+  // R1-F4 & R3-F5: disable direct stream so second play truly reuses mounted YT.Player via loadVideoById
+  let reusedLoadCalls = 0;
+  let reportedVid = "vidOLD_STALE";
+  hR2.ctx.ytPlayer.loadVideoById = () => { reusedLoadCalls++; };
+  hR2.ctx.ytPlayer.getVideoData = () => ({ video_id: reportedVid });
+  hR2.state.settings.preferDirectStream = false;
   hR2.get("playVideo")({ id: "vidNEW_REUSED", title: "New", channelName: "C", channelId: "UC1" });
   await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(reusedLoadCalls, 1, "reused mounted YT.Player via loadVideoById");
   reusedStateCb({ data: 0, target: hR2.ctx.ytPlayer });
   assert.strictEqual(hR2.state.currentlyPlayingId, "vidNEW_REUSED", "stale ENDED for old video_id ignored on reused player");
+  // Positive control: ENDED for current video_id closes player
+  reportedVid = "vidNEW_REUSED";
+  reusedStateCb({ data: 0, target: hR2.ctx.ytPlayer });
+  assert.strictEqual(hR2.state.currentlyPlayingId, null, "current ENDED closes idle queue player");
 
   // R2-codex-2: failed iframe_api script is removed from DOM so retry injects a new script
   assert.strictEqual(h.doc.head.children.filter(c => c.tagName === "SCRIPT").length, 0, "failed iframe_api script removed from head");
 
-  // R1-F13: subscribing persists cache.lastSync = 0 to localStorage
+  // R1-F13 & R3-F1: subscribing persists lastSync=0 and fetchChannelFeedOnDemand caches into state.cache.videos
   hR2.state.cache = { videos: {}, lastSync: Date.now() };
   hR2.get("toggleChannelSubscription")("UC_FRESH_SUB", "Fresh Sub");
   const persistedCache = JSON.parse(hR2.storage.get("wallgarden_default_cache") || "{}");
   assert.strictEqual(persistedCache.lastSync, 0, "subscribing persists lastSync=0 to storage");
+  hR2.state.tempChannelFeeds = { UC_FRESH_SUB: { name: "Fresh Sub", videos: [{ id: "vF1", title: "Fresh", channelName: "Fresh Sub", channelId: "UC_FRESH_SUB", duration: 200 }] } };
+  let onDemandCalls = 0;
+  hR2.get("fetchChannelFeedOnDemand = () => { globalThis.__odCalls = (globalThis.__odCalls || 0) + 1; }");
+  hR2.get("renderCard = () => {}");
+  hR2.state.currentView = "channel_UC_FRESH_SUB";
+  hR2.get("renderChannelDetailView")(hR2.doc.getElementById("video-grid"), hR2.doc.getElementById("shorts-shelf"), hR2.doc.getElementById("shorts-grid"), hR2.doc.getElementById("empty-state"));
+  onDemandCalls = hR2.ctx.__odCalls || 0;
+  assert.strictEqual(onDemandCalls, 0, "newly subscribed channel uses tempChannelFeeds without infinite refetch loop");
 
-  // R2-codex-3: storage quota throw during rating_states persist does not poison retry of same doc
+  // R2-codex-3 & R3-F2: storage quota throw during derived video_ratings write rolls back ratingStates so retry recovers
   let failOnce = true;
   const origSetItem = hR2.ctx.localStorage.setItem;
   hR2.ctx.localStorage.setItem = (k, v) => {
-    if (failOnce && k.includes("rating_states")) { failOnce = false; throw new Error("QuotaExceededError"); }
+    if (failOnce && k.includes("video_ratings")) { failOnce = false; throw new Error("QuotaExceededError"); }
     return origSetItem(k, v);
   };
   await hR2.get("pullRemoteState")();
-  assert.strictEqual(hR2.state.videoRatings["vidRetry"], undefined, "failed persist left rating unapplied");
+  assert.strictEqual(hR2.state.ratingStates["vidRetry"], undefined, "failed derived write rolls back ratingStates");
   await hR2.get("pullRemoteState")();
   assert.strictEqual(hR2.state.videoRatings["vidRetry"], 5, "retry after quota recovery applies rating");
 
-  // R2-codex-4: search displays up to 120 sub cards; video #121 is NOT suppressed in streamed public results
+  // R2-codex-4 & R3-F3: search displays up to 120 sub cards; public result matching sub #124 survives rerender
   hR2.get("renderCard = () => {}");
   hR2.state.currentView = "search_craft";
   hR2.state.cache.videos = {
     UC1: Array.from({ length: 125 }, (_, i) => ({ id: "subC" + i, title: "craft video " + i, channelName: "C1", channelId: "UC1", duration: 300 }))
   };
+  hR2.get("sessionTopicSearchCache['craft'] = [{ id: 'subC124', title: 'craft video 124', channelName: 'C1', channelId: 'UC1', duration: 300 }]");
   hR2.get("renderSearchView")(hR2.doc.getElementById("video-grid"), hR2.doc.getElementById("shorts-shelf"), hR2.doc.getElementById("shorts-grid"), hR2.doc.getElementById("empty-state"));
   assert.strictEqual(hR2.get("_displayedSearchVideoIds.has('subC0')"), true, "rendered sub card #0 tracked");
-  assert.strictEqual(hR2.get("_displayedSearchVideoIds.has('subC124')"), false, "unrendered sub card #124 not suppressed");
-  console.log("✅ Round 1 & Round 2 regression checks passed");
+  assert.strictEqual(hR2.get("_displayedSearchVideoIds.has('subC124')"), true, "public result matching unrendered sub #124 survives rerender");
+  console.log("✅ Round 1, Round 2 & Round 3 regression checks passed");
 }
 
 console.log("\nAll Performance & Playback tests passed.");

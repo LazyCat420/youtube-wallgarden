@@ -4122,7 +4122,8 @@ function wakeSmartFeedAfterSync(positiveTopicsBefore) {
 }
 
 function _wgApplyRemoteRatings(ratings) {
-    const nextStates = { ...(state.ratingStates || {}) };
+    const prevStates = state.ratingStates || {};
+    const nextStates = { ...prevStates };
     const changed = new Set();
     let ratingStatesMutated = false;
     Object.entries(ratings).forEach(([id, rec]) => {
@@ -4135,9 +4136,14 @@ function _wgApplyRemoteRatings(ratings) {
         }
     });
     if (ratingStatesMutated) {
-        persistField("rating_states", nextStates);
-        state.ratingStates = nextStates;
-        _wgRebuildFromRatingStates(changed);
+        try {
+            persistField("rating_states", nextStates);
+            state.ratingStates = nextStates;
+            _wgRebuildFromRatingStates(changed);
+        } catch (err) {
+            state.ratingStates = prevStates;
+            throw err;
+        }
     }
     if (changed.size > 0 && typeof document !== "undefined") {
         changed.forEach(vidId => syncVideoCardRatingUI(vidId));
@@ -4209,59 +4215,42 @@ function _wgApplyRemoteBlockedChannels(blockedChannels) {
     if (tombsChanged) persistField("blocked_channel_tombstones", tombs);
 }
 
+function _wgMergeSimpleLww(incoming, stateKey, onSave) {
+    if (!incoming || typeof incoming !== "object") return;
+    if (!state[stateKey]) state[stateKey] = {};
+    if (_wgMergeLwwInto(state[stateKey], incoming)) onSave();
+}
+
 function _wgApplyRemoteSimpleFields(fields) {
     if (typeof fields.resetAt === "number" && fields.resetAt > (state.resetAt || 0)) {
         state.resetAt = fields.resetAt;
         persistField("reset_at", state.resetAt);
         const signals = state.topicSignals || {};
-        Object.keys(signals).forEach(k => {
-            if ((signals[k].t || 0) < state.resetAt) delete signals[k];
-        });
+        Object.keys(signals).forEach(k => { if ((signals[k].t || 0) < state.resetAt) delete signals[k]; });
         persistField("topic_signals", state.topicSignals);
     }
     if (fields.topicSignals) {
         const live = {};
-        Object.entries(fields.topicSignals).forEach(([k, rec]) => {
-            if (rec && (rec.t || 0) >= (state.resetAt || 0)) live[k] = rec;
-        });
+        Object.entries(fields.topicSignals).forEach(([k, rec]) => { if (rec && (rec.t || 0) >= (state.resetAt || 0)) live[k] = rec; });
         const beforeSignals = JSON.stringify(state.topicSignals || {});
         state.topicSignals = mergeTopicSignals(state.topicSignals, live);
-        if (JSON.stringify(state.topicSignals || {}) !== beforeSignals) {
-            persistField("topic_signals", state.topicSignals);
-        }
+        if (JSON.stringify(state.topicSignals || {}) !== beforeSignals) persistField("topic_signals", state.topicSignals);
     }
     if (fields.queue) {
-        const nextQueue = { ...(state.queueStates || {}) };
+        const prevQueue = state.queueStates || {};
+        const nextQueue = { ...prevQueue };
         if (_wgMergeLwwInto(nextQueue, fields.queue)) {
-            persistField("queue_states", nextQueue);
-            state.queueStates = nextQueue;
-            _wgRebuildQueue();
+            try { persistField("queue_states", nextQueue); state.queueStates = nextQueue; _wgRebuildQueue(); }
+            catch (err) { state.queueStates = prevQueue; throw err; }
         }
     }
-    if (fields.playlists) {
-        if (_wgMergeIncomingPlaylists(fields.playlists)) {
-            persistField("playlist_states", state.playlistStates);
-            _wgRebuildPlaylists();
-        }
+    if (fields.playlists && _wgMergeIncomingPlaylists(fields.playlists)) {
+        persistField("playlist_states", state.playlistStates);
+        _wgRebuildPlaylists();
     }
-    if (fields.avoided) {
-        if (!state.avoidedVideos) state.avoidedVideos = {};
-        if (_wgMergeLwwInto(state.avoidedVideos, fields.avoided)) saveAvoidedVideos();
-    }
-    if (fields.rejectedFacets) {
-        if (!state.rejectedFacets) state.rejectedFacets = {};
-        if (_wgMergeLwwInto(state.rejectedFacets, fields.rejectedFacets)) {
-            persistField("rejected_facets", state.rejectedFacets);
-        }
-    }
-    // Merge learned negatives BEFORE blocks: a block's fallback signature
-    // must not stamp over a richer synced signature with the same `t`.
-    if (fields.channel_negatives && typeof fields.channel_negatives === "object") {
-        if (!state.channelNegatives) state.channelNegatives = {};
-        if (_wgMergeLwwInto(state.channelNegatives, fields.channel_negatives)) {
-            persistField("channel_negatives", state.channelNegatives);
-        }
-    }
+    _wgMergeSimpleLww(fields.avoided, "avoidedVideos", () => saveAvoidedVideos());
+    _wgMergeSimpleLww(fields.rejectedFacets, "rejectedFacets", () => persistField("rejected_facets", state.rejectedFacets));
+    _wgMergeSimpleLww(fields.channel_negatives, "channelNegatives", () => persistField("channel_negatives", state.channelNegatives));
 }
 
 function _wgApplyRemoteFields(fields) {
@@ -7093,10 +7082,13 @@ async function fetchChannelFeedOnDemand(channelId, channelName) {
         const { feedTitle, videos } = parseYouTubeRssXml(xmlText, channelId, channelName, false);
 
         state.tempChannelFeeds = state.tempChannelFeeds || {};
-        state.tempChannelFeeds[channelId] = {
-            name: feedTitle,
-            videos: videos
-        };
+        state.tempChannelFeeds[channelId] = { name: feedTitle, videos };
+        if (isChannelSubscribed(channelId, feedTitle)) {
+            if (!state.cache) state.cache = { videos: {}, lastSync: 0 };
+            if (!state.cache.videos) state.cache.videos = {};
+            state.cache.videos[channelId] = videos;
+            saveCache();
+        }
 
         navigateToChannel(channelId, feedTitle);
     } catch (err) {
@@ -7738,10 +7730,13 @@ function renderChannelDetailView(grid, shortsShelf, shortsGrid, emptyState) {
     let channelName = document.getElementById("current-view-title").textContent || "Channel";
 
     if (isSubscribed) {
-        channelVideos = state.cache.videos[channelId] || [];
         const channel = state.channels.find(ch => ch.id === channelId);
         if (channel) channelName = channel.name;
-        if (!state.cache.videos[channelId]) {
+        if (state.cache.videos && state.cache.videos[channelId]) {
+            channelVideos = state.cache.videos[channelId];
+        } else if (state.tempChannelFeeds && state.tempChannelFeeds[channelId]) {
+            channelVideos = state.tempChannelFeeds[channelId].videos;
+        } else {
             fetchChannelFeedOnDemand(channelId, channelName);
             return;
         }
@@ -7884,26 +7879,22 @@ function renderSearchView(grid, shortsShelf, shortsGrid, emptyState) {
         fetchTopicSearchDiscovery(queryTerm);
     }
 
+    const subShorts = state.settings.muteShorts ? [] : allVideos.filter(isShortVideo);
+    allVideos = allVideos.filter(v => !isShortVideo(v)).slice(0, 120);
+    const visibleSubIds = new Set([...allVideos, ...subShorts].map(sv => sv.id));
+
     let discoverVideos = [];
     if (sessionTopicSearchCache[queryTerm]) {
-        const subIds = new Set(allVideos.map(sv => sv.id));
         discoverVideos = dropBlockedAndLowScore(sessionTopicSearchCache[queryTerm].map(v => {
             const evaluation = getScoreAndMatches(v);
             return { ...v, score: evaluation.score, matchedTopics: evaluation.matches };
-        })).filter(dv => !subIds.has(dv.id));
+        })).filter(dv => !visibleSubIds.has(dv.id));
         sortVideosForFeed(discoverVideos, compareScoreDesc);
     }
 
-    let allShorts = [];
-    if (state.settings.muteShorts) {
-        allVideos = allVideos.filter(v => !isShortVideo(v));
-        discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
-    } else {
-        allShorts = [...allVideos.filter(isShortVideo), ...discoverVideos.filter(isShortVideo)];
-        allVideos = allVideos.filter(v => !isShortVideo(v));
-        discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
-    }
-    _displayedSearchVideoIds = new Set([...allVideos.slice(0, 120), ...discoverVideos, ...allShorts].map(v => v.id));
+    const allShorts = state.settings.muteShorts ? [] : [...subShorts, ...discoverVideos.filter(isShortVideo)];
+    discoverVideos = discoverVideos.filter(v => !isShortVideo(v));
+    _displayedSearchVideoIds = new Set([...allVideos, ...discoverVideos, ...allShorts].map(v => v.id));
 
     const isSearchLoading = topicSearchLoading[queryTerm];
     if (allVideos.length === 0 && discoverVideos.length === 0 && isSearchLoading) {
@@ -8684,6 +8675,11 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
 
         _ytCurrentVideoId = videoId;
         _ytActiveSeq = expectedSeq;
+        const isActiveYtEvent = (event) => {
+            if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return false;
+            const evVid = event && event.target && typeof event.target.getVideoData === "function" && event.target.getVideoData()?.video_id;
+            return !(evVid && _ytCurrentVideoId && evVid !== _ytCurrentVideoId);
+        };
         const playerInstance = new YT.Player('yt-player-element', {
             height: '100%',
             width: '100%',
@@ -8691,9 +8687,7 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
             playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1 },
             events: {
                 onStateChange: (event) => {
-                    if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return;
-                    const evVid = event && event.target && typeof event.target.getVideoData === "function" && event.target.getVideoData()?.video_id;
-                    if (evVid && _ytCurrentVideoId && evVid !== _ytCurrentVideoId) return;
+                    if (!isActiveYtEvent(event)) return;
                     if (event.data === YT.PlayerState.ENDED) {
                         state.isVideoPlaying = false;
                         onPlaybackInactive();
@@ -8708,9 +8702,7 @@ function playViaYouTubeEmbed(videoId, playerWrapper, reqSeq) {
                     }
                 },
                 onError: (event) => {
-                    if (window.ytPlayer !== playerInstance || !state.currentlyPlayingId || _ytActiveSeq !== _playRequestSeq) return;
-                    const evVid = event && event.target && typeof event.target.getVideoData === "function" && event.target.getVideoData()?.video_id;
-                    if (evVid && _ytCurrentVideoId && evVid !== _ytCurrentVideoId) return;
+                    if (!isActiveYtEvent(event)) return;
                     const activeId = _ytCurrentVideoId || videoId;
                     const code = event && event.data;
                     console.warn(`[Player] YouTube embed failed with error code ${code} for ${activeId}`);
@@ -14836,14 +14828,7 @@ function renderSmartFeedSkeletons(suggestionsGrid) {
     for (let i = 0; i < 12; i++) {
         const skeleton = document.createElement("div");
         skeleton.className = "video-card skeleton-card";
-        skeleton.innerHTML = `
-            <div class="skeleton-thumbnail"></div>
-            <div class="skeleton-details">
-                <div class="skeleton-text title" style="width: 90%;"></div>
-                <div class="skeleton-text title" style="width: 70%;"></div>
-                <div class="skeleton-text meta" style="width: 40%; margin-top: 1rem;"></div>
-            </div>
-        `;
+        skeleton.innerHTML = `<div class="skeleton-thumbnail"></div><div class="skeleton-details"><div class="skeleton-text title" style="width: 90%;"></div><div class="skeleton-text title" style="width: 70%;"></div><div class="skeleton-text meta" style="width: 40%; margin-top: 1rem;"></div></div>`;
         fragment.appendChild(skeleton);
     }
     suggestionsGrid.appendChild(fragment);

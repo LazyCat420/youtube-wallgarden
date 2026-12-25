@@ -394,7 +394,7 @@ def post_feed_candidates(body: dict = Body(default={})):
 
 
 def _if_none_match_matches(header_value: str, current_etag: str) -> bool:
-    """RFC 9110 §13.1.2 weak comparison for If-None-Match (handles '*' and quoted lists)."""
+    """RFC 9110 §13.1.2 & §5.6.1.2 weak comparison for If-None-Match (handles '*', quoted lists, empty elements)."""
     raw = (header_value or "").strip()
     if not raw:
         return False
@@ -403,16 +403,19 @@ def _if_none_match_matches(header_value: str, current_etag: str) -> bool:
     target_match = re.fullmatch(r'(?:W/)?"([^"]*)"', current_etag.strip())
     target_opaque = target_match.group(1) if target_match else current_etag.strip().strip('"')
     pos = 0
+    matched = False
     for m in re.finditer(r'(?:W/)?"([^"]*)"', raw):
-        between = raw[pos:m.start()].strip()
-        if pos > 0 and between != ",":
+        between = raw[pos:m.start()]
+        if not re.fullmatch(r'[\s,]*', between):
             return False
-        if pos == 0 and between:
+        if pos > 0 and "," not in between:
             return False
         if m.group(1) == target_opaque:
-            return True
+            matched = True
         pos = m.end()
-    return False
+    if pos == 0 or not re.fullmatch(r'[\s,]*', raw[pos:]):
+        return False
+    return matched
 
 
 # The {profile} segment is accepted for URL/nginx compatibility but ignored:

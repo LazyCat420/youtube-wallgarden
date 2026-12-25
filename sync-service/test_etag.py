@@ -64,6 +64,14 @@ def test_get_state_etag_and_304_not_modified():
         )
         assert isinstance(r200_comma, dict) and r200_comma["updatedAt"] == "2026-12-25T02:00:00+00:00"
 
+        # RFC 9110 §5.6.1.2 empty comma-separated list members outside quotes are ignored
+        r304_empty_members = sync_main.get_state(
+            "global",
+            request=_FakeReq({"if-none-match": ', "old", , "2026-12-25T02:00:00+00:00", '}),
+            response=Response(),
+        )
+        assert isinstance(r304_empty_members, Response) and r304_empty_members.status_code == 304
+
         fake_doc = {
             "updatedAt": "2026-12-25T02:05:00+00:00",
             "ratings": {"vid1": {"r": 5, "t": 200}},
