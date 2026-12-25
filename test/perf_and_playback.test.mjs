@@ -395,10 +395,92 @@ function bootRich({ fetchImpl } = {}) {
   const selfBtnTarget = { nodeType: 1, closest: (sel) => (sel.includes(".wg-save-wrap") ? {} : null) };
   observerCb([{ target: playerTarget, addedNodes: [] }, { target: selfBtnTarget, addedNodes: [] }]);
   assert.strictEqual(scheduledWork, before, "player and extension-owned button mutations do not schedule work");
+  // Non-player mutations on /shorts with filterComments=true schedule maintenance
   const commentTarget = { nodeType: 1, closest: () => null };
   observerCb([{ target: commentTarget, addedNodes: [{ nodeType: 1 }] }]);
   assert.ok(scheduledWork > before, "non-player mutations on /shorts with filterComments=true schedule maintenance");
-  console.log("✅ extension unified MutationObserver skips player/self mutations and covers Shorts comments");
+
+  // R1-F20: FYP card without video link is NOT marked wgFypObserved until link mounts
+  const shellCard = { dataset: {}, querySelector: () => null };
+  ctx.observeFypCardElements([shellCard]);
+  assert.strictEqual(shellCard.dataset.wgFypObserved, undefined, "linkless card shell not prematurely marked observed");
+  const populatedCard = { dataset: {}, querySelector: () => ({ getAttribute: () => "/watch?v=dQw4w9WgXcQ" }) };
+  ctx.observeFypCardElements([populatedCard]);
+  assert.strictEqual(populatedCard.dataset.wgFypObserved, "true", "populated card marked observed");
+  console.log("✅ extension unified MutationObserver skips player/self mutations, covers Shorts comments, and defers linkless FYP cards");
+}
+
+// 9. Additional Round 1 regression checks: API load failure fallback (R1-F3), late onError after close (R1-F4),
+//    markVideoWatched push (R1-F6), failed merge validator safety (R1-F7), same-name multi-ID block (R1-F11),
+//    extension rating delegation (R1-F15), and replenishSmartFeed rejected-facet gate (R1-F32)
+{
+  // R1-F3: loadYouTubeApi script onerror clears ytApiPromise and falls back to stream proxy
+  const fetches = [];
+  const h = bootRich({
+    fetchImpl: async (url) => {
+      fetches.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ url: "https://cdn.example/api-fallback.mp4" }) };
+    }
+  });
+  h.get("playVideo")({ id: "vidAPIERR01", title: "API Err", channelName: "C", channelId: "UC1" });
+  const scriptEl = h.doc.head.children.find(c => c.tagName === "SCRIPT");
+  assert.ok(scriptEl && typeof scriptEl.onerror === "function", "iframe_api script has onerror handler");
+  scriptEl.onerror();
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(h.get("ytApiPromise"), null, "ytApiPromise cleared after load failure");
+  assert.ok(fetches.some(u => u.includes("/scraper/stream/vidAPIERR01")), "API load failure falls back to direct stream");
+
+  // R1-F4: late YT.Player onError after closePlayer() does NOT open New Tab
+  let lateErr = null;
+  const h4 = bootRich();
+  h4.ctx.YT = {
+    PlayerState: { PLAYING: 1, PAUSED: 2, ENDED: 0 },
+    Player: class { constructor(_id, opts) { lateErr = opts.events.onError; } destroy() {} }
+  };
+  h4.get("playVideo")({ id: "vidCLOSE001", title: "Close Test", channelName: "C", channelId: "UC1" });
+  await new Promise(r => setTimeout(r, 10));
+  h4.get("closePlayer")();
+  lateErr({ data: 150 });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(h4.openCalls.length, 0, "late onError after closePlayer does not open New Tab");
+
+  // R1-F6: markVideoWatched schedules a debounced remote push
+  const tBeforeWatch = h4.timeouts.length;
+  h4.get("markVideoWatched")("vidWATCH999");
+  assert.ok(h4.timeouts.length > tBeforeWatch, "markVideoWatched schedules remote push");
+
+  // R1-F7: failed merge does NOT commit _lastRemoteSyncUpdatedAt
+  const h7 = bootRich({
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      json: async () => ({ fields: { ratings: { a: { r: 5, t: 1 } } }, updatedAt: "2026-12-25T99:00:00Z" })
+    })
+  });
+  h7.get("_wgApplyRemoteFields = () => { throw new Error('quota exceeded'); }");
+  await h7.get("pullRemoteState")();
+  assert.strictEqual(h7.get("_lastRemoteSyncUpdatedAt"), null, "failed merge must not commit validator");
+
+  // R1-F11: blocking two distinct channel IDs with the same name blocks both
+  assert.strictEqual(h4.get("blockChannelByInfo")("UC_DUP_1", "Shared Name"), true);
+  assert.strictEqual(h4.get("blockChannelByInfo")("UC_DUP_2", "Shared Name"), true, "second distinct ID with same name is also blocked");
+  assert.strictEqual(h4.get("isChannelBlocked")("UC_DUP_2", "Shared Name"), true);
+
+  // R1-F15: extension DISLIKE / UNDISLIKE delegates to applyVideoRating
+  h4.get("handleExtensionSyncEvent")({ action: "DISLIKE", videoId: "vidEXT01", title: "Ext", channelName: "ExtCh", channelId: "UCEXT" });
+  assert.strictEqual(h4.state.videoRatings["vidEXT01"], -5);
+  h4.get("handleExtensionSyncEvent")({ action: "UNDISLIKE", videoId: "vidEXT01", title: "Ext", channelName: "ExtCh", channelId: "UCEXT" });
+  assert.strictEqual(h4.state.videoRatings["vidEXT01"], undefined);
+
+  // R1-F32: replenishSmartFeed drops rejected-facet candidates via isSmartFeedCardAllowed
+  h4.state.rejectedFacets = { forbiddenfacet: { t: Date.now() } };
+  h4.state.smartFeedVideos = [];
+  h4.state.smartFeedSuggestionPool = [
+    { id: "vidBADFACET", title: "A ForbiddenFacet video", channelName: "C1", _topic: "craft", _rankScore: 10 },
+    { id: "vidGOODFACET", title: "A Clean Pottery video", channelName: "C2", _topic: "pottery", _rankScore: 10 }
+  ];
+  await h4.get("replenishSmartFeed")(2, false);
+  assert.ok(!h4.state.smartFeedVideos.some(v => v.id === "vidBADFACET"), "replenishSmartFeed drops rejected-facet candidate");
+  console.log("✅ Round 1 regression checks (API fallback, late event, watched push, merge validator, multi-ID block, ext rating, replenish facet)");
 }
 
 console.log("\nAll Performance & Playback tests passed.");

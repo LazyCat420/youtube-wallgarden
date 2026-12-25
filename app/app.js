@@ -7776,8 +7776,9 @@ function renderChannelDetailView(grid, shortsShelf, shortsGrid, emptyState) {
         });
     }
     headerActions.querySelector(".btn-header-block").addEventListener("click", () => {
-        blockChannelByInfo(channelId, channelName);
-        showToast(`Blocked ${channelName}`, "danger");
+        if (blockChannelByInfo(channelId, channelName) || isChannelBlocked(channelId, channelName)) {
+            showToast(`Blocked ${channelName}`, "danger");
+        }
         restoreViewBeforeInspect();
         renderFeed();
     });
