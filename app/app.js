@@ -2491,13 +2491,13 @@ function sweepExpiredCachesOnBoot(rawChannels, rawTopics, rawBlocked) {
     // Discard expired cached suggestions older than 3 days or belonging to ignored topics.
     (state.smartFeedSuggestionPool || []).forEach(v => { delete v._score; delete v._matchedTopics; });
     const threeDaysAgo = now - (3 * 24 * 60 * 60 * 1000);
-    const poolLikeCounts = buildTopicLikeCounts();
+    const poolLikeCounts = buildTopicLikeCounts(), poolLikedChans = new Set(getLikedChannelAffinity().keys());
     const initialPoolSize = state.smartFeedSuggestionPool.length;
     state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => {
         if (!v.crawledAt || v.crawledAt <= threeDaysAgo) return false;
         const vt = normalizeTopic(v._topic || v.discoveryTopic || "");
         if (vt && isIgnoredTopic(vt, poolLikeCounts)) return false;
-        return true;
+        return !discoveryQualityFloorReason(v, { gossipMusicTopic: isMusicDiscoveryTopic(vt), likedChannelSupply: false }, poolLikedChans.has((v.channelName || "").toLowerCase()));
     });
     if (state.smartFeedSuggestionPool.length !== initialPoolSize) {
         debug(`[Smart Feed] Discarded ${initialPoolSize - state.smartFeedSuggestionPool.length} expired/ignored suggestions.`);
@@ -3029,11 +3029,20 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
 const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
-const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video))?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b)/i;
+const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|\blyrics\s*$|\bvs\.?\b|\bmashups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bpart\s+\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,2}\b|\bshort\s+form\b|^.+\bmusic\s+video$)/i;
 const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
 function isNoisyArtifactTopic(phrase) {
     const norm = normalizeTopic(phrase);
     return !!norm && (NOISY_ARTIFACT_RE.test(norm) || (NOISY_ACADEMIC_SUFFIX_RE.test(norm) && !NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a))));
+}
+function isPurgeableNoisyTopic(phrase, rec) { return !(rec && rec.origin === "hand") && isNoisyArtifactTopic(phrase); }
+function isSkippedMinedPhrase(phrase, prior) { return !phrase || isBurned(phrase) || isPurgeableNoisyTopic(phrase, prior); }
+function copyRetiredFields(rec2, prev) {
+    if (!prev || !isTopicRetired(prev)) return;
+    rec2.retiredAt = prev.retiredAt; rec2.retiredBy = prev.retiredBy; rec2.role = "adjacent"; rec2.bornRole = "adjacent";
+    if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil;
+    if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt;
+    if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
 }
 function existingTopicsForMining(limit = 50) {
     return (state.topics || []).filter(t => t && t.phrase && t.weight > 0 && !isTooBroadTopic(t.phrase) && !isNoisyArtifactTopic(t.phrase)).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, limit).map(t => t.phrase);
@@ -3077,7 +3086,11 @@ function purgeUnearnedTopics() {
             if (t.weight < 0 || t.origin === "hand" || !isNoisyArtifactTopic(t.phrase)) return true;
             droppedNoisy.push(t.phrase); return false;
         });
-        if (droppedNoisy.length && Array.isArray(state.smartFeedTopicsQueue)) { const ns = new Set(droppedNoisy.map(normalizeTopic)); state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(q => !ns.has(normalizeTopic(q))); }
+        if (droppedNoisy.length) {
+            const ns = new Set(droppedNoisy.map(normalizeTopic));
+            if (Array.isArray(state.smartFeedTopicsQueue)) state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(q => !ns.has(normalizeTopic(q)));
+            if (Array.isArray(state.likedTopics)) { state.likedTopics = state.likedTopics.filter(lt => !ns.has(normalizeTopic(lt))); saveLikedTopics(); }
+        }
     }
     // Retire (demote, never delete) broad topics with no earned evidence.
     // The sweep never refuses: over budget it retires the most-shown share and
@@ -3162,6 +3175,7 @@ function resetDiscoveryFeed(opts) {
     earned.forEach(k => {
         if (negativeKeys.has(k)) return;
         const prev = previous.get(k);
+        if (isPurgeableNoisyTopic(k, prev)) return;
         const likes = likeCounts[k] || 0;
         const rec = (state.topicSignals || {})[k];
         const playProven = rec && rec.lastPlayAt && (now - rec.lastPlayAt) <= PROVEN_PLAY_TTL_MS;
@@ -3195,15 +3209,7 @@ function resetDiscoveryFeed(opts) {
         if (prev && prev.graduatedAt) rec2.graduatedAt = prev.graduatedAt;
         if (prev && prev.earnedAt) rec2.earnedAt = prev.earnedAt;
         else if (plays > 0) rec2.earnedAt = now;
-        if (prev && isTopicRetired(prev)) {
-            rec2.retiredAt = prev.retiredAt;
-            if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil;
-            rec2.retiredBy = prev.retiredBy;
-            if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt;
-            if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
-            rec2.role = "adjacent";
-            rec2.bornRole = "adjacent";
-        }
+        copyRetiredFields(rec2, prev);
         kept.push(rec2);
     });
 
@@ -5316,7 +5322,7 @@ function switchProfile(profileName) {
 
     // Load new profile and immediately seed LWW shadows so deletions before
     // the first sync pull are tombstoned accurately.
-    loadState();
+    loadState(); purgeUnearnedTopics();
     seedSyncShadows();
 
     // Reload Discover view's profile-scoped categories/topics/boosts AFTER
@@ -11399,13 +11405,8 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
     ratedTopics.forEach(rt => {
         const raw = (typeof rt === "string") ? { topic: rt } : (rt || {});
         const phrase = normalizeTopic(raw.topic);
-        if (!phrase || isBurned(phrase)) return;
-        const existingHand = state.topics.find(t => normalizeTopic(t.phrase) === phrase && t.origin === "hand");
-        // Earned evidence outranks the specificity verdict. isBroadTopicEarned
-        // is the definition the queue and the sweep use (plays, likes, stamps);
-        // intake adds the two signals only it can see — an open, and this like
-        // being the phrase's second liked video.
-        const prior = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
+        const prior = findStateTopic(phrase), existingHand = prior && prior.origin === "hand";
+        if (isSkippedMinedPhrase(phrase, prior)) return;
         const earnedNow = isBroadTopicEarned(phrase, likeCounts, prior) ||
             topicSignalTotal(phrase, "open") > 0 ||
             (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2;
@@ -13205,8 +13206,7 @@ async function fetchVideosForTopic(topic, opts) {
     let videos = [];
     let success = false;
     const fetchCountPerRequest = 10;
-    const policy = getTopicPolicy(topic);
-    const fast = !!(opts && opts.fast === true);
+    const policy = getTopicPolicy(topic), fast = !!(opts && opts.fast === true), startProfile = state.currentProfile, startGen = _preloadGeneration;
     
     if (state.settings.useYtdlp) {
         try {
@@ -13384,17 +13384,20 @@ async function fetchVideosForTopic(topic, opts) {
         }
     }
     
-    if (videos.length > 0) { checkTopicSupplyQuality(topic, videos); return gateAndRankDiscoveryVideos(videos, topic, policy); }
+    if (videos.length > 0) { if (state.currentProfile === startProfile && _preloadGeneration === startGen) checkTopicSupplyQuality(topic, videos); return gateAndRankDiscoveryVideos(videos, topic, policy); }
     return [];
 }
 
 function isProtectedCoreTopic(topic) {
     const norm = normalizeTopic(topic);
-    return !norm || !!(state.topics || []).find(t => t && normalizeTopic(t.phrase) === norm && t.origin === "hand") || !!getLikedChannelAffinity().has(norm);
+    if (!norm) return true;
+    const entry = findStateTopic(norm);
+    return (entry && entry.origin === "hand") || !!getLikedChannelAffinity().has(norm);
 }
 
 function checkTopicSupplyQuality(topic, videos) {
-    if (!Array.isArray(videos) || videos.length < 4 || isProtectedCoreTopic(topic) || videos.every(v => v && (v._form === "liked-channel" || v._form === "liked-channel-finance"))) return null;
+    const norm = normalizeTopic(topic);
+    if (!Array.isArray(videos) || videos.length < 3 || isProtectedCoreTopic(topic) || isGroundingVerdictFresh(norm, Date.now()) || videos.every(v => v && (v._form === "liked-channel" || v._form === "liked-channel-finance"))) return null;
     const sigCounts = new Map(), finiteViews = [];
     let maxSig = 0;
     for (let i = 0; i < videos.length; i++) {
@@ -13404,12 +13407,8 @@ function checkTopicSupplyQuality(topic, videos) {
         const vc = Number(v.viewCount);
         if (Number.isFinite(vc) && vc > 0) finiteViews.push(vc);
     }
-    let verdict = maxSig / videos.length >= 0.6 ? "SLOP" : null;
-    if (!verdict && finiteViews.length >= 4) {
-        finiteViews.sort((a, b) => a - b);
-        const mid = Math.floor(finiteViews.length / 2);
-        if ((finiteViews.length % 2 === 1 ? finiteViews[mid] : (finiteViews[mid - 1] + finiteViews[mid]) / 2) < 1000) verdict = "DEAD";
-    }
+    let verdict = (maxSig >= 2 && maxSig / videos.length >= 0.6) ? "SLOP" : null;
+    if (!verdict && finiteViews.length >= 4 && medianOf(finiteViews) < 1000) verdict = "DEAD";
     if (verdict) { applyGroundingVerdict(topic, verdict); saveGroundingVerdicts(); saveTopics(); }
     return verdict;
 }
@@ -14324,14 +14323,12 @@ function isRejectedVerdict(c) { return c === "NOVELTY" || c === "OFF_TOPIC"; }
 function hydrateFastFanTopic(cache, topic, likedChannels, recentShownIds) {
     const rec = cache && cache[normalizeTopic(topic)];
     if (!rec || isRejectedByFacet(topic)) return null;
-    const shownIds = recentShownIds || buildRecentShownVideoIds(Date.now()).ids;
+    const shownIds = recentShownIds || buildRecentShownVideoIds(Date.now()).ids, floorCtx = { gossipMusicTopic: isMusicDiscoveryTopic(topic), likedChannelSupply: false };
     const videos = rec.videos.filter(v => {
         if (!v || typeof v.id !== "string" || !v.id) return false;
         if (shownIds && shownIds.has(v.id)) return false;
-        if (isChannelBlocked(v.channelId, v.channelName)) return false;
-        if (state.watchedHistory && state.watchedHistory[v.id]) return false;
-        if (state.videoRatings && state.videoRatings[v.id] < 0) return false;
-        if (isRejectedByFacet(v.title || "") || isSpamShapedVideo(v, likedChannels)) return false;
+        if (isChannelBlocked(v.channelId, v.channelName) || (state.watchedHistory && state.watchedHistory[v.id]) || (state.videoRatings && state.videoRatings[v.id] < 0)) return false;
+        if (isRejectedByFacet(v.title || "") || isSpamShapedVideo(v, likedChannels) || discoveryQualityFloorReason(v, floorCtx, !!(likedChannels && likedChannels.has((v.channelName || "").toLowerCase())))) return false;
         const verdict = cachedClassificationFor(v.id, topic);
         return !isRejectedVerdict(v._classification) && !(verdict && isRejectedVerdict(verdict.classification));
     });

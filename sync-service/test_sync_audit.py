@@ -421,9 +421,15 @@ def test_bridge_stop_tokens_block_false_niche_bridges():
                 "t": now_ms,
                 "v": {"discoveryTopic": "ceramic glaze live", "channelId": "UCceramics"},
             },
+            "v2": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze shorts", "channelId": "UCceramics"},
+            },
         },
         "topicSignals": {
             "skateboard tricks live": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard tricks shorts": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
         },
     }
@@ -433,7 +439,9 @@ def test_bridge_stop_tokens_block_false_niche_bridges():
     assert by_topic["wood ash glaze"]["ppr"] > 0
     assert "wood ash glaze" in frontier
     assert by_topic["skateboard tricks live"]["ppr"] == 0.0
+    assert by_topic["skateboard tricks shorts"]["ppr"] == 0.0
     assert "skateboard tricks live" not in frontier
+    assert "skateboard tricks shorts" not in frontier
 
 
 def test_channel_cooccurrence_edges_bridge_topics_from_same_channel():
@@ -482,8 +490,17 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "video games",
         "official audio",
         "prince official video",
+        "official lyrics video",
         "lyric video",
+        "adele hello lyrics",
+        "prince purple rain music video",
         "pixar vs dreamworks",
+        "beatles queen mashup",
+        "seinfeld part 2",
+        "seinfeld episode #12",
+        "seinfeld ep 12",
+        "seinfeld s02e05",
+        "short form",
         "video game commentary",
         "large language model development",
         "solo track",
@@ -501,9 +518,14 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "raku kiln reduction",
         "ambient techno",
         "70s music videos",
+        "90s music videos",
         "lo-fi hip hop",
         "music theory",
         "rust game development",
+        "aquascaping",
+        "fermentation",
+        "high performance computing",
+        "керамическая глазурь",
     ):
         assert is_broad_or_noisy_topic(good) is False, good
 

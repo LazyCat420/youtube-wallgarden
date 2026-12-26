@@ -31,6 +31,7 @@ function boot() {
     setTimeout, clearTimeout, setInterval: () => 0, clearInterval,
     fetch: async () => ({ ok: true, json: async () => ({}) }),
     IntersectionObserver: class { observe(){} unobserve(){} disconnect(){} },
+    AbortController,
     AbortSignal: { timeout: () => null },
     localStorage: {
       getItem: k => (store.has(k) ? store.get(k) : null),
@@ -259,9 +260,10 @@ console.log("Running Video Filter Tests...\n");
   console.log("✅ relevance gate: zero overlap rejected (topic-mismatch); shared token, single-token topic, liked supply/channel kept; ranking unchanged");
 }
 
-// Discovery quality floor: micro-clips (< 45s) and stale ultra-low-view uploads
-// (< 500 views && > 30d old) drop on non-music discovery topics, while music
-// topics, liked-channel uploads, fresh uploads, and unknown metadata stay exempt.
+// Discovery quality floor: micro-clips (< 45s) drop regardless of age and stale
+// ultra-low-view uploads (< 500 views && > 30d old) drop on non-music discovery
+// topics. Music topics and liked-channel uploads are exempt from both rules;
+// fresh (<= 30d) and unknown-metadata uploads are exempt from low-view-stale.
 {
   const { get, state } = boot();
   state.settings.muteShorts = false;
@@ -361,6 +363,20 @@ console.log("Running Video Filter Tests...\n");
     assert.strictEqual(h.state.topics.find(t => t.phrase === "prince eye hate u").weight, 0.5);
     const persistedTopics = JSON.parse(h.get("localStorage").getItem(h.get("getProfileKey")("topics")));
     assert.strictEqual(persistedTopics.find(t => t.phrase === "prince eye hate u").weight, 0.5, "first-strike demotion persisted");
+
+    // 7-day grounding cooldown prevents immediate strike-1 -> burn escalation.
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("prince eye hate u", dupVideos), null, "fresh verdict suppresses repeat strike");
+    assert.strictEqual(h.state.groundingVerdicts["prince eye hate u"].strikes, 1);
+
+    // 3 identical titles -> SLOP; 3 distinct low-view videos -> null (DEAD needs >= 4).
+    h.state.topics.push({ phrase: "triple dup topic", weight: 10, origin: "like-mined", addedAt: now });
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("triple dup topic", dupVideos.slice(0, 3)), "SLOP", "3 identical titles flag SLOP");
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("dead niche query", [
+      { id: "t1", title: "Alpha test video", viewCount: 120 },
+      { id: "t2", title: "Beta test video", viewCount: 300 },
+      { id: "t3", title: "Gamma test video", viewCount: 450 },
+    ]), null, "3 distinct low-view videos stay null");
+
     const lowViewVideos = [
       { id: "l1", title: "Alpha test video", viewCount: 120 },
       { id: "l2", title: "Beta test video", viewCount: 300 },
@@ -370,15 +386,71 @@ console.log("Running Video Filter Tests...\n");
     assert.strictEqual(h.get("checkTopicSupplyQuality")("dead niche query", lowViewVideos), "DEAD");
     assert.strictEqual(h.state.groundingVerdicts["dead niche query"].verdict, "DEAD");
     assert.strictEqual(h.get("checkTopicSupplyQuality")("hand added niche", dupVideos), null);
-    assert.strictEqual(h.get("checkTopicSupplyQuality")("dead niche query", dupVideos.slice(0, 3)), null);
+
+    // Cached videos in loadState() suggestion pool & hydrateFastFanTopic() obey quality floor.
+    {
+      const c = boot();
+      c.state.settings.muteShorts = false;
+      const day = 86400e3;
+      const key = c.get("getProfileKey");
+      c.get("localStorage").setItem(key("smart_feed_pool"), JSON.stringify([
+        { id: "pMicro", title: "Short clip", discoveryTopic: "cast iron skillet", channelName: "Anon", duration: 30, viewCount: 5000, published: now - 5 * day, crawledAt: now },
+        { id: "pStale", title: "Stale low", discoveryTopic: "cast iron skillet", channelName: "Anon", duration: 600, viewCount: 200, published: now - 60 * day, crawledAt: now },
+        { id: "pGood", title: "Good video", discoveryTopic: "cast iron skillet", channelName: "Anon", duration: 600, viewCount: 5000, published: now - 60 * day, crawledAt: now },
+        { id: "pMusic", title: "Music clip", discoveryTopic: "ambient techno", channelName: "Anon", duration: 30, viewCount: 200, published: now - 60 * day, crawledAt: now },
+      ]));
+      c.get("localStorage").setItem(key("channels"), "[]");
+      c.get("localStorage").setItem(key("topics"), "[]");
+      c.get("localStorage").setItem(key("blocked_channels"), "[]");
+      c.get("localStorage").setItem(key("pool_version"), JSON.stringify("6"));
+      c.get("globalThis").hydrateBootSettingsUI = () => {};
+      c.get("globalThis").migrateTopicsToGraph = () => {};
+      c.get("loadState")();
+      const poolIds = c.state.smartFeedSuggestionPool.map(v => v.id);
+      assert.ok(!poolIds.includes("pMicro") && !poolIds.includes("pStale"), "loadState drops cached micro-clip and stale low-view");
+      assert.ok(poolIds.includes("pGood") && poolIds.includes("pMusic"), "loadState keeps good video and music topic");
+
+      const hydrated = c.get("hydrateFastFanTopic")({
+        "cast iron skillet": {
+          at: now,
+          videos: [
+            { id: "fMicro", title: "Micro", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day },
+            { id: "fStale", title: "Stale", channelName: "Anon", duration: 600, viewCount: 200, published: now - 60 * day },
+            { id: "fGood", title: "Good", channelName: "Anon", duration: 600, viewCount: 5000, published: now - 60 * day },
+          ],
+        },
+      }, "cast iron skillet", new Set(), new Set());
+      assert.deepStrictEqual(hydrated.videos.map(v => v.id), ["fGood"], "hydrateFastFanTopic enforces quality floor");
+    }
+
+    // Pending fetchVideosForTopic finishing after generation bump skips checkTopicSupplyQuality.
+    {
+      const r = boot();
+      r.state.settings.useYtdlp = false;
+      r.state.topics = [{ phrase: "race topic", weight: 10, origin: "like-mined", addedAt: now }];
+      r.state.groundingVerdicts = {};
+      let releaseFetch;
+      const origFetch = r.get("fetch");
+      r.get("globalThis").fetch = () => new Promise(res => { releaseFetch = res; });
+      r.get("globalThis").parseYouTubeSearchHtml = () => dupVideos;
+      const pending = r.get("fetchVideosForTopic")("race topic");
+      r.get("endPreloadGeneration")();
+      releaseFetch({ ok: true, text: async () => "<html></html>" });
+      await pending;
+      assert.strictEqual(r.state.groundingVerdicts["race topic"], undefined, "stale fetch must not apply supply verdict");
+      r.get("globalThis").fetch = origFetch;
+    }
 
     const isNoisy = h.get("isNoisyArtifactTopic");
     for (const noisy of [
-      "prince official audio", "official video", "solo track", "jazz standard",
-      "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",
-      "streamer clips", "comedy podcast analysis", "gardening management",
-      "video game commentary", "soil studies", "gpu compute optimization",
-      "official game development",
+      "prince official audio", "official video", "official lyrics video",
+      "lyric video", "adele hello lyrics", "prince purple rain music video",
+      "pixar vs dreamworks", "beatles queen mashup", "seinfeld part 2",
+      "seinfeld episode #12", "seinfeld ep 12", "seinfeld s02e05", "short form",
+      "solo track", "jazz standard", "90s anthem", "seinfeld bloopers",
+      "alternate takes", "source code comments", "streamer clips",
+      "comedy podcast analysis", "gardening management", "video game commentary",
+      "soil studies", "gpu compute optimization", "official game development",
     ]) {
       assert.strictEqual(isNoisy(noisy), true, `expected noisy: ${noisy}`);
     }
@@ -386,7 +458,7 @@ console.log("Running Video Filter Tests...\n");
       "finite element analysis", "technical analysis", "game development",
       "web development", "software development", "music theory",
       "color theory", "state management", "film analysis", "rust game development",
-      "raku kiln reduction",
+      "70s music videos", "90s music videos", "raku kiln reduction",
     ]) {
       assert.strictEqual(isNoisy(okPhrase), false, `expected allowed: ${okPhrase}`);
     }
@@ -402,8 +474,10 @@ console.log("Running Video Filter Tests...\n");
       { phrase: "raku kiln reduction", weight: 12, origin: "like-mined", addedAt: now },
     ];
     p.state.smartFeedTopicsQueue = ["prince official audio", "raku kiln reduction", "seinfeld bloopers"];
+    p.state.likedTopics = ["prince official audio", "raku kiln reduction"];
     p.state.likedVideos = [{ id: "lk1", title: "Keep Me" }];
-    p.state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "Keep Me" } } };
+    p.state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "Keep Me", discoveryTopic: "prince official audio" } } };
+    p.state.minedVideos = { lk1: { t: now, topics: ["prince official audio", "raku kiln reduction"] } };
     p.get("purgeUnearnedTopics")();
     const surviving = p.state.topics.map(t => t.phrase);
     assert.ok(!surviving.includes("prince official audio"));
@@ -414,9 +488,48 @@ console.log("Running Video Filter Tests...\n");
     assert.ok(surviving.includes("music theory"));
     assert.ok(surviving.includes("raku kiln reduction"));
     assert.deepStrictEqual([...p.state.smartFeedTopicsQueue], ["raku kiln reduction"], "droppedNoisy unqueued");
+    assert.deepStrictEqual([...p.state.likedTopics], ["raku kiln reduction"], "droppedNoisy stripped from likedTopics");
     assert.strictEqual(p.state.likedVideos.length, 1);
     assert.ok(p.state.ratingStates.lk1);
-    console.log("✅ existingTopics mining, supply self-check, and v5 noisy-topic cleanup");
+
+    // resetDiscoveryFeed after v5 purge must not recreate purged noisy artifacts (hand & burns stay).
+    p.get("resetDiscoveryFeed")();
+    const afterReset = p.state.topics.map(t => t.phrase);
+    assert.ok(!afterReset.includes("prince official audio"), "reset must not recreate purged noisy artifact");
+    assert.ok(afterReset.includes("official video"), "reset keeps hand topic");
+    assert.ok(afterReset.includes("streamer clips"), "reset keeps negative burn");
+    assert.ok(afterReset.includes("raku kiln reduction"), "reset keeps legitimate mined topic");
+
+    // Synced mining replay skips noisy artifacts for non-hand topics while keeping minedVideos & hand topics.
+    p.get("applyMinedTopics")("lk2", [{ topic: "seinfeld bloopers", tier: "A" }, { topic: "official video", tier: "A" }, { topic: "wood ash glaze", tier: "A" }]);
+    const afterReplay = p.state.topics.map(t => t.phrase);
+    assert.ok(!afterReplay.includes("seinfeld bloopers"), "mining replay skips noisy artifact");
+    assert.ok(afterReplay.includes("official video") && afterReplay.includes("wood ash glaze"));
+    assert.ok(p.state.minedVideos.lk2, "minedVideos marker still recorded");
+
+    // switchProfile runs v5 purge on an incoming v4 profile.
+    const sw = boot();
+    sw.state.profiles = ["default", "work"];
+    sw.state.currentProfile = "default";
+    sw.get("localStorage").setItem("wallgarden_profiles", JSON.stringify(["default", "work"]));
+    sw.get("localStorage").setItem("wallgarden_work_channels", "[]");
+    sw.get("localStorage").setItem("wallgarden_work_blocked_channels", "[]");
+    sw.get("localStorage").setItem("wallgarden_work_topic_purge_version", "4");
+    sw.get("localStorage").setItem("wallgarden_work_topics", JSON.stringify([
+      { phrase: "prince official audio", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "raku kiln reduction", weight: 10, origin: "like-mined", addedAt: now },
+    ]));
+    sw.get("globalThis").hydrateBootSettingsUI = () => {};
+    sw.get("globalThis").migrateTopicsToGraph = () => {};
+    sw.get("globalThis").saveChannels = () => {};
+    sw.get("globalThis").renderFeed = () => {};
+    sw.get("globalThis").renderSearchSuggestions = () => {};
+    sw.get("globalThis").initSmartFeed = () => {};
+    sw.get("switchProfile")("work");
+    const workPhrases = sw.state.topics.map(t => t.phrase);
+    assert.ok(!workPhrases.includes("prince official audio"), "switchProfile runs v5 cleanup on incoming v4 profile");
+    assert.ok(workPhrases.includes("raku kiln reduction"));
+    console.log("✅ existingTopics mining, supply self-check, cooldown, cache floor, race guard, and v5 noisy-topic cleanup");
   }
 }
 

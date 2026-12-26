@@ -262,7 +262,7 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   console.log("✅ topicRole demotes retired topics; promoteTopicRole un-retires");
 }
 
-// 7. purgeUnearnedTopics v4 logs retiredBroad once; a second call is a no-op.
+// 7. purgeUnearnedTopics v5 retires broad topics (without deleting them) once; a second call is a no-op.
 {
   const { get, state, store } = fixture();
   const key = get("getProfileKey");
@@ -273,7 +273,7 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   assert.strictEqual(log.version, 5);
   assert.ok(Array.isArray(log.retiredBroad), "log records retiredBroad");
   assert.ok(log.retiredBroad.map(x => (typeof x === "string" ? x : x.phrase)).includes("pottery making"));
-  assert.strictEqual(state.topics.length, n, "v4 migration keeps every topic");
+  assert.strictEqual(state.topics.length, n, "v5 migration retires broad topics without deleting them");
   assert.ok(state.topics.find(t => t.phrase === "pottery making").retiredAt);
 
   const snapTopics = plain(state.topics);
@@ -281,7 +281,7 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   get("purgeUnearnedTopics")();
   assert.deepStrictEqual(plain(state.topics), snapTopics, "second purge run is a no-op");
   assert.strictEqual(store.get(key("topic_purge_log")), snapLog, "log not rewritten");
-  console.log("✅ purgeUnearnedTopics v4 logs retiredBroad and runs once");
+  console.log("✅ purgeUnearnedTopics v5 logs retiredBroad and runs once");
 }
 
 // 8. applyMinedTopics stores a broad mined topic as retired-on-arrival instead of dropping it.
