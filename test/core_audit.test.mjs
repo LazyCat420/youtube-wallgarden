@@ -158,7 +158,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (d) topicImpAndPlayTotals delegates, normalizes keys, sums across clients");
 }
 
-// (e) Bug 1: windowIds infinite loop / recursion guards in hydrateFastFanTopic,
+// (e) windowIds loop/recursion guards in hydrateFastFanTopic,
 // renderSmartFeedFromPool, and replenishSmartFeed.
 {
   const { get, state, ctx } = boot();
@@ -203,7 +203,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (e) windowIds loop/recursion guards in fast-fan, pool render, and replenish");
 }
 
-// (f) Bug 2: sync shadow stamping & tombstone preservation on save + rebuild + startCrossBrowserSync
+// (f) Sync shadow stamping & tombstone preservation on save + rebuild + startCrossBrowserSync
 {
   const { get, state, ctx } = boot();
   state.videoRatings = { v1: 5 };
@@ -236,7 +236,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (f) sync shadow stamping & tombstones for ratings, queue, and playlists");
 }
 
-// (g) Bug 3: DOM & stored XSS sinks escaped
+// (g) DOM & stored XSS sinks escaped
 {
   const { get } = boot();
   const badge = get("videoCardBadgeHtml")({ isDiscover: true, discoveryTopic: '<img src=x onerror=alert(1)>' }, "");
@@ -246,7 +246,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (g) XSS escaping in videoCardBadgeHtml");
 }
 
-// (h) Bug 7: resetDiscoveryFeed preserves negative-weight topics
+// (h) resetDiscoveryFeed preserves negative-weight topics
 {
   const { get, state } = boot();
   state.topics = [
@@ -262,7 +262,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (h) resetDiscoveryFeed preserves negative-weight topics");
 }
 
-// (i) Bug 9: second-strike grounding burn persists strikes past TTL
+// (i) Second-strike grounding burn persists strikes past TTL
 {
   const { get, state } = boot();
   const DAY_MS = 86400e3;
@@ -284,7 +284,7 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (i) second-strike grounding burn survives TTL sweep and burns on strike 2");
 }
 
-// (j) Bug 11 & 12: seams & misc invariants (refreshChrome, graphRevertRating, Unicode sig,
+// (j) Cross-module seams & core invariants (refreshChrome, graphRevertRating, Unicode sig,
 // non-music regex, short disliked topic word-boundary, normalizeTimestamp, empty cid, sw.js & index.html)
 {
   const { get, state, ctx } = boot();
@@ -412,10 +412,8 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (k) findCachedVideo direct-object safety & WALLGARDEN_SAVE unknown-playlist sync+retry");
 }
 
-// (l) Round 1 codex review fixes: switchProfile shadow seeding, deleteProfile cleanup,
-// real ontology.js rating transitions & remote unlike/flip, v3 node-ID migration,
-// safeYoutubeThumbUrl & fetchWallgardenModels XSS, grounding HTTP 500 + topicRole(),
-// and mid-flight profile switch staleness guard.
+// (l) Profile lifecycle, ontology rating transitions & v3 node-ID migration,
+// thumbnail/model XSS guards, grounding HTTP 500 + topicRole(), and stale preload discard.
 {
   const fs = await import("node:fs");
   const vm = await import("node:vm");
@@ -579,20 +577,18 @@ console.log("Running Core Audit Tests...\n");
     assert.strictEqual(h.state.smartFeedSuggestionPool.length, 0,
       "stale fallback fetch after profile switch must not write into incoming profile pool");
   }
-  console.log("✅ (l) Round 1 codex review fixes (profile shadows/delete, ontology transitions/v3, XSS, grounding 500/topicRole, stale preload)");
+  console.log("✅ (l) profile shadows/delete, ontology transitions/v3, XSS, grounding 500/topicRole, stale preload");
 }
 
-// (m) Round 2 codex review fixes: R1-F9 channelId migration, R2-codex-1 reset releases
-// loading flags, R2-codex-2 liked-channel profile staleness, R2-codex-3 WALLGARDEN_SAVE
-// profile staleness, R2-codex-4 _wgSlim preserves matchedTopics + remote tombstone revert,
-// R2-codex-5 zero-result Google search caches [], R2-codex-7 end-of-results label +
-// renderer-level XSS checks for queue/playlists/modal.
+// (m) Channel-ID v3 migration, reset/liked-channel/save staleness guards,
+// slim rating topic preservation + remote tombstone revert, zero-result Google cache,
+// and renderer-level XSS checks for queue/playlists/modal.
 {
   const fs = await import("node:fs");
   const vm = await import("node:vm");
   const ontSrc = fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8");
 
-  // 1. R1-F9: loadState passes knownChannelIds to graphMigrateNodeIds for hyphenated UCab-cd
+  // 1. loadState passes knownChannelIds to graphMigrateNodeIds for hyphenated UCab-cd
   {
     const h = boot();
     vm.runInContext(ontSrc, h.ctx, { filename: "ontology.js" });
@@ -616,7 +612,7 @@ console.log("Running Core Audit Tests...\n");
     assert.strictEqual(h.state.ontologyGraph.nodes[migratedId].channelId, "UCab-cd");
   }
 
-  // 2. R2-codex-1: resetDiscoveryFeed releases in-flight preload & fallback loading flags
+  // 2. resetDiscoveryFeed releases in-flight preload & fallback loading flags
   {
     const h = boot();
     h.state.smartFeedPreloadLoading = true;
@@ -626,7 +622,7 @@ console.log("Running Core Audit Tests...\n");
     assert.strictEqual(h.state.smartFeedLoading, false, "resetDiscoveryFeed must clear smartFeedLoading");
   }
 
-  // 3. R2-codex-2: delayed liked-channel upload response discarded after profile switch
+  // 3. Delayed liked-channel upload response discarded after profile switch
   {
     let resolveSupply;
     const h = boot({
@@ -647,7 +643,7 @@ console.log("Running Core Audit Tests...\n");
     assert.strictEqual(h.state.smartFeedSuggestionPool.length, 0, "stale liked-channel supply must not pollute incoming pool");
   }
 
-  // 4. R2-codex-3: WALLGARDEN_SAVE unknown-playlist retry bails if profile changed during pull
+  // 4. WALLGARDEN_SAVE unknown-playlist retry bails if profile changed during pull
   {
     let resolvePull;
     const h = boot();
@@ -666,7 +662,7 @@ console.log("Running Core Audit Tests...\n");
       "WALLGARDEN_SAVE retry must not write into incoming profile's playlist after profile switch");
   }
 
-  // 5. R2-codex-4: _wgSlim preserves matchedTopics so remote tombstone reverts ontology weight to 0
+  // 5. _wgSlim preserves matchedTopics so remote tombstone reverts ontology weight to 0
   {
     const h = boot();
     vm.runInContext(ontSrc, h.ctx, { filename: "ontology.js" });
@@ -684,7 +680,7 @@ console.log("Running Core Audit Tests...\n");
       "remote tombstone without topics must revert ontology weight using prior rating's matchedTopics");
   }
 
-  // 6. R2-codex-5: zero-result Google API search caches [] so renderSearchView does not re-fetch
+  // 6. Zero-result Google API search caches [] so renderSearchView does not re-fetch
   {
     let googleCalls = 0;
     const h = boot({
@@ -700,7 +696,7 @@ console.log("Running Core Audit Tests...\n");
     assert.strictEqual(h.get("sessionTopicSearchCache").zeroquery.length, 0);
   }
 
-  // 7. R2-codex-7: renderer-level XSS checks on renderQueueUI, renderPlaylistsView, showPlaylistModal
+  // 7. Renderer-level XSS checks on renderQueueUI, renderPlaylistsView, showPlaylistModal
   {
     const { FakeDOMElement } = await import("./_dom.mjs");
     const h = boot();
@@ -736,7 +732,7 @@ console.log("Running Core Audit Tests...\n");
     h.get("showPlaylistModal")(badVid);
     assert.ok(!modalList.innerHTML.includes("onerror=alert"), "showPlaylistModal must not inject malformed ID into HTML");
   }
-  console.log("✅ (m) Round 2 codex review fixes (channelId v3, reset/liked-channel/save staleness, slim topics revert, zero Google cache, renderer XSS)");
+  console.log("✅ (m) channelId v3, reset/liked-channel/save staleness, slim topics revert, zero Google cache, renderer XSS");
 }
 
 console.log("\ncore_audit: all invariant checks passed");
