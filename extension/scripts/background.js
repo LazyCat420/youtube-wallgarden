@@ -39,28 +39,79 @@
 // avoided {t,reason}, blocked_channels keyed like app.js blockedChannelKey).
 // The event action names are shared with app.js handleExtensionSyncEvent().
 
-const WG_APP_URL_PREFIXES = [
-    "http://10.0.0.16",
-    "http://localhost",
-    "http://127.0.0.1"
-];
+const WG_ALLOWED_HOSTS = new Set(["10.0.0.16", "localhost", "127.0.0.1"]);
+const WG_ALLOWED_ORIGINS = new Set([
+    "http://10.0.0.16:8007",
+    "http://localhost:8007",
+    "http://127.0.0.1:8007"
+]);
 
 const DEFAULT_API_BASE = "http://10.0.0.16:8007";
 
 const PENDING_KEY = "wg_pending_sync";
 const APP_STATE_KEY = "wg_app_state";
 const API_BASE_KEY = "wg_api_base";
+// one-value: allow — MV3 service worker and classic content script run in separate JS realms
+const PROBED_LIKES_KEY = "wg_probed_likes";
+const PROBED_LIKES_CAP = 2000;
 const MAX_PENDING = 200;
 const RETRY_ALARM = "wg-retry-pending";
+const FETCH_TIMEOUT_MS = 8000;
 const BATCH_SYNC_ACTIONS = new Set(["FYP_AVOID_BATCH", "LIKED_SYNC_BATCH"]);
 
-function isWallgardenTab(tab) {
-    return !!(tab.url && WG_APP_URL_PREFIXES.some(p => tab.url.startsWith(p)));
+function parseOrigin(url) {
+    if (!url || typeof url !== "string") return "";
+    try {
+        return new URL(url).origin;
+    } catch {
+        return "";
+    }
+}
+
+function parseSupportedApiOrigin(url) {
+    if (!url || typeof url !== "string") return "";
+    try {
+        const parsed = new URL(url);
+        return (parsed.protocol === "http:" && WG_ALLOWED_HOSTS.has(parsed.hostname)) ? parsed.origin : "";
+    } catch {
+        return "";
+    }
 }
 
 async function getApiBase() {
     const stored = await chrome.storage.local.get([API_BASE_KEY]);
     return String(stored[API_BASE_KEY] || DEFAULT_API_BASE).replace(/\/+$/, "");
+}
+
+async function getAllowedOrigins() {
+    const origins = new Set(WG_ALLOWED_ORIGINS);
+    const apiOrigin = parseSupportedApiOrigin(await getApiBase());
+    if (apiOrigin) origins.add(apiOrigin);
+    return origins;
+}
+
+function isWallgardenTab(tab, allowedOrigins = WG_ALLOWED_ORIGINS) {
+    const origin = parseOrigin(tab && tab.url);
+    return !!(origin && allowedOrigins.has(origin));
+}
+
+function sanitizeAppState(raw) {
+    const src = (raw && typeof raw === "object") ? raw : {};
+    const playlists = Array.isArray(src.playlists)
+        ? src.playlists
+            .filter(pl => pl && typeof pl === "object")
+            .map(pl => ({
+                id: String(pl.id || ""),
+                name: String(pl.name || ""),
+                count: Math.max(0, Number(pl.count) || 0)
+            }))
+        : [];
+    return {
+        ...src,
+        playlists,
+        savedVideoIds: Array.isArray(src.savedVideoIds) ? src.savedVideoIds.map(String) : [],
+        watchedIds: Array.isArray(src.watchedIds) ? src.watchedIds.map(String) : []
+    };
 }
 
 /** Reflect the offline-queue depth on the toolbar icon so waiting saves are visible. */
@@ -75,10 +126,25 @@ async function updateBadge() {
 // arrive back-to-back; without this lock both read the same old list and the
 // second write silently drops the first event.
 let _pendingWriteChain = Promise.resolve();
+let _probedLikesChain = Promise.resolve();
 
 function withPendingLock(task) {
     const run = _pendingWriteChain.then(task, task);
     _pendingWriteChain = run.then(() => {}, () => {});
+    return run;
+}
+
+function recordProbedLike(videoId) {
+    const id = String(videoId || "").trim();
+    if (!id) return Promise.resolve();
+    const run = _probedLikesChain.then(async () => {
+        const stored = await chrome.storage.local.get([PROBED_LIKES_KEY]);
+        const list = Array.isArray(stored[PROBED_LIKES_KEY]) ? stored[PROBED_LIKES_KEY] : [];
+        if (list.includes(id)) return;
+        list.push(id);
+        await chrome.storage.local.set({ [PROBED_LIKES_KEY]: list.slice(-PROBED_LIKES_CAP) });
+    });
+    _probedLikesChain = run.then(() => {}, () => {});
     return run;
 }
 
@@ -91,16 +157,33 @@ function withPendingLock(task) {
  * either). Storage survives worker death, so the retry alarm can always finish
  * the job. Superseding entries for the same video+action keeps the queue tight.
  */
+function blockChannelKey(ev) {
+    if (!ev) return "";
+    if (ev.channelId) return String(ev.channelId).trim();
+    if (ev.channelName) return String(ev.channelName).trim().toLowerCase();
+    return "";
+}
+
+function isSamePendingEvent(existing, incoming) {
+    if (!existing || !incoming || existing.action !== incoming.action) return false;
+    if (BATCH_SYNC_ACTIONS.has(incoming.action) || BATCH_SYNC_ACTIONS.has(existing.action)) return false;
+    if (incoming.action === "BLOCK_CHANNEL") {
+        const k1 = blockChannelKey(existing);
+        const k2 = blockChannelKey(incoming);
+        return !!(k1 && k1 === k2);
+    }
+    return !!(
+        existing.videoId &&
+        existing.videoId === incoming.videoId &&
+        (existing.playlistId || "") === (incoming.playlistId || "") &&
+        (existing.playlistName || "") === (incoming.playlistName || "")
+    );
+}
+
 async function queuePendingEvent(event) {
     return withPendingLock(async () => {
         const stored = await chrome.storage.local.get([PENDING_KEY]);
-        const isBatch = BATCH_SYNC_ACTIONS.has(event.action);
-        const pending = (stored[PENDING_KEY] || []).filter(
-            e => !(
-                !isBatch && !BATCH_SYNC_ACTIONS.has(e.action) &&
-                e.videoId && e.videoId === event.videoId && e.action === event.action
-            )
-        );
+        const pending = (stored[PENDING_KEY] || []).filter(e => !isSamePendingEvent(e, event));
         pending.push(event);
         await chrome.storage.local.set({ [PENDING_KEY]: pending.slice(-MAX_PENDING) });
     });
@@ -124,6 +207,63 @@ function slimVideo(ev) {
     return v;
 }
 
+function buildFypAvoidFields(ev, t) {
+    const avoided = {};
+    (ev.items || []).forEach(item => {
+        if (item && item.videoId) {
+            avoided[item.videoId] = {
+                t: item.t || t,
+                channelName: item.channelName || "",
+                title: item.title || "",
+                reason: "fyp_unclicked"
+            };
+        }
+    });
+    return Object.keys(avoided).length ? { avoided } : null;
+}
+
+function buildLikedSyncFields(ev, t) {
+    const ratings = {};
+    for (const v of (ev.videos || [])) {
+        if (v && v.id) {
+            ratings[v.id] = { r: 5, t, v: slimVideo({ ...v, videoId: v.id }) };
+        }
+    }
+    return Object.keys(ratings).length ? { ratings } : null;
+}
+
+function buildSaveSyncFields(ev, id, t, v) {
+    if (!id) return null;
+    if (ev.playlistId) {
+        return {
+            playlists: {
+                [ev.playlistId]: {
+                    name: ev.playlistName || "",
+                    deleted: false,
+                    t: 0,
+                    videos: { [id]: { p: 1, t, v } }
+                }
+            }
+        };
+    }
+    return { queue: { [id]: { p: 1, t, v } } };
+}
+
+function buildBlockChannelFields(ev, t) {
+    const key = blockChannelKey(ev);
+    if (!key) return null;
+    return {
+        blocked_channels: {
+            [key]: {
+                name: String(ev.channelName || ""),
+                id: String(ev.channelId || ""),
+                t,
+                blocked: true
+            }
+        }
+    };
+}
+
 /**
  * Translate a YouTube action into the server's timestamped sync shape.
  * Ratings: r = 5 like / -5 dislike / 0 cleared. Queue: p = 1 present / 0 removed.
@@ -137,76 +277,32 @@ function buildSyncFields(ev) {
 
     switch (ev.action) {
         case "LIKE":
-            if (!id) return null;
-            return { ratings: { [id]: { r: 5, t, v } } };
+            return id ? { ratings: { [id]: { r: 5, t, v } } } : null;
         case "DISLIKE":
-            if (!id) return null;
-            return { ratings: { [id]: { r: -5, t, v } } };
+            return id ? { ratings: { [id]: { r: -5, t, v } } } : null;
         case "NOT_INTERESTED":
-            if (!id) return null;
-            return {
+            return id ? {
                 ratings: { [id]: { r: -5, t, v } },
                 avoided: { [id]: { t, channelName: ev.channelName || "", reason: "not_interested" } }
-            };
-        case "FYP_AVOID_BATCH": {
-            const avoided = {};
-            (ev.items || []).forEach(item => {
-                if (item && item.videoId) {
-                    avoided[item.videoId] = {
-                        t: item.t || t,
-                        channelName: item.channelName || "",
-                        title: item.title || "",
-                        reason: "fyp_unclicked"
-                    };
-                }
-            });
-            return Object.keys(avoided).length ? { avoided } : null;
-        }
-        case "LIKED_SYNC_BATCH": {
-            // The Liked Videos playlist scrape: every visible row is a like, so
-            // it lands as r=5 with its full metadata (no per-video timestamps
-            // available — one batch timestamp for all).
-            const ratings = {};
-            for (const v of (ev.videos || [])) {
-                if (v && v.id) {
-                    ratings[v.id] = { r: 5, t, v: slimVideo({ ...v, videoId: v.id }) };
-                }
-            }
-            return Object.keys(ratings).length ? { ratings } : null;
-        }
+            } : null;
+        case "FYP_AVOID_BATCH":
+            return buildFypAvoidFields(ev, t);
+        case "LIKED_SYNC_BATCH":
+            return buildLikedSyncFields(ev, t);
         case "UNLIKE":
         case "UNDISLIKE":
-            if (!id) return null;
-            return { ratings: { [id]: { r: 0, t, v } } };
+            return id ? { ratings: { [id]: { r: 0, t, v } } } : null;
         case "WATCHED":
-            if (!id) return null;
-            return { watched: { [id]: t } };
+            return id ? { watched: { [id]: t } } : null;
         case "WATCHLIST_ADD":
         case "PLAYLIST_SAVE":
+            return id ? { queue: { [id]: { p: 1, t, v } } } : null;
         case "WALLGARDEN_SAVE":
-            if (!id) return null;
-            return { queue: { [id]: { p: 1, t, v } } };
+            return buildSaveSyncFields(ev, id, t, v);
         case "WATCHLIST_REMOVE":
-            if (!id) return null;
-            return { queue: { [id]: { p: 0, t, v } } };
-        case "BLOCK_CHANNEL": {
-            if (!ev.channelName && !ev.channelId) return null;
-            // Same key rule as app.js blockedChannelKey(): a channel id is
-            // case-sensitive, only a name-only fallback is lowercased.
-            const key = ev.channelId
-                ? String(ev.channelId).trim()
-                : String(ev.channelName).trim().toLowerCase();
-            return {
-                blocked_channels: {
-                    [key]: {
-                        name: String(ev.channelName || ""),
-                        id: String(ev.channelId || ""),
-                        t,
-                        blocked: true
-                    }
-                }
-            };
-        }
+            return id ? { queue: { [id]: { p: 0, t, v } } } : null;
+        case "BLOCK_CHANNEL":
+            return buildBlockChannelFields(ev, t);
         default:
             return null;
     }
@@ -218,35 +314,39 @@ async function postEventToServer(ev) {
     if (!fields) return; // nothing to persist for this action
 
     const base = await getApiBase();
-    const syncResponse = await fetch(`${base}/sync/global`, {
+    const fetchOpts = {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fields })
-    });
+    };
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        fetchOpts.signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    }
+    const syncResponse = await fetch(`${base}/sync/global`, fetchOpts);
     if (!syncResponse.ok) throw new Error(`sync API responded ${syncResponse.status}`);
     console.log(`[Background] ${ev.action} ${ev.videoId || (ev.items && ev.items.length) || ''} → synced to server`);
 }
 
 /** Best-effort: nudge any open dashboard tab so its UI updates immediately. */
-function relayToOpenTabs(event) {
+async function relayToOpenTabs(event) {
+    const allowedOrigins = await getAllowedOrigins();
     chrome.tabs.query({}, (tabs) => {
-        tabs.filter(isWallgardenTab).forEach(tab => {
+        (tabs || []).filter(tab => isWallgardenTab(tab, allowedOrigins)).forEach(tab => {
             chrome.tabs.sendMessage(tab.id, { type: "WG_EXT_SYNC", data: event })
                 .catch(() => { /* tab open but bridge not active — server path still covers it */ });
         });
     });
 }
 
-let _flushing = false;
+let _flushPromise = null;
 let _flushAgain = false;
 
-/** Send everything queued, dropping each event only once the server has it. */
-async function flushPendingToServer() {
-    // Only one pass at a time (so two passes can't double-send), but a request
-    // that arrives mid-pass must not be discarded — an event queued just after
-    // we read the list would otherwise wait for the next alarm tick. Loop again.
-    if (_flushing) { _flushAgain = true; return; }
-    _flushing = true;
+function isNetworkOrAbortError(err) {
+    if (!err) return false;
+    return err.name === "AbortError" || err.name === "TimeoutError" || err instanceof TypeError;
+}
+
+async function runFlushLoop() {
     try {
         do {
             _flushAgain = false;
@@ -261,7 +361,8 @@ async function flushPendingToServer() {
                     await postEventToServer(ev);
                     delivered.add(JSON.stringify(ev));
                 } catch (e) {
-                    failed++;  // stays queued for the retry alarm
+                    failed++;
+                    if (isNetworkOrAbortError(e)) break;
                 }
             }
 
@@ -275,7 +376,7 @@ async function flushPendingToServer() {
                 return keep;
             });
             updateBadge();
-            const synced = pending.length - failed;
+            const synced = delivered.size;
             if (synced > 0) {
                 console.log(`[Background] Synced ${synced} event(s) to server`);
             }
@@ -287,8 +388,21 @@ async function flushPendingToServer() {
             if (remaining.length > 0) _flushAgain = true;
         } while (_flushAgain);
     } finally {
-        _flushing = false;
+        _flushPromise = null;
     }
+}
+
+/** Send everything queued, dropping each event only once the server has it. */
+function flushPendingToServer() {
+    // Only one pass at a time (so two passes can't double-send), but callers
+    // arriving mid-pass await the active promise (including any follow-up pass)
+    // so MV3 service-worker message channels stay alive until delivery settles.
+    if (_flushPromise) {
+        _flushAgain = true;
+        return _flushPromise;
+    }
+    _flushPromise = runFlushLoop();
+    return _flushPromise;
 }
 
 /**
@@ -300,16 +414,36 @@ async function handleSyncEvent(event) {
     await flushPendingToServer();
 }
 
+async function ensureRetryAlarm() {
+    if (!chrome.alarms) return;
+    if (typeof chrome.alarms.get === "function") {
+        const existing = await new Promise((resolve) => {
+            try {
+                let settled = false;
+                const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+                const maybePromise = chrome.alarms.get(RETRY_ALARM, done);
+                if (maybePromise && typeof maybePromise.then === "function") {
+                    maybePromise.then(done, () => done(null));
+                }
+            } catch {
+                resolve(null);
+            }
+        });
+        if (existing) return;
+    }
+    chrome.alarms.create(RETRY_ALARM, { periodInMinutes: 1 });
+}
+
 // Retry queued events periodically (a service worker can be suspended, so this
 // must be an alarm rather than setInterval) and whenever the worker wakes.
-chrome.alarms.create(RETRY_ALARM, { periodInMinutes: 1 });
+ensureRetryAlarm();
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === RETRY_ALARM) flushPendingToServer();
 });
 // Flush on every worker wake-up as well as browser start / extension reload, so
 // a queued like isn't sitting around waiting for the next alarm tick.
-chrome.runtime.onStartup.addListener(() => flushPendingToServer());
-chrome.runtime.onInstalled.addListener(() => flushPendingToServer());
+chrome.runtime.onStartup.addListener(() => { ensureRetryAlarm(); flushPendingToServer(); });
+chrome.runtime.onInstalled.addListener(() => { ensureRetryAlarm(); flushPendingToServer(); });
 updateBadge();
 flushPendingToServer();
 
@@ -324,26 +458,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         // Durable: persist + send. `return true` below is load-bearing — it keeps
         // the message channel (and therefore this service worker) alive until the
-        // POST settles. Without it Chrome may terminate the worker mid-request,
-        // killing the fetch AND its catch handler, so the like disappears
-        // entirely — which is exactly what happened when the dashboard was
-        // closed and nothing else kept the worker awake.
+        // POST settles.
         handleSyncEvent(event)
             .catch(e => console.error("[Background] sync failed:", e))
             .finally(() => sendResponse({ success: true }));
         return true;
     } else if (message.type === 'WALLGARDEN_APP_READY') {
         // The dashboard now pulls state from the server itself, so there is
-        // normally nothing to hand over. Kept so events queued while the server
-        // was down still reach an open dashboard, and retried to the server.
-        flushPendingToServer();
-        sendResponse({ pending: [] });
+        // normally nothing to hand over. Await the active flush so the service
+        // worker stays alive until queued events finish delivering.
+        flushPendingToServer()
+            .catch(e => console.error("[Background] app-ready flush failed:", e))
+            .finally(() => sendResponse({ pending: [] }));
         return true;
     } else if (message.type === 'WG_APP_STATE') {
-        // Reverse channel: the dashboard mirrored its playlists / saved video IDs
-        // back to us. Cache them so the YouTube content script can offer a real
-        // playlist picker and badge already-saved videos.
-        chrome.storage.local.set({ [APP_STATE_KEY]: message.data || {} });
-        sendResponse({ success: true });
+        // Reverse channel: accept dashboard state only from trusted Wallgarden
+        // origins and await persistence before acknowledging.
+        (async () => {
+            const allowedOrigins = await getAllowedOrigins();
+            if (!isWallgardenTab(sender && sender.tab, allowedOrigins)) {
+                sendResponse({ success: false, error: 'untrusted_origin' });
+                return;
+            }
+            await chrome.storage.local.set({ [APP_STATE_KEY]: sanitizeAppState(message.data) });
+            sendResponse({ success: true });
+        })().catch(e => {
+            console.error("[Background] WG_APP_STATE failed:", e);
+            sendResponse({ success: false });
+        });
+        return true;
+    } else if (message.type === 'WG_MARK_PROBED_LIKE') {
+        recordProbedLike(message.videoId)
+            .then(() => sendResponse({ success: true }))
+            .catch(e => {
+                console.error("[Background] WG_MARK_PROBED_LIKE failed:", e);
+                sendResponse({ success: false });
+            });
+        return true;
     }
 });

@@ -401,6 +401,8 @@ function bootRich({ fetchImpl } = {}) {
   assert.ok(scheduledWork > before, "non-player mutations on /shorts with filterComments=true schedule maintenance");
 
  // FYP card without video link is NOT marked wgFypObserved until link mounts
+  ctx.location.pathname = "/";
+  if (ctx.document.location) ctx.document.location.pathname = "/";
   const shellCard = { dataset: {}, querySelector: () => null };
   ctx.observeFypCardElements([shellCard]);
   assert.strictEqual(shellCard.dataset.wgFypObserved, undefined, "linkless card shell not prematurely marked observed");

@@ -14,6 +14,25 @@
 // responds with an empty pending list, and any legacy pending entries are still
 // forwarded to the page.
 
+const WG_ALLOWED_HOSTS = new Set(['10.0.0.16', 'localhost', '127.0.0.1']);
+const WG_ALLOWED_ORIGINS = new Set([
+    'http://10.0.0.16:8007',
+    'http://localhost:8007',
+    'http://127.0.0.1:8007'
+]);
+// one-value: allow — MV3 classic content script cannot import from background.js
+const API_BASE_KEY = 'wg_api_base';
+
+function parseSupportedApiOrigin(url) {
+    if (!url || typeof url !== 'string') return '';
+    try {
+        const parsed = new URL(url);
+        return (parsed.protocol === 'http:' && WG_ALLOWED_HOSTS.has(parsed.hostname)) ? parsed.origin : '';
+    } catch {
+        return '';
+    }
+}
+
 function isExtensionContextAlive() {
     return typeof chrome !== 'undefined' &&
         !!(chrome.runtime && chrome.runtime.id) &&
@@ -34,24 +53,36 @@ function sendToBackground(message, onResponse) {
 }
 
 function postSyncToPage(eventData) {
-    window.postMessage({ type: 'WG_EXT_SYNC', data: eventData }, "*");
+    window.postMessage({ type: 'WG_EXT_SYNC', data: eventData }, window.location.origin);
 }
 
-// Listen directly to incoming messages from background service worker.
-chrome.runtime.onMessage.addListener((message) => {
-    if (message && message.type === 'WG_EXT_SYNC') {
-        console.log("[Wallgarden Bridge] Forwarding sync event to page:", message.data);
-        postSyncToPage(message.data);
+function resolveBridgeAllowed(callback) {
+    const currentOrigin = (window.location && window.location.origin) || '';
+    if (!currentOrigin || currentOrigin === 'null') {
+        callback(false);
+        return;
     }
-});
-
-// Reverse channel: the dashboard page broadcasts its state (playlists, saved
-// video IDs) via window.postMessage. Relay it up to the background worker so it
-// can be cached for the YouTube content script.
-window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data || event.data.type !== 'WG_APP_STATE') return;
-    sendToBackground({ type: 'WG_APP_STATE', data: event.data.data });
-});
+    if (WG_ALLOWED_ORIGINS.has(currentOrigin)) {
+        callback(true);
+        return;
+    }
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === 'function') {
+        try {
+            chrome.storage.local.get([API_BASE_KEY], (stored) => {
+                if (chrome.runtime && chrome.runtime.lastError) {
+                    callback(false);
+                    return;
+                }
+                const apiOrigin = parseSupportedApiOrigin(stored && stored[API_BASE_KEY]);
+                callback(!!(apiOrigin && apiOrigin === currentOrigin));
+            });
+            return;
+        } catch {
+            // Fall through to false when storage is unavailable.
+        }
+    }
+    callback(false);
+}
 
 // On app load, wake the background worker so queued sync events flush to the
 // server (the dashboard pulls server state itself). Forward any legacy pending
@@ -65,8 +96,31 @@ function replayPendingSyncEvents() {
     });
 }
 
-if (document.readyState === 'complete') {
-    setTimeout(replayPendingSyncEvents, 1500);
-} else {
-    window.addEventListener('load', () => setTimeout(replayPendingSyncEvents, 1500));
+function initWallgardenBridge() {
+    // Listen directly to incoming messages from background service worker.
+    chrome.runtime.onMessage.addListener((message) => {
+        if (message && message.type === 'WG_EXT_SYNC') {
+            console.log("[Wallgarden Bridge] Forwarding sync event to page:", message.data);
+            postSyncToPage(message.data);
+        }
+    });
+
+    // Reverse channel: the dashboard page broadcasts its state (playlists, saved
+    // video IDs) via window.postMessage. Relay it up to the background worker so it
+    // can be cached for the YouTube content script.
+    window.addEventListener('message', (event) => {
+        if (event.source !== window || event.origin !== window.location.origin) return;
+        if (!event.data || event.data.type !== 'WG_APP_STATE') return;
+        sendToBackground({ type: 'WG_APP_STATE', data: event.data.data });
+    });
+
+    if (document.readyState === 'complete') {
+        setTimeout(replayPendingSyncEvents, 1500);
+    } else {
+        window.addEventListener('load', () => setTimeout(replayPendingSyncEvents, 1500));
+    }
 }
+
+resolveBridgeAllowed((allowed) => {
+    if (allowed) initWallgardenBridge();
+});
