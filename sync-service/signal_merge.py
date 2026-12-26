@@ -9,15 +9,37 @@ with small helpers to stay low-complexity and omit absent keys on legacy rows.
 
 import math
 
+_BSON_INT64_MIN = -(2**63)
+_BSON_INT64_MAX = 2**63 - 1
 
-def _as_epoch_ms(value):
-    """Coerce a stored/pushed epoch to a non-negative int; garbage reads as 0."""
+
+def _as_int(value, default: int = 0) -> int:
+    """Coerce browser/stored JSON to signed int64, falling back to `default`."""
     if isinstance(value, bool):
-        return 0
+        return default
     try:
-        return max(0, int(value or 0))
+        parsed = int(value)
     except (TypeError, ValueError, OverflowError):
-        return 0
+        return default
+    if parsed < _BSON_INT64_MIN or parsed > _BSON_INT64_MAX:
+        return default
+    return parsed
+
+
+def _as_epoch_ms(value) -> int:
+    """Coerce a stored/pushed epoch to a non-negative int64; garbage or overflow reads as 0."""
+    return max(0, _as_int(value, 0))
+
+
+def _finite_float(value):
+    """Parse `value` as a finite float; None for bools, non-numbers, overflow, and inf/nan."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _is_finite_number(value):
@@ -30,20 +52,17 @@ def _is_finite_number(value):
 
 
 def _merge_max_dict(base, incoming):
-    """Numeric high-water max per key, skipping non-numeric/non-finite values."""
+    """Numeric high-water max per key, dropping non-numeric/non-finite values and clamping negatives."""
     base = base if isinstance(base, dict) else {}
     incoming = incoming if isinstance(incoming, dict) else {}
     out = {
-        key: val
+        key: max(0, val)
         for key, val in base.items()
-        if not (isinstance(val, (int, float)) and not isinstance(val, bool) and not _is_finite_number(val))
+        if _is_finite_number(val)
     }
     for key, val in incoming.items():
         if _is_finite_number(val):
-            cur = out.get(key)
-            if not _is_finite_number(cur):
-                cur = 0
-            out[key] = max(cur, val)
+            out[key] = max(out.get(key, 0), max(0, val))
     return out
 
 
