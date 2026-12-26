@@ -414,23 +414,11 @@ def one_run(browser, arm, args, files_by_arm):
 
 
 def launch_chromium(p, executable):
-    """Launch headless Chromium; if the pinned Playwright build is not
-    downloaded, fall back to the newest build in the ms-playwright cache."""
-    if executable:
-        return p.chromium.launch(executable_path=executable)
-    try:
-        return p.chromium.launch()
-    except Exception as err:
-        if "Executable doesn't exist" not in str(err):
-            raise
-    cache = pathlib.Path.home() / ".cache" / "ms-playwright"
-    build = lambda x: int(x.parts[-3].rsplit("-", 1)[1])
-    for pattern in ("chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
-                    "chromium-*/chrome-linux*/chrome"):
-        found = sorted(cache.glob(pattern), key=build)
-        if found:
-            return p.chromium.launch(executable_path=str(found[-1]))
-    raise SystemExit("no Chromium found: run `playwright install chromium` or pass --chromium")
+    test_dir = str((pathlib.Path(__file__).resolve().parent.parent / "test"))
+    if test_dir not in sys.path:
+        sys.path.insert(0, test_dir)
+    from _playwright_chromium import launch_chromium as shared_launch_chromium
+    return shared_launch_chromium(p, executable=executable)
 
 
 def main():
