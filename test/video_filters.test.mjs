@@ -501,9 +501,12 @@ console.log("Running Video Filter Tests...\n");
     for (const noisy of [
       "prince official audio", "official video", "official lyrics video",
       "lyric video", "adele hello lyrics", "adele hello (lyrics)", "adele hello (music video)",
-      "adele hello (audio)", "adele hello lyrics hd", "prince purple rain music video",
-      "prince purple rain music video hd", "pixar vs dreamworks", "rust vs. go",
-      "beatles queen mashup", "beatles queen mash-up", "seinfeld pilot clip", "seinfeld best clips",
+      "hello (music video hd)", "adele hello (audio)", "hello (visualizer)", "adele hello [video]",
+      "adele hello lyrics hd", "prince purple rain music video", "prince purple rain music video hd",
+      "pixar vs dreamworks", "rust vs. go", "rust-vs-go", "rust vs.go", "c++ vs rust", "日本 vs 韓国",
+      "beatles queen mashup", "beatles queen mash-up", "seinfeld pilot clip", "seinfeld pilot clip hd",
+      "seinfeld clip (hd)", "seinfeld pilot (clip)", "seinfeld [clip] hd", "seinfeld (clip) [hd]",
+      "seinfeld best clips", "twitch streamer clips",
       "seinfeld part #2", "seinfeld episode #12", "seinfeld ep 12",
       "one piece s01e100", "short form", "solo track", "jazz standard",
       "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",
@@ -518,7 +521,8 @@ console.log("Running Video Filter Tests...\n");
       "web development", "software development", "music theory",
       "color theory", "state management", "film analysis", "rust game development",
       "70s music videos", "90s music videos", "music video editing",
-      "vs code extensions", "raku kiln reduction",
+      "vs code extensions", "vintage hair clips", "90s skate clips",
+      "90s horror movie clips", "70s kung-fu movie clips", "raku kiln reduction",
     ]) {
       assert.strictEqual(isNoisy(okPhrase), false, `expected allowed: ${okPhrase}`);
     }
