@@ -449,18 +449,51 @@ def test_deduplicate_candidates_conditional_delete_and_cli_exit_codes():
         fc._skipped_duplicate_indexes.update(orig_skipped)
 
 
+def test_deduplicate_candidates_strict_rechecks_indexes_across_collections():
+    import feed_candidates as fc
+
+    orig_ensured = set(fc._ensured_indexes)
+    orig_skipped = set(fc._skipped_duplicate_indexes)
+    try:
+        fc._ensured_indexes.clear()
+        fc._skipped_duplicate_indexes.clear()
+        col1 = _FakeDedupCol()
+        col2 = _FakeDedupCol()
+        col3 = _FakeDedupCol(fail_mode="dup_unique")
+
+        assert fc.deduplicate_candidates(col1) == {"deleted": 0, "indexes_ready": True}
+        # Do NOT clear _ensured_indexes: strict mode must still create indexes on col2 and check col3.
+        assert fc.deduplicate_candidates(col2) == {"deleted": 0, "indexes_ready": True}
+        assert len(col2.indexes) == 2
+        assert fc.deduplicate_candidates(col3) == {"deleted": 0, "indexes_ready": False}
+    finally:
+        fc._ensured_indexes.clear()
+        fc._ensured_indexes.update(orig_ensured)
+        fc._skipped_duplicate_indexes.clear()
+        fc._skipped_duplicate_indexes.update(orig_skipped)
+
+
 def test_cli_help_warns_dedup_is_destructive():
     import io
+    import os
     from contextlib import redirect_stdout
     import feed_candidates as fc
 
+    orig_columns = os.environ.get("COLUMNS")
+    os.environ["COLUMNS"] = "90"
     buf = io.StringIO()
     try:
-        with redirect_stdout(buf):
-            fc.main(["--help"])
-    except SystemExit as exc:
-        assert exc.code == 0
-    help_text = buf.getvalue().lower()
+        try:
+            with redirect_stdout(buf):
+                fc.main(["--help"])
+        except SystemExit as exc:
+            assert exc.code == 0
+    finally:
+        if orig_columns is None:
+            os.environ.pop("COLUMNS", None)
+        else:
+            os.environ["COLUMNS"] = orig_columns
+    help_text = " ".join(buf.getvalue().lower().split())
     assert "read-only by default" in help_text
     assert "destructive" in help_text
     assert "permanently delete" in help_text

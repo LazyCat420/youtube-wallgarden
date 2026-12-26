@@ -80,9 +80,7 @@ def _ensure_indexes(col, *, strict: bool = False) -> bool:
 
     with _client_lock:
         for name, keys, kwargs in _INDEX_SPECS:
-            if name in _ensured_indexes:
-                continue
-            if not strict and name in _skipped_duplicate_indexes:
+            if not strict and (name in _ensured_indexes or name in _skipped_duplicate_indexes):
                 continue
             try:
                 col.create_index(keys, **kwargs)
