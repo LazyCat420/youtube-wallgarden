@@ -14,6 +14,7 @@
 // responds with an empty pending list, and any legacy pending entries are still
 // forwarded to the page.
 
+const WG_ALLOWED_HOSTS = new Set(['10.0.0.16', 'localhost', '127.0.0.1']);
 const WG_ALLOWED_ORIGINS = new Set([
     'http://10.0.0.16:8007',
     'http://localhost:8007',
@@ -22,10 +23,11 @@ const WG_ALLOWED_ORIGINS = new Set([
 // one-value: allow — MV3 classic content script cannot import from background.js
 const API_BASE_KEY = 'wg_api_base';
 
-function parseOrigin(url) {
+function parseSupportedApiOrigin(url) {
     if (!url || typeof url !== 'string') return '';
     try {
-        return new URL(url).origin;
+        const parsed = new URL(url);
+        return (parsed.protocol === 'http:' && WG_ALLOWED_HOSTS.has(parsed.hostname)) ? parsed.origin : '';
     } catch {
         return '';
     }
@@ -71,7 +73,7 @@ function resolveBridgeAllowed(callback) {
                     callback(false);
                     return;
                 }
-                const apiOrigin = parseOrigin(stored && stored[API_BASE_KEY]);
+                const apiOrigin = parseSupportedApiOrigin(stored && stored[API_BASE_KEY]);
                 callback(!!(apiOrigin && apiOrigin === currentOrigin));
             });
             return;

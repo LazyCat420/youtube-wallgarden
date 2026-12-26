@@ -39,6 +39,7 @@
 // avoided {t,reason}, blocked_channels keyed like app.js blockedChannelKey).
 // The event action names are shared with app.js handleExtensionSyncEvent().
 
+const WG_ALLOWED_HOSTS = new Set(["10.0.0.16", "localhost", "127.0.0.1"]);
 const WG_ALLOWED_ORIGINS = new Set([
     "http://10.0.0.16:8007",
     "http://localhost:8007",
@@ -50,6 +51,8 @@ const DEFAULT_API_BASE = "http://10.0.0.16:8007";
 const PENDING_KEY = "wg_pending_sync";
 const APP_STATE_KEY = "wg_app_state";
 const API_BASE_KEY = "wg_api_base";
+const PROBED_LIKES_KEY = "wg_probed_likes";
+const PROBED_LIKES_CAP = 2000;
 const MAX_PENDING = 200;
 const RETRY_ALARM = "wg-retry-pending";
 const FETCH_TIMEOUT_MS = 8000;
@@ -64,6 +67,16 @@ function parseOrigin(url) {
     }
 }
 
+function parseSupportedApiOrigin(url) {
+    if (!url || typeof url !== "string") return "";
+    try {
+        const parsed = new URL(url);
+        return (parsed.protocol === "http:" && WG_ALLOWED_HOSTS.has(parsed.hostname)) ? parsed.origin : "";
+    } catch {
+        return "";
+    }
+}
+
 async function getApiBase() {
     const stored = await chrome.storage.local.get([API_BASE_KEY]);
     return String(stored[API_BASE_KEY] || DEFAULT_API_BASE).replace(/\/+$/, "");
@@ -71,7 +84,7 @@ async function getApiBase() {
 
 async function getAllowedOrigins() {
     const origins = new Set(WG_ALLOWED_ORIGINS);
-    const apiOrigin = parseOrigin(await getApiBase());
+    const apiOrigin = parseSupportedApiOrigin(await getApiBase());
     if (apiOrigin) origins.add(apiOrigin);
     return origins;
 }
@@ -112,10 +125,25 @@ async function updateBadge() {
 // arrive back-to-back; without this lock both read the same old list and the
 // second write silently drops the first event.
 let _pendingWriteChain = Promise.resolve();
+let _probedLikesChain = Promise.resolve();
 
 function withPendingLock(task) {
     const run = _pendingWriteChain.then(task, task);
     _pendingWriteChain = run.then(() => {}, () => {});
+    return run;
+}
+
+function recordProbedLike(videoId) {
+    const id = String(videoId || "").trim();
+    if (!id) return Promise.resolve();
+    const run = _probedLikesChain.then(async () => {
+        const stored = await chrome.storage.local.get([PROBED_LIKES_KEY]);
+        const list = Array.isArray(stored[PROBED_LIKES_KEY]) ? stored[PROBED_LIKES_KEY] : [];
+        if (list.includes(id)) return;
+        list.push(id);
+        await chrome.storage.local.set({ [PROBED_LIKES_KEY]: list.slice(-PROBED_LIKES_CAP) });
+    });
+    _probedLikesChain = run.then(() => {}, () => {});
     return run;
 }
 
@@ -221,10 +249,8 @@ function buildSaveSyncFields(ev, id, t, v) {
 }
 
 function buildBlockChannelFields(ev, t) {
-    if (!ev.channelName && !ev.channelId) return null;
-    const key = ev.channelId
-        ? String(ev.channelId).trim()
-        : String(ev.channelName).trim().toLowerCase();
+    const key = blockChannelKey(ev);
+    if (!key) return null;
     return {
         blocked_channels: {
             [key]: {
@@ -459,6 +485,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             console.error("[Background] WG_APP_STATE failed:", e);
             sendResponse({ success: false });
         });
+        return true;
+    } else if (message.type === 'WG_MARK_PROBED_LIKE') {
+        recordProbedLike(message.videoId)
+            .then(() => sendResponse({ success: true }))
+            .catch(e => {
+                console.error("[Background] WG_MARK_PROBED_LIKE failed:", e);
+                sendResponse({ success: false });
+            });
         return true;
     }
 });

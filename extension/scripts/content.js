@@ -60,23 +60,16 @@ const WG_CARD_MENU_SELECTOR = 'ytd-menu-renderer, #menu, button[aria-label="More
 
 // one-value: allow — MV3 classic content script cannot import from background.js
 const APP_STATE_KEY = 'wg_app_state';
+// one-value: allow — MV3 classic content script cannot import from background.js
 const PROBED_LIKES_KEY = 'wg_probed_likes';
 const PROBED_LIKES_CAP = 2000;
 let probedLikes = new Set();
 
-const CSS_SETTING_KEYS = new Set([
-    'blockShorts', 'blockBreakingNews', 'blockTrending', 'blockCommunityPosts',
-    'blockPeopleAlsoWatched', 'blockAds', 'blockMoviesShows', 'blockMerch',
-    'blockDonations', 'blockShortsRemix', 'blockChatReplay', 'blockInfoCards',
-    'blockClipThanks', 'blockPremiumUpsell', 'blockNotifPopup', 'blockMusicUpsell'
-]);
+const CSS_SETTING_KEYS = new Set(['blockShorts', 'blockBreakingNews', 'blockTrending', 'blockCommunityPosts', 'blockPeopleAlsoWatched', 'blockAds', 'blockMoviesShows', 'blockMerch', 'blockDonations', 'blockShortsRemix', 'blockChatReplay', 'blockInfoCards', 'blockClipThanks', 'blockPremiumUpsell', 'blockNotifPopup', 'blockMusicUpsell']);
 const COLLAPSE_SETTING_KEYS = new Set(['collapseChat', 'collapseRelated', 'collapseComments']);
 const COMMENT_SETTING_KEYS = new Set(['filterComments', 'commentAuditMode', 'commentAllowlist']);
 const CARD_EVAL_KEYS = new Set(['blocklist', 'enableSmartBlock', 'blockAllCaps', 'blockPunctuation']);
-const SHELF_SETTING_KEYS = new Set([
-    'blockShorts', 'blockPeopleAlsoWatched', 'blockShortsRemix',
-    'blockBreakingNews', 'blockTrending', 'blockMoviesShows'
-]);
+const SHELF_SETTING_KEYS = new Set(['blockShorts', 'blockPeopleAlsoWatched', 'blockShortsRemix', 'blockBreakingNews', 'blockTrending', 'blockMoviesShows']);
 
 /** Query selectors in strict priority order instead of document-order comma lists. */
 function queryFirstMatching(root, selectors) {
@@ -88,12 +81,22 @@ function queryFirstMatching(root, selectors) {
     return null;
 }
 
-/** Persist a probed like ID in dedicated storage so appState refreshes never drop it. */
+/** Persist a probed like ID through the background lock so concurrent tabs cannot clobber each other. */
 function rememberProbedLike(videoId) {
     if (!videoId || probedLikes.has(videoId)) return false;
     probedLikes.add(videoId);
     while (probedLikes.size > PROBED_LIKES_CAP) {
         probedLikes.delete(probedLikes.values().next().value);
+    }
+    if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        try {
+            chrome.runtime.sendMessage({ type: 'WG_MARK_PROBED_LIKE', videoId }, () => {
+                void chrome.runtime.lastError;
+            });
+            return true;
+        } catch {
+            // Fall through to local storage when runtime is unavailable.
+        }
     }
     chrome.storage.local.set({ [PROBED_LIKES_KEY]: [...probedLikes] });
     return true;
@@ -203,12 +206,8 @@ chrome.storage.local.get(null, (stored) => {
 // Re-apply only the subsystems whose storage keys actually changed
 chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    let cssChanged = false;
-    let collapseChanged = false;
-    let commentChanged = false;
-    let cardEvalChanged = false;
-    let shelfChanged = false;
-    let appStateChanged = false;
+    let cssChanged = false, collapseChanged = false, commentChanged = false;
+    let allowlistChanged = false, cardEvalChanged = false, shelfChanged = false, appStateChanged = false;
 
     for (const [key, { newValue }] of Object.entries(changes)) {
         if (key === 'blocklist') {
@@ -216,6 +215,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
             cardEvalChanged = true;
         } else if (key === 'commentAllowlist') {
             commentAllowlist = new Set(newValue || []);
+            allowlistChanged = true;
             commentChanged = true;
         } else if (key === APP_STATE_KEY) {
             appState = normalizeAppState(newValue);
@@ -238,8 +238,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
         injectCollapseBars();
     }
     if (commentChanged) {
+        if (allowlistChanged) reconcileFilteredComments();
         syncCommentFilterClasses();
         if (settings.filterComments) filterComments();
+        renderCommentFilterBar();
     }
     if (cardEvalChanged) {
         evaluatedVideos = new WeakMap();
@@ -351,13 +353,22 @@ function handleDelegatedPopupClick(target) {
         return;
     }
 
-    const menuItem = target.closest('ytd-menu-service-item-renderer, yt-list-item-view-model');
+    let menuItem = target.closest('ytd-menu-service-item-renderer, yt-list-item-view-model');
+    if (!menuItem) {
+        const paperItem = target.closest('tp-yt-paper-item');
+        if (paperItem && paperItem.closest && paperItem.closest('ytd-menu-popup-renderer, tp-yt-iron-dropdown')) {
+            menuItem = paperItem;
+        }
+    }
     if (!menuItem) return;
     const text = (menuItem.textContent || '').trim().toLowerCase();
     if (!text) return;
 
     if (text.includes('not interested') || text.includes("don't recommend")) {
         handleRejection(text, getActiveMenuTarget());
+    } else if (text.includes('remove from watch later')) {
+        const ctx = getActionContext();
+        if (ctx) sendSyncEvent('WATCHLIST_REMOVE', ctx);
     } else if (text.includes('watch later')) {
         const ctx = getActionContext();
         if (ctx) sendSyncEvent('WATCHLIST_ADD', ctx);
@@ -701,28 +712,10 @@ function handleRejection(menuText, videoCard) {
     }
 }
 
-const TITLE_STOPWORDS = new Set([
-    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
-    'of', 'with', 'by', 'is', 'it', 'this', 'that', 'was', 'are', 'be',
-    'has', 'had', 'do', 'did', 'will', 'can', 'my', 'your', 'his', 'her',
-    'we', 'they', 'you', 'me', 'him', 'us', 'its', 'our', 'who', 'how',
-    'what', 'when', 'where', 'why', 'all', 'just', 'not', 'no', 'so',
-    'if', 'from', 'up', 'out', 'about', 'into', 'over', 'after', 'new',
-    'one', 'two', 'get', 'got', 'like', 'make', 'go', 'going', 'know',
-    'see', 'look', 'come', 'think', 'back', 'only', 'also', 'than',
-    'most', 'very', 'much', 'more', 'some', 'any', 'every', 'video',
-    'watch', 'episode', 'part', 'day', 'time', 'official', 'full'
-]);
+const TITLE_STOPWORDS = new Set('the,a,an,and,or,but,in,on,at,to,for,of,with,by,is,it,this,that,was,are,be,has,had,do,did,will,can,my,your,his,her,we,they,you,me,him,us,its,our,who,how,what,when,where,why,all,just,not,no,so,if,from,up,out,about,into,over,after,new,one,two,get,got,like,make,go,going,know,see,look,come,think,back,only,also,than,most,very,much,more,some,any,every,video,watch,episode,part,day,time,official,full'.split(','));
 
-/**
- * Extract meaningful keywords from a title (skip stopwords and short words)
- */
 function extractKeywords(title) {
-    return title
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, '') // strip punctuation
-        .split(/\s+/)
-        .filter(w => w.length > 3 && !TITLE_STOPWORDS.has(w));
+    return title.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(w => w.length > 3 && !TITLE_STOPWORDS.has(w));
 }
 
 function saveBlocklist() {
@@ -1002,7 +995,7 @@ function countEmojiGraphemes(text) {
     if (WG_GRAPHEME_SEGMENTER) {
         let count = 0;
         for (const { segment } of WG_GRAPHEME_SEGMENTER.segment(text)) {
-            if (/\p{Extended_Pictographic}/u.test(segment)) count++;
+            if (/[\p{Extended_Pictographic}\p{Regional_Indicator}]/u.test(segment)) count++;
         }
         return count;
     }
@@ -1188,6 +1181,17 @@ function filterComments() {
     renderCommentFilterBar();
 }
 
+/** Unfilter any mounted comment threads whose keys are now in commentAllowlist. */
+function reconcileFilteredComments() {
+    document.querySelectorAll('ytd-comment-thread-renderer.wg-comment-filtered').forEach(threadEl => {
+        const comment = scrapeComment(threadEl);
+        if (!commentAllowlist.has(comment.key)) return;
+        threadEl.classList.remove('wg-comment-filtered');
+        threadEl.querySelector(':scope > .wg-cf-tag')?.remove();
+        delete threadEl.dataset.wgCfRule;
+    });
+}
+
 /** Summary + audit toggle, injected at the top of the comments section. */
 function renderCommentFilterBar() {
     const host = document.querySelector('ytd-comments#comments');
@@ -1200,26 +1204,28 @@ function renderCommentFilterBar() {
         bar?.remove();
         return;
     }
+    const auditing = !!settings.commentAuditMode;
+    const breakdownText = Object.entries(counts)
+        .sort((a, b) => b[1] - a[1])
+        .map(([id, n]) => `${WG_COMMENT_RULES.find(r => r.id === id)?.label || id} ${n}`)
+        .join(' · ');
+    const sig = `${total}|${auditing ? 1 : 0}|${breakdownText}`;
+    if (bar && bar.dataset && bar.dataset.wgCfSig === sig) return;
+
     if (!bar) {
         bar = document.createElement('div');
         bar.className = 'wg-cf-bar';
-        // Below the collapse bar, which prepends itself to the same host.
         const collapseBar = host.querySelector(':scope > .wg-collapse-bar');
         if (collapseBar) collapseBar.after(bar); else host.prepend(bar);
     }
-
-    const auditing = !!settings.commentAuditMode;
+    if (bar.dataset) bar.dataset.wgCfSig = sig;
     bar.innerHTML = '';
 
     const summary = document.createElement('span');
     summary.textContent = `🌿 ${total} comment${total === 1 ? '' : 's'} filtered`;
-
     const breakdown = document.createElement('span');
     breakdown.className = 'wg-cf-breakdown';
-    breakdown.textContent = Object.entries(counts)
-        .sort((a, b) => b[1] - a[1])
-        .map(([id, n]) => `${WG_COMMENT_RULES.find(r => r.id === id)?.label || id} ${n}`)
-        .join(' · ');
+    breakdown.textContent = breakdownText;
 
     const btn = document.createElement('button');
     btn.textContent = auditing ? 'Hide them' : 'Review what was filtered';
@@ -1318,25 +1324,60 @@ function runWatchPageMaintenance() {
     if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
 }
 
+function enqueueObservedNode(node, state) {
+    if (!node) return;
+    if (state.pendingAddedNodes.length < MAX_PENDING_OBSERVER_NODES) state.pendingAddedNodes.push(node);
+    else state.needsVisibilityRescan = true;
+}
+
+function enqueueOwningContainers(el, state) {
+    if (!el || typeof el.closest !== 'function') return;
+    const card = el.closest(WG_VIDEO_CARD_SELECTORS);
+    if (card && !isCardAlreadyEvaluated(card)) enqueueObservedNode(card, state);
+    const shelf = el.closest(WG_SHELF_SELECTORS);
+    if (shelf && !evaluatedShelves.has(shelf)) enqueueObservedNode(shelf, state);
+}
+
+function hasRemovedCommentThread(removedNodes) {
+    if (!removedNodes || !removedNodes.length) return false;
+    for (let i = 0; i < removedNodes.length; i++) {
+        const n = removedNodes[i];
+        if (!n || n.nodeType !== Node.ELEMENT_NODE) continue;
+        if ((n.matches && n.matches('ytd-comment-thread-renderer')) ||
+            (n.querySelector && n.querySelector('ytd-comment-thread-renderer'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function collectObserverMutations(mutations, state) {
     let sawRelevant = false;
     for (let i = 0; i < mutations.length; i++) {
-        const target = mutations[i].target;
-        if (isIgnoredPlayerMutation(target)) continue;
-        if (target && target.closest && target.closest('.wg-save-wrap, .wg-collapse-bar')) continue;
+        const m = mutations[i];
+        const targetEl = m.target && m.target.nodeType === Node.ELEMENT_NODE ? m.target : (m.target && m.target.parentElement);
+        if (isIgnoredPlayerMutation(m.target)) continue;
+        if (targetEl && targetEl.closest && targetEl.closest('.wg-save-wrap, .wg-collapse-bar, .wg-cf-bar')) continue;
         sawRelevant = true;
         if (document.hidden) {
             state.needsVisibilityRescan = true;
             state.pendingAddedNodes = [];
             continue;
         }
-        const added = mutations[i].addedNodes;
+        if (m.type === 'characterData' || m.type === 'attributes') {
+            enqueueOwningContainers(targetEl, state);
+            continue;
+        }
+        if (hasRemovedCommentThread(m.removedNodes)) state.commentRemoved = true;
+        const added = m.addedNodes || [];
+        let sawTextNode = false;
         for (let j = 0; j < added.length; j++) {
             const node = added[j];
-            if (!node || node.nodeType !== Node.ELEMENT_NODE) continue;
-            if (state.pendingAddedNodes.length < MAX_PENDING_OBSERVER_NODES) state.pendingAddedNodes.push(node);
-            else state.needsVisibilityRescan = true;
+            if (!node) continue;
+            if (node.nodeType === Node.ELEMENT_NODE) enqueueObservedNode(node, state);
+            else sawTextNode = true;
         }
+        if (sawTextNode) enqueueOwningContainers(targetEl, state);
     }
     return sawRelevant;
 }
@@ -1350,20 +1391,35 @@ function rescanVisiblePage() {
     if (location.pathname.startsWith('/watch') || settings.filterComments) runWatchPageMaintenance();
 }
 
+function flushObserverFrame(state) {
+    state.rafId = null;
+    if (state.needsVisibilityRescan) {
+        state.needsVisibilityRescan = false;
+        state.pendingAddedNodes = [];
+        state.commentRemoved = false;
+        rescanVisiblePage();
+        return;
+    }
+    const nodes = state.pendingAddedNodes;
+    state.pendingAddedNodes = [];
+    if (nodes.length > 0) {
+        processAddedObserverNodes(nodes, WG_VIDEO_CARD_SELECTORS, WG_VIDEO_CARD_SELECTORS, WG_SHELF_SELECTORS);
+    }
+    if (state.commentRemoved) {
+        state.commentRemoved = false;
+        renderCommentFilterBar();
+    }
+}
+
 function startObserver() {
     if (_unifiedObserverStarted) return;
     _unifiedObserverStarted = true;
-    const state = { pendingAddedNodes: [], rafId: null, watchMaintTimer: null, needsVisibilityRescan: false };
+    const state = { pendingAddedNodes: [], rafId: null, watchMaintTimer: null, needsVisibilityRescan: false, commentRemoved: false };
 
     const observer = new MutationObserver((mutations) => {
         if (!collectObserverMutations(mutations, state) || document.hidden) return;
-        if (!state.rafId && state.pendingAddedNodes.length > 0) {
-            state.rafId = requestAnimationFrame(() => {
-                const nodes = state.pendingAddedNodes;
-                state.pendingAddedNodes = [];
-                state.rafId = null;
-                processAddedObserverNodes(nodes, WG_VIDEO_CARD_SELECTORS, WG_VIDEO_CARD_SELECTORS, WG_SHELF_SELECTORS);
-            });
+        if (!state.rafId && (state.pendingAddedNodes.length > 0 || state.needsVisibilityRescan || state.commentRemoved)) {
+            state.rafId = requestAnimationFrame(() => flushObserverFrame(state));
         }
         if (!state.watchMaintTimer && (location.pathname.startsWith('/watch') || settings.filterComments)) {
             state.watchMaintTimer = setTimeout(() => { state.watchMaintTimer = null; runWatchPageMaintenance(); }, 300);
@@ -1378,13 +1434,13 @@ function startObserver() {
         if (state.needsVisibilityRescan) { state.needsVisibilityRescan = false; rescanVisiblePage(); }
     });
 
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
     rescanVisiblePage();
 
     setInterval(() => {
         if (location.pathname !== '/' || document.hidden) return;
         const unprocessed = Array.from(document.querySelectorAll(WG_VIDEO_CARD_SELECTORS))
-            .filter(card => !isCardAlreadyEvaluated(card) && card.style.display !== 'none');
+            .filter(card => !isCardAlreadyEvaluated(card) && (card.style.display !== 'none' || (card.dataset && card.dataset.wgHidden === '1')));
         if (unprocessed.length > 0) processVideos(unprocessed);
     }, 5000);
 }
@@ -1459,70 +1515,69 @@ function restoreRecycledCard(videoEl) {
     }
 }
 
-/**
- * Process individual video cards through heuristics + smart blocklist
- * Works on: homepage (ytd-rich-item-renderer), search (ytd-video-renderer),
- *           sidebar (ytd-compact-video-renderer, yt-lockup-view-model)
- */
-function processVideos(videoElements) {
-    videoElements.forEach(videoEl => {
-        const currentId = extractCardVideoId(videoEl);
-        const hadPrevious = evaluatedVideos.has(videoEl);
-        if (hadPrevious && currentId && evaluatedVideos.get(videoEl) === currentId) return;
-
-        const titleEl = videoEl.querySelector(WG_CARD_TITLE_SELECTOR);
-        const channelEl = videoEl.querySelector(WG_CARD_CHANNEL_SELECTOR);
-        if (!titleEl || !channelEl) return;
-
-        const titleText = (titleEl.textContent || (titleEl.getAttribute && titleEl.getAttribute('title')) || '').trim();
-        const channelText = readCardChannelName(videoEl);
-        if (!channelText) return;
-
-        const evalKey = currentId || `${channelText.toLowerCase()}::${titleText}`;
-        if (hadPrevious && evaluatedVideos.get(videoEl) === evalKey) return;
-        const wasHiddenByWg = !!(
-            hadPrevious ||
-            (videoEl.dataset && videoEl.dataset.wgHidden) ||
-            (videoEl.querySelector && videoEl.querySelector(':scope > .wg-blocked-badge'))
-        );
-        if (wasHiddenByWg) restoreRecycledCard(videoEl);
-        if (videoEl.style && videoEl.style.display === 'none') return;
-
-        evaluatedVideos.set(videoEl, evalKey);
-
-        // --- Smart Blocklist: Channel check ---
-        if (settings.enableSmartBlock && blocklist.channels.includes(channelText.toLowerCase())) {
-            hideVideo(videoEl, `Blocked channel: "${channelText}"`);
-            showBlockedBadge(videoEl, channelText);
-            return;
-        }
-
-        // --- Smart Blocklist: Keyword check (threshold: 3+ rejections) ---
-        if (settings.enableSmartBlock) {
-            const titleKeywords = extractKeywords(titleText);
-            const hotKeywords = titleKeywords.filter(kw => (blocklist.keywords[kw] || 0) >= 3);
-            if (hotKeywords.length >= 2) {
-                hideVideo(videoEl, `Keyword match: [${hotKeywords.join(', ')}] in "${titleText}"`);
-                showBlockedBadge(videoEl, `Keywords: ${hotKeywords.join(', ')}`);
-                return;
-            }
-        }
-
-        // --- Heuristics ---
-        if (failsHeuristics(titleText)) {
-            hideVideo(videoEl, `Heuristics: "${titleText}"`);
-            return;
-        }
-
-        // --- Inject inline block icon next to ⋮ button ---
-        if (settings.enableSmartBlock) {
-            injectInlineBlockIcon(videoEl, channelText);
-        }
-
-        // --- Inject inline Wallgarden quick-save icon ---
+function ensureCardInlineControls(videoEl, channelText) {
+    if (settings.enableSmartBlock && !videoEl.querySelector('.wg-inline-block')) {
+        injectInlineBlockIcon(videoEl, channelText);
+    }
+    if (!videoEl.querySelector('.wg-inline-save')) {
         const saveMeta = scrapeCardMetadata(videoEl);
         if (saveMeta) injectInlineSaveIcon(videoEl, saveMeta);
-    });
+    }
+}
+
+function shouldRestoreVideoCard(videoEl, hadPrevious) {
+    return !!(hadPrevious || (videoEl.dataset && videoEl.dataset.wgHidden) || (videoEl.querySelector && videoEl.querySelector(':scope > .wg-blocked-badge')));
+}
+
+function applyVideoCardBlocking(videoEl, titleText, channelText) {
+    if (settings.enableSmartBlock && blocklist.channels.includes(channelText.toLowerCase())) {
+        hideVideo(videoEl, `Blocked channel: "${channelText}"`);
+        showBlockedBadge(videoEl, channelText);
+        return true;
+    }
+    if (settings.enableSmartBlock) {
+        const hot = extractKeywords(titleText).filter(kw => (blocklist.keywords[kw] || 0) >= 3);
+        if (hot.length >= 2) {
+            hideVideo(videoEl, `Keyword match: [${hot.join(', ')}] in "${titleText}"`);
+            showBlockedBadge(videoEl, `Keywords: ${hot.join(', ')}`);
+            return true;
+        }
+    }
+    if (failsHeuristics(titleText)) {
+        hideVideo(videoEl, `Heuristics: "${titleText}"`);
+        return true;
+    }
+    return false;
+}
+
+function processSingleVideoCard(videoEl) {
+    const currentId = extractCardVideoId(videoEl);
+    const hadPrevious = evaluatedVideos.has(videoEl);
+    const isVisible = !videoEl.style || videoEl.style.display !== 'none';
+    if (hadPrevious && currentId && evaluatedVideos.get(videoEl) === currentId) {
+        if (isVisible) { const ch = readCardChannelName(videoEl); if (ch) ensureCardInlineControls(videoEl, ch); }
+        return;
+    }
+    const titleEl = videoEl.querySelector(WG_CARD_TITLE_SELECTOR);
+    const channelEl = videoEl.querySelector(WG_CARD_CHANNEL_SELECTOR);
+    if (!titleEl || !channelEl) return;
+    const titleText = (titleEl.textContent || (titleEl.getAttribute && titleEl.getAttribute('title')) || '').trim();
+    const channelText = readCardChannelName(videoEl);
+    if (!titleText || !channelText) return;
+    const evalKey = currentId || `${channelText.toLowerCase()}::${titleText}`;
+    if (hadPrevious && evaluatedVideos.get(videoEl) === evalKey) {
+        if (isVisible) ensureCardInlineControls(videoEl, channelText);
+        return;
+    }
+    if (shouldRestoreVideoCard(videoEl, hadPrevious)) restoreRecycledCard(videoEl);
+    if (videoEl.style && videoEl.style.display === 'none') return;
+    evaluatedVideos.set(videoEl, evalKey);
+    if (applyVideoCardBlocking(videoEl, titleText, channelText)) return;
+    ensureCardInlineControls(videoEl, channelText);
+}
+
+function processVideos(videoElements) {
+    videoElements.forEach(processSingleVideoCard);
 }
 
 function failsHeuristics(title) {
@@ -1580,38 +1635,18 @@ let pendingSaveContext = null;
  */
 function scrapeCardMetadata(cardEl) {
     if (!cardEl || !cardEl.querySelector) return null;
-
-    let videoId = '';
-    const watchLink = cardEl.querySelector('a[href*="watch?v="]');
-    if (watchLink) {
-        const m = (watchLink.getAttribute('href') || '').match(/[?&]v=([\w-]{5,})/);
-        if (m) videoId = m[1];
-    }
-    if (!videoId) {
-        const shortsLink = cardEl.querySelector('a[href*="/shorts/"]');
-        if (shortsLink) {
-            const m = (shortsLink.getAttribute('href') || '').match(/\/shorts\/([\w-]{5,})/);
-            if (m) videoId = m[1];
-        }
-    }
+    const videoId = extractCardVideoId(cardEl);
     if (!videoId) return null;
 
-    const titleEl = cardEl.querySelector('#video-title, yt-formatted-string#video-title, h3 a, a[title]');
-    const title = titleEl
-        ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim()
-        : '';
-
+    const titleEl = cardEl.querySelector(WG_CARD_TITLE_SELECTOR);
+    const title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim() : '';
     let channelName = '';
     let channelId = '';
-    const channelEl = cardEl.querySelector(
-        '#channel-name .yt-simple-endpoint, #channel-name a, ' +
-        'ytd-channel-name a, .yt-content-metadata-view-model__metadata-text, a[href^="/@"]'
-    );
+    const channelEl = cardEl.querySelector(WG_CARD_CHANNEL_SELECTOR);
     if (channelEl) {
         channelName = channelEl.textContent.trim();
         channelId = channelIdFromHref(channelEl.getAttribute('href'));
     }
-
     return { videoId, title, channelName, channelId };
 }
 
@@ -1712,11 +1747,10 @@ function sendSyncEvent(action, data = {}) {
     }
 }
 
-function scrapeWatchMusicCredits() {
-    const attributeRows = document.querySelectorAll(
-        'ytd-structured-description-content-renderer yt-video-attribute-view-model'
-    );
-    const musicCard = document.querySelector('ytd-music-card-shelf-renderer');
+function scrapeWatchMusicCredits(watchRoot = document) {
+    const root = watchRoot || document;
+    const attributeRows = (root.querySelectorAll && root.querySelectorAll('ytd-structured-description-content-renderer yt-video-attribute-view-model')) || [];
+    const musicCard = root.querySelector ? root.querySelector('ytd-music-card-shelf-renderer') : null;
     if (!attributeRows.length && !musicCard) return null;
     const credits = { song: '', artist: '', album: '' };
     const labels = ['song', 'artist', 'album'];
@@ -1780,7 +1814,7 @@ function scrapeVideoMetadata() {
         }
     }
 
-    const progressEl = watchRoot.querySelector('.ytp-time-duration') || document.querySelector('.ytp-time-duration');
+    const progressEl = watchRoot.querySelector('.ytp-time-duration');
     const duration = progressEl ? parseDurationText(progressEl.textContent) : 0;
 
     let viewCount = 0;
@@ -1806,7 +1840,7 @@ function scrapeVideoMetadata() {
         viewCount,
         surface,
         isTopicChannel,
-        musicCredits: scrapeWatchMusicCredits()
+        musicCredits: scrapeWatchMusicCredits(watchRoot)
     };
 }
 
@@ -1814,15 +1848,17 @@ function scrapeVideoMetadata() {
 const WATCH_LIKE_BUTTON_SELECTOR =
     'ytd-watch-metadata segmented-like-dislike-button-view-model like-button-view-model button, ' +
     'segmented-like-dislike-button-view-model like-button-view-model button, ' +
-    'like-button-view-model button';
+    'like-button-view-model button, ' +
+    'ytmusic-like-button-renderer #button-shape-like button';
 
 /**
  * A like that happened BEFORE the extension was installed, or while the content
  * script was not injected, never fires a click we can observe. So on every watch
- * page load, read the like button's pressed state and sync it once per video.
+ * page load (or YouTube Music page), read the like button's pressed state once per video.
  */
 function probeInitialWatchPageLikeState() {
-    if (!window.location.pathname.startsWith('/watch')) return;
+    const isYtm = (window.location.hostname || '').includes('music.youtube.com');
+    if (!window.location.pathname.startsWith('/watch') && !isYtm) return;
     const likeBtn = document.querySelector(WATCH_LIKE_BUTTON_SELECTOR);
     if (!likeBtn) return;
     const pressed = likeBtn.getAttribute('aria-pressed') === 'true' ||
@@ -1836,7 +1872,6 @@ function probeInitialWatchPageLikeState() {
     }
 }
 
-/** Parse "MM:SS" / "HH:MM:SS" / "1:02:03" into seconds. */
 function parseDurationText(text) {
     const parts = (text || '').trim().split(':').map(Number);
     if (parts.some(isNaN)) return 0;
@@ -1845,37 +1880,17 @@ function parseDurationText(text) {
     return 0;
 }
 
-/**
- * Scrape the visible rows of the Liked Videos playlist (/playlist?list=LL).
- * YouTube only renders a window of the list, so the caller may need to scroll;
- * what is rendered is what we return.
- */
 function scrapeLikedVideosPlaylistPage() {
     const videos = [];
-    const renderers = document.querySelectorAll('ytd-playlist-video-renderer');
-    renderers.forEach(renderer => {
+    document.querySelectorAll('ytd-playlist-video-renderer').forEach(renderer => {
         const link = renderer.querySelector('a#video-title[href*="v="]');
-        if (!link) return;
-        const m = (link.getAttribute('href') || '').match(/[?&]v=([\w-]{5,})/);
+        const m = link && (link.getAttribute('href') || '').match(/[?&]v=([\w-]{5,})/);
         if (!m) return;
         const id = m[1];
-
-        const titleEl = renderer.querySelector('#video-title');
-        const title = titleEl ? titleEl.textContent.trim() : '';
-        const channelEl = renderer.querySelector('ytd-channel-name a, #channel-name #text');
-        const channelName = channelEl ? channelEl.textContent.trim() : '';
-        const durationEl = renderer.querySelector('ytd-thumbnail-overlay-time-status-renderer #text');
-        const duration = parseDurationText(durationEl ? durationEl.textContent : '');
-
-        videos.push({
-            id,
-            title,
-            channelName,
-            duration,
-            isTopicChannel: / - Topic$/i.test(channelName),
-            thumbnailUrl: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg',
-            src: 'll_playlist'
-        });
+        const title = (renderer.querySelector('#video-title')?.textContent || '').trim();
+        const channelName = (renderer.querySelector('ytd-channel-name a, #channel-name #text')?.textContent || '').trim();
+        const duration = parseDurationText(renderer.querySelector('ytd-thumbnail-overlay-time-status-renderer #text')?.textContent || '');
+        videos.push({ id, title, channelName, duration, isTopicChannel: / - Topic$/i.test(channelName), thumbnailUrl: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg', src: 'll_playlist' });
     });
     return videos;
 }
@@ -2125,9 +2140,27 @@ function observeFypCardElements(cards) {
     });
 }
 
+let _fypClickDelegated = false;
+
+function handleFypCardEngagement(e) {
+    if (e.type === 'auxclick' && e.button !== 1) return;
+    const card = e.target && e.target.closest && e.target.closest(WG_VIDEO_CARD_SELECTORS);
+    if (!card || !isFypEligibleCard(card)) return;
+    const videoId = extractCardVideoId(card);
+    if (!videoId) return;
+    const rec = _seenFypCards.get(videoId);
+    if (rec) rec.clicked = true;
+    rememberFypTerminal(videoId);
+}
+
 function startFypAvoidanceTracker() {
     if (_fypObserver) {
         _fypObserver.disconnect();
+    }
+    if (!_fypClickDelegated) {
+        _fypClickDelegated = true;
+        document.addEventListener('click', handleFypCardEngagement, true);
+        document.addEventListener('auxclick', handleFypCardEngagement, true);
     }
 
     _fypObserver = new IntersectionObserver((entries) => {
@@ -2136,13 +2169,8 @@ function startFypAvoidanceTracker() {
             if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
                 const card = entry.target;
                 if (!isFypEligibleCard(card)) return;
-                const link = card.querySelector('a#thumbnail, a#video-title-link, a[href*="/watch?v="]');
-                if (!link) return;
-                const m = (link.getAttribute('href') || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-                if (!m) return;
-                const videoId = m[1];
-
-                if (_fypTerminalVideos.has(videoId)) return;
+                const videoId = extractCardVideoId(card);
+                if (!videoId || _fypTerminalVideos.has(videoId)) return;
 
                 if (!_seenFypCards.has(videoId)) {
                     const titleEl = card.querySelector('#video-title, #title, h3 a, a[title]');
@@ -2155,16 +2183,6 @@ function startFypAvoidanceTracker() {
                         clicked: false,
                         sent: false
                     });
-
-                    // Capture-phase click + middle-click (auxclick) so YouTube's
-                    // handlers cannot stop propagation before we record engagement.
-                    const markClicked = () => {
-                        const rec = _seenFypCards.get(videoId);
-                        if (rec) rec.clicked = true;
-                        rememberFypTerminal(videoId);
-                    };
-                    card.addEventListener('click', markClicked, { once: true, capture: true });
-                    card.addEventListener('auxclick', markClicked, { once: true, capture: true });
                 }
             }
         });
@@ -2288,12 +2306,10 @@ function onSaveMenuOutsideClick(e) {
     }
 }
 
-/** Build & show the destination picker anchored under the caret button. */
 function openSaveMenu(anchorBtn) {
     closeSaveMenu();
     const ctx = getActionContext(true);
     const rect = anchorBtn.getBoundingClientRect();
-
     const menu = document.createElement('div');
     menu.className = 'wg-save-menu';
     menu.style.cssText = `position:fixed;z-index:999999;top:${Math.round(rect.bottom + 6)}px;left:${Math.round(rect.right - 260)}px;width:260px;max-height:360px;overflow-y:auto;background:#212121;color:#f1f1f1;border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:6px;box-shadow:0 8px 24px rgba(0,0,0,0.5);font-family:"Roboto",Arial,sans-serif;font-size:14px;`;
@@ -2302,71 +2318,34 @@ function openSaveMenu(anchorBtn) {
         const row = document.createElement('div');
         row.setAttribute('role', 'menuitem');
         row.style.cssText = `display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;cursor:pointer;white-space:nowrap;${color ? `color:${color};` : ''}`;
-        const iconEl = document.createElement('span');
-        iconEl.style.fontSize = '16px';
-        iconEl.textContent = icon;
-        const labelEl = document.createElement('span');
-        labelEl.textContent = label;
-        if (count !== undefined) {
-            labelEl.style.cssText = 'flex:1; overflow:hidden; text-overflow:ellipsis;';
-        }
+        const iconEl = document.createElement('span'); iconEl.style.fontSize = '16px'; iconEl.textContent = icon;
+        const labelEl = document.createElement('span'); labelEl.textContent = label;
+        if (count !== undefined) labelEl.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;';
         row.append(iconEl, labelEl);
         if (count !== undefined) {
-            const countEl = document.createElement('span');
-            countEl.style.cssText = 'opacity:.5; font-size:12px;';
-            countEl.textContent = String(count);
+            const countEl = document.createElement('span'); countEl.style.cssText = 'opacity:.5;font-size:12px;'; countEl.textContent = String(count);
             row.appendChild(countEl);
         }
         row.addEventListener('mouseenter', () => { row.style.background = 'rgba(255,255,255,0.1)'; });
         row.addEventListener('mouseleave', () => { row.style.background = ''; });
-        row.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onClick();
-            closeSaveMenu();
-        });
+        row.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); onClick(); closeSaveMenu(); });
         return row;
     };
 
-    // Quick save to watchlist
-    menu.appendChild(makeRow({
-        icon: '⏳',
-        label: 'Save to Watchlist',
-        onClick: () => sendSaveEvent(ctx)
-    }));
-
-    // Real playlists mirrored from the dashboard
+    menu.appendChild(makeRow({ icon: '⏳', label: 'Save to Watchlist', onClick: () => sendSaveEvent(ctx) }));
     if (appState.playlists.length) {
-        const hdr = document.createElement('div');
-        hdr.textContent = 'Playlists';
-        hdr.style.cssText = 'padding: 8px 12px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .5px; opacity: .6;';
+        const hdr = document.createElement('div'); hdr.textContent = 'Playlists';
+        hdr.style.cssText = 'padding:8px 12px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.5px;opacity:.6;';
         menu.appendChild(hdr);
-        appState.playlists.forEach(pl => {
-            menu.appendChild(makeRow({
-                icon: '🎵',
-                label: String(pl.name || ''),
-                count: Math.max(0, Number(pl.count) || 0),
-                onClick: () => sendSaveEvent(ctx, pl)
-            }));
-        });
+        appState.playlists.forEach(pl => menu.appendChild(makeRow({ icon: '🎵', label: String(pl.name || ''), count: Math.max(0, Number(pl.count) || 0), onClick: () => sendSaveEvent(ctx, pl) })));
     } else {
-        const note = document.createElement('div');
-        note.textContent = 'Open the dashboard to create playlists';
-        note.style.cssText = 'padding: 8px 12px; font-size: 12px; opacity: .5;';
+        const note = document.createElement('div'); note.textContent = 'Open the dashboard to create playlists';
+        note.style.cssText = 'padding:8px 12px;font-size:12px;opacity:.5;';
         menu.appendChild(note);
     }
-
-    // Separator + open dashboard
-    const sep = document.createElement('div');
-    sep.style.cssText = 'height:1px; background:rgba(255,255,255,0.1); margin:6px 4px;';
+    const sep = document.createElement('div'); sep.style.cssText = 'height:1px;background:rgba(255,255,255,0.1);margin:6px 4px;';
     menu.appendChild(sep);
-    menu.appendChild(makeRow({
-        icon: '🌿',
-        label: 'Open Wallgarden dashboard ↗',
-        onClick: () => window.open(WG_DASHBOARD_URL, '_blank'),
-        color: '#8bd5a0'
-    }));
-
+    menu.appendChild(makeRow({ icon: '🌿', label: 'Open Wallgarden dashboard ↗', onClick: () => window.open(WG_DASHBOARD_URL, '_blank'), color: '#8bd5a0' }));
     document.body.appendChild(menu);
     wgSaveMenuEl = menu;
     setTimeout(() => document.addEventListener('click', onSaveMenuOutsideClick, true), 0);

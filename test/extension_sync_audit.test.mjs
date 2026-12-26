@@ -13,31 +13,22 @@ function clone(value) {
 }
 
 function makeFakeEl(tagName = "div", props = {}) {
-  const listeners = new Map();
-  const children = [];
-  const attrs = new Map(Object.entries(props.attrs || {}));
-  let innerHtmlWrites = 0;
-  let _innerHTML = "";
+  const listeners = new Map(), children = [], attrs = new Map(Object.entries(props.attrs || {}));
+  let innerHtmlWrites = 0, _innerHTML = "";
   const classes = new Set(props.classes || []);
   const el = {
-    tagName: tagName.toUpperCase(),
-    nodeType: 1,
+    tagName: tagName.toUpperCase(), nodeType: 1,
     isConnected: props.isConnected !== undefined ? props.isConnected : true,
-    dataset: { ...(props.dataset || {}) },
-    style: { ...(props.style || {}) },
-    children,
-    parentElement: props.parentElement || null,
-    textContent: props.textContent || "",
-    title: props.title || "",
-    className: "",
+    dataset: { ...(props.dataset || {}) }, style: { ...(props.style || {}) },
+    children, parentElement: props.parentElement || null,
+    textContent: props.textContent || "", title: props.title || "", className: "",
     classList: {
       add: (...cs) => cs.forEach(c => classes.add(c)),
       remove: (...cs) => cs.forEach(c => classes.delete(c)),
-      toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+      toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
       contains: (c) => classes.has(c)
     },
-    get innerHTML() { return _innerHTML; },
-    set innerHTML(v) { innerHtmlWrites++; _innerHTML = v; },
+    get innerHTML() { return _innerHTML; }, set innerHTML(v) { innerHtmlWrites++; _innerHTML = v; },
     get _innerHtmlWrites() { return innerHtmlWrites; },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
@@ -45,41 +36,22 @@ function makeFakeEl(tagName = "div", props = {}) {
     appendChild(child) { child.parentElement = el; children.push(child); return child; },
     append(...nodes) { nodes.forEach(n => el.appendChild(n)); },
     prepend(child) { child.parentElement = el; children.unshift(child); },
-    insertBefore(child, ref) {
-      child.parentElement = el;
-      const idx = children.indexOf(ref);
-      if (idx >= 0) children.splice(idx, 0, child);
-      else children.push(child);
-      return child;
-    },
+    insertBefore(child, ref) { child.parentElement = el; const i = children.indexOf(ref); i >= 0 ? children.splice(i, 0, child) : children.push(child); return child; },
     remove() { el.isConnected = false; },
     getBoundingClientRect: () => ({ bottom: 100, right: 400 }),
-    addEventListener(type, fn, opts) {
-      const cap = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
-      if (!listeners.has(type)) listeners.set(type, []);
-      listeners.get(type).push({ fn, capture: cap });
-    },
-    removeEventListener(type, fn) {
-      if (!listeners.has(type)) return;
-      listeners.set(type, listeners.get(type).filter(l => l.fn !== fn));
-    },
+    addEventListener(type, fn, opts) { const cap = typeof opts === "boolean" ? opts : !!(opts && opts.capture); if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push({ fn, capture: cap }); },
+    removeEventListener(type, fn) { if (listeners.has(type)) listeners.set(type, listeners.get(type).filter(l => l.fn !== fn)); },
     getListeners: (type) => listeners.get(type) || [],
-    emit(type, event = {}) {
-      for (const entry of Array.from(listeners.get(type) || [])) entry.fn(event);
-    },
-    matches: props.matches || (() => false),
-    closest: props.closest || (() => null),
-    querySelector: props.querySelector || (() => null),
-    querySelectorAll: props.querySelectorAll || (() => [])
+    emit(type, event = {}) { for (const entry of Array.from(listeners.get(type) || [])) entry.fn(event); },
+    matches: props.matches || (() => false), closest: props.closest || (() => null),
+    querySelector: props.querySelector || (() => null), querySelectorAll: props.querySelectorAll || (() => [])
   };
   if ("offsetParent" in props) el.offsetParent = props.offsetParent;
   return el;
 }
 
 function bootBackground({ fetchImpl, initialStore = {}, existingAlarm = null, tabs = [] } = {}) {
-  const store = clone(initialStore) || {};
-  const alarmCreates = [];
-  const relayed = [];
+  const store = clone(initialStore) || {}, alarmCreates = [], relayed = [];
   let onMessageListener = null;
   const ctx = {
     console: { log() {}, warn() {}, error() {} },
@@ -88,39 +60,21 @@ function bootBackground({ fetchImpl, initialStore = {}, existingAlarm = null, ta
     AbortSignal: { timeout: (ms) => ({ aborted: false, timeoutMs: ms }) },
     fetch: fetchImpl || (async () => { throw new Error("offline"); }),
     chrome: {
-      storage: {
-        local: {
-          get: async (keys) => {
-            const list = keys == null ? Object.keys(store) : (Array.isArray(keys) ? keys : [keys]);
-            const out = {};
-            for (const key of list) if (key in store) out[key] = clone(store[key]);
-            return out;
-          },
-          set: async (obj) => {
-            for (const [key, value] of Object.entries(obj)) store[key] = clone(value);
-          }
-        }
-      },
+      storage: { local: {
+        get: async (keys) => { const list = keys == null ? Object.keys(store) : (Array.isArray(keys) ? keys : [keys]); const out = {}; for (const k of list) if (k in store) out[k] = clone(store[k]); return out; },
+        set: async (obj) => { for (const [k, v] of Object.entries(obj)) store[k] = clone(v); }
+      } },
       action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
       alarms: {
         get: (name, cb) => { if (cb) cb(existingAlarm && existingAlarm.name === name ? existingAlarm : null); },
         create: (name, info) => alarmCreates.push({ name, info }),
         onAlarm: { addListener() {} }
       },
-      runtime: {
-        onStartup: { addListener() {} },
-        onInstalled: { addListener() {} },
-        onMessage: { addListener: (fn) => { onMessageListener = fn; } }
-      },
-      tabs: {
-        query: (_q, cb) => cb && cb(tabs),
-        sendMessage: async (tabId, msg) => { relayed.push({ tabId, msg }); }
-      }
+      runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, onMessage: { addListener: (fn) => { onMessageListener = fn; } } },
+      tabs: { query: (_q, cb) => cb && cb(tabs), sendMessage: async (tabId, msg) => { relayed.push({ tabId, msg }); } }
     }
   };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(bgSrc, ctx);
+  ctx.globalThis = ctx; vm.createContext(ctx); vm.runInContext(bgSrc, ctx);
   return { get: (name) => vm.runInContext(name, ctx), store, alarmCreates, relayed, onMessage: () => onMessageListener };
 }
 
@@ -170,6 +124,8 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   const bodyChildren = [];
   const fypObserved = [];
   let fypCallback = null;
+  let observerCallback = null;
+  let observerOpts = null;
   const windowLocation = {
     pathname: "/watch",
     search: "?v=currentvid01",
@@ -183,7 +139,7 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
     console: { log() {}, warn() {}, error() {} },
     Math, Date, JSON, Set, Map, WeakMap, WeakSet, Object, Array, Promise, Number, String, RegExp, Intl,
     URLSearchParams, URL,
-    requestAnimationFrame: (fn) => { fn(); return 1; },
+    requestAnimationFrame: (fn) => { fn(); return 0; },
     setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; },
     clearTimeout: () => {},
     setInterval: (fn, ms) => { intervals.push(fn); return intervals.length; },
@@ -244,7 +200,11 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
         getURL: (p) => p
       }
     },
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(cb) { observerCallback = cb; }
+      observe(_t, opts) { observerOpts = opts; }
+      disconnect() {}
+    },
     IntersectionObserver: class {
       constructor(cb) { fypCallback = cb; }
       observe(el) { fypObserved.push(el); }
@@ -282,7 +242,8 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
 
   return {
     ctx, intervals, timeouts, sent, store, windowLocation, bodyChildren, styleEls,
-    fypObserved, getFypCallback: () => fypCallback, docListeners,
+    fypObserved, getFypCallback: () => fypCallback, getObserverCallback: () => observerCallback,
+    getObserverOpts: () => observerOpts, docListeners,
     getStorageChanged: () => storageChangedListener,
     makeVideoEl,
     setVideoEl(el) { activeVideoEl = el; },
@@ -397,18 +358,22 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(rows[1].children[1].textContent, "<img src=x onerror=alert(1)>");
   assert.strictEqual(rows[1].children[2].textContent, "0");
 
-  // Background origin lock + WG_APP_STATE sender validation & coercion
+  // Background origin lock (manifest-supported hosts only) + WG_APP_STATE sender validation & coercion
   const bg = bootBackground({
-    initialStore: { wg_api_base: "http://custom.lan:9090/api" }
+    initialStore: { wg_api_base: "http://10.0.0.16:9090/api" }
   });
   const isWallgardenTab = bg.get("isWallgardenTab");
   const getAllowedOrigins = bg.get("getAllowedOrigins");
   const allowed = await getAllowedOrigins();
   assert.strictEqual(isWallgardenTab({ url: "http://10.0.0.16:8007/app" }, allowed), true);
   assert.strictEqual(isWallgardenTab({ url: "http://localhost:8007/" }, allowed), true);
-  assert.strictEqual(isWallgardenTab({ url: "http://custom.lan:9090/dash" }, allowed), true);
+  assert.strictEqual(isWallgardenTab({ url: "http://10.0.0.16:9090/dash" }, allowed), true);
   assert.strictEqual(isWallgardenTab({ url: "http://10.0.0.16.evil.com:8007/" }, allowed), false);
   assert.strictEqual(isWallgardenTab({ url: "http://localhost:3000/" }, allowed), false);
+
+  const bgUnsupported = bootBackground({ initialStore: { wg_api_base: "http://custom.lan:9090/api" } });
+  const allowedUnsupported = await bgUnsupported.get("getAllowedOrigins")();
+  assert.strictEqual(bgUnsupported.get("isWallgardenTab")({ url: "http://custom.lan:9090/dash" }, allowedUnsupported), false);
 
   const onMsg = bg.onMessage();
   const badResp = await new Promise(resolve => {
@@ -424,11 +389,11 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(goodResp.success, true);
   assert.deepStrictEqual(clone(bg.store.wg_app_state.playlists), [{ id: "7", name: "Jazz", count: 0 }]);
 
-  // Bridge strict origin lock + exact targetOrigin
-  const blockedBridge = bootBridge({ origin: "http://localhost:3000" });
-  assert.strictEqual(blockedBridge.runtimeOnMessage(), null, "bridge must exit early on non-allowed origin");
-  assert.strictEqual(blockedBridge.bgMessages.length, 0);
-
+  // Bridge strict origin lock + supported custom port + exact targetOrigin
+  const blockedBridge = bootBridge({ origin: "http://custom.lan:9090", stored: { wg_api_base: "http://custom.lan:9090" } });
+  assert.strictEqual(blockedBridge.runtimeOnMessage(), null, "bridge must reject unsupported custom host");
+  const customPortBridge = bootBridge({ origin: "http://10.0.0.16:9090", stored: { wg_api_base: "http://10.0.0.16:9090" } });
+  assert.ok(customPortBridge.runtimeOnMessage(), "bridge activates on supported host custom port");
   const okBridge = bootBridge({ origin: "http://10.0.0.16:8007" });
   assert.ok(okBridge.runtimeOnMessage(), "bridge activates on allowed origin");
   okBridge.runtimeOnMessage()({ type: "WG_EXT_SYNC", data: { action: "LIKE", videoId: "abc" } });
@@ -478,13 +443,16 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
     querySelector: (sel) => {
       if (sel === "ytd-watch-metadata h1 yt-formatted-string") return { textContent: "Active Watch Title" };
       if (sel === "ytd-watch-metadata #channel-name a") return { textContent: "Active Channel", getAttribute: () => "/@activechan" };
+      if (sel === ".ytp-time-duration") return { textContent: "3:45" };
       return null;
-    }
+    },
+    querySelectorAll: () => []
   });
   const h = bootContent({
     querySelectorImpl: (sel) => {
       if (sel === "ytd-watch-flexy:not([hidden])") return watchRoot;
       if (sel === "ytd-channel-name a") return { textContent: "Hidden Homepage Channel", getAttribute: () => "/@stale" };
+      if (sel === "ytd-music-card-shelf-renderer") return { querySelector: () => ({ textContent: "Stale Song" }) };
       return undefined;
     }
   });
@@ -492,14 +460,18 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(meta.title, "Active Watch Title");
   assert.strictEqual(meta.channelName, "Active Channel");
   assert.strictEqual(meta.channelId, "@activechan");
+  assert.strictEqual(meta.duration, 225);
+  assert.strictEqual(meta.musicCredits, null, "music credits must stay scoped to watchRoot");
 
-  // YouTube Music fallback videoId + metadata
+  // YouTube Music fallback videoId + metadata + initial like probe on /explore
+  const ytmLikeBtn = makeFakeEl("button", { attrs: { "aria-pressed": "true" } });
   const ytm = bootContent({
     locationOverrides: { hostname: "music.youtube.com", pathname: "/explore", search: "" },
     querySelectorImpl: (sel) => {
       if (sel.includes("ytmusic-player-bar a[href*=\"watch?v=\"]")) return { getAttribute: () => "/watch?v=ytmTrack999" };
       if (sel === "ytmusic-player-bar yt-formatted-string.title") return { textContent: "YTM Track" };
       if (sel === "ytmusic-player-bar .byline a") return { textContent: "YTM Artist", getAttribute: () => "/channel/UC123" };
+      if (sel.includes("ytmusic-like-button-renderer")) return ytmLikeBtn;
       return undefined;
     }
   });
@@ -507,7 +479,9 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(ytmMeta.id, "ytmTrack999");
   assert.strictEqual(ytmMeta.title, "YTM Track");
   assert.strictEqual(ytmMeta.channelName, "YTM Artist");
-  console.log("✅ scrapeVideoMetadata scoped to active watchRoot and supports YouTube Music");
+  ytm.eval("probeInitialWatchPageLikeState()");
+  assert.ok(ytm.sent.some(m => m.type === "WALLGARDEN_SYNC" && m.data.action === "LIKE" && m.data.videoId === "ytmTrack999"), "YTM /explore preselected like must probe");
+  console.log("✅ scrapeVideoMetadata scoped to watchRoot and supports YouTube Music + /explore like probe");
 }
 
 // 8. Bug 5 & 11: Delegated popup menu click, visible-only tryInjectBlockItem, stale lastMenuTarget, blockChannelAndHide sync.
@@ -535,13 +509,29 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   h.eval("tryInjectBlockItem()");
   assert.strictEqual(sheetPopup.children.length, 1, "hidden listbox must not block Path 2 sheet injection");
 
-  // Delegated live popup click fires once and reads live text
+  // Drive through real captured document click listener (menu button -> reused item, standalone tp-yt-paper-item, Remove from Watch later)
+  const docClicks = h.docListeners.get("click") || [];
+  const fireDocClick = (target) => docClicks.forEach(fn => fn({ target }));
+  const menuBtn = makeFakeEl("button", {
+    closest: (s) => s.includes("More actions") ? menuBtn : (s.includes("yt-lockup-view-model") ? card : null)
+  });
+  fireDocClick(menuBtn);
   const menuItem = makeFakeEl("ytd-menu-service-item-renderer", { textContent: "Not interested" });
   const innerSpan = makeFakeEl("span", { closest: (s) => s.includes("ytd-menu-service-item-renderer") ? menuItem : null });
-  h.eval("handleDelegatedPopupClick")(innerSpan);
+  fireDocClick(innerSpan);
   assert.strictEqual(h.sent.length, 1);
   assert.strictEqual(h.sent[0].data.action, "NOT_INTERESTED");
   assert.strictEqual(h.sent[0].data.videoId, "cardVid1234");
+  menuItem.textContent = "Remove from Watch later";
+  fireDocClick(innerSpan);
+  assert.strictEqual(h.sent[1].data.action, "WATCHLIST_REMOVE");
+  const paperItem = makeFakeEl("tp-yt-paper-item", {
+    textContent: "Save to Watch later",
+    closest: (s) => s.includes("ytd-menu-popup-renderer") ? {} : null
+  });
+  const paperSpan = makeFakeEl("span", { closest: (s) => s === "tp-yt-paper-item" ? paperItem : null });
+  fireDocClick(paperSpan);
+  assert.strictEqual(h.sent[2].data.action, "WATCHLIST_ADD");
 
   // blockChannelAndHide syncs BLOCK_CHANNEL without substituting watch-page videoId
   h.eval("blockChannelAndHide")("DirectChan", null);
@@ -632,30 +622,95 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   unblockH.getStorageChanged()({ blockBreakingNews: { newValue: false } }, "local");
   assert.strictEqual(section.style.display, "", "disabling blockBreakingNews must unhide previously hidden shelf");
   assert.strictEqual(section.dataset.wgHiddenShelf, undefined);
-  console.log("✅ WeakMap Polymer recycling, unblock/unhide restoration, non-destructive badge, and hydrated shelf filtering verified");
+
+  // Observer drives >500 visible overflow, text-only shelf hydration, recycled-card href mutation, and partial card hydration
+  const obsCb = unblockH.getObserverCallback();
+  assert.strictEqual(unblockH.getObserverOpts().characterData, true);
+  assert.deepStrictEqual(clone(unblockH.getObserverOpts().attributeFilter), ["href"]);
+  let dynTitle = "";
+  let dynMenu = null;
+  let dynVid = "partVid0001";
+  const partCard = makeFakeEl("yt-lockup-view-model", {
+    matches: (s) => s.includes("yt-lockup-view-model"),
+    querySelector: (sel) => {
+      if (sel.includes("watch?v=")) return { getAttribute: () => `/watch?v=${dynVid}` };
+      if (sel.includes("h3 a")) return { textContent: dynTitle, getAttribute: () => dynTitle };
+      if (sel.includes("metadata-text")) return { textContent: "GoodChan", getAttribute: () => "" };
+      if (sel.includes("ytd-menu-renderer")) return dynMenu;
+      if (sel === ".wg-inline-block") return partCard.children.find(c => c.className === "wg-inline-block") || null;
+      if (sel === ".wg-inline-save") return partCard.children.find(c => c.className === "wg-inline-save") || null;
+      return null;
+    }
+  });
+  partCard.closest = (s) => s.includes("yt-lockup-view-model") ? partCard : null;
+  unblockH.eval("processVideos")([partCard]); // empty title must not cache
+  dynTitle = "Hydrated Title";
+  unblockH.eval("processVideos")([partCard]); // evaluated without menu yet
+  dynMenu = makeFakeEl("ytd-menu-renderer", { closest: () => dynMenu });
+  partCard.appendChild(dynMenu);
+  unblockH.eval("processVideos")([partCard]); // retries inline controls when menu mounts
+  assert.ok(dynMenu.children.some(c => c.className === "wg-inline-save"), "partial card retries inline controls");
+
+  // Text-only shelf hydration via observer characterData
+  let lateShelfTitle = "";
+  const lateShelf = makeFakeEl("ytd-rich-shelf-renderer", {
+    matches: (s) => s.includes("ytd-rich-shelf-renderer"),
+    querySelector: (sel) => sel === "#title-text" ? { textContent: lateShelfTitle } : null
+  });
+  const shelfTextTarget = makeFakeEl("span", { closest: (s) => s.includes("ytd-rich-shelf-renderer") ? lateShelf : null });
+  lateShelfTitle = "Trending";
+  obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: shelfTextTarget }, addedNodes: [] }]);
+  assert.strictEqual(lateShelf.style.display, "none", "text-only characterData mutation hydrates & hides shelf");
+
+  // >500 visible additions trigger full rescanVisiblePage()
+  const overflowNodes = Array.from({ length: 505 }, () => makeFakeEl("div"));
+  mountedCards = [partCard];
+  dynVid = "recycled505";
+  obsCb([{ type: "childList", target: makeFakeEl("div"), addedNodes: overflowNodes }]);
+  assert.strictEqual(unblockH.eval("evaluatedVideos").get(partCard), "recycled505", ">500 visible overflow rescans visible page");
+  console.log("✅ WeakMap Polymer recycling, observer overflow/text/partial hydration, and unblock/unhide verified");
 }
 
-// 10. Bug 7 & 8: wg_probed_likes decoupled from appState; cold-load list=LL scrape; exact list=LL in popup.
+// 10. Bug 7 & 8: serialized wg_probed_likes across concurrent tabs; cold-load list=LL retry scrape; exact list=LL in popup.
 {
+  const bg = bootBackground();
+  const onMsg = bg.onMessage();
+  const pA = new Promise(r => onMsg({ type: "WG_MARK_PROBED_LIKE", videoId: "tabVidA" }, {}, r));
+  const pB = new Promise(r => onMsg({ type: "WG_MARK_PROBED_LIKE", videoId: "tabVidB" }, {}, r));
+  await Promise.all([pA, pB]);
+  assert.deepStrictEqual(clone(bg.store.wg_probed_likes), ["tabVidA", "tabVidB"], "concurrent tabs must not clobber wg_probed_likes");
+
   const likeBtn = makeFakeEl("button", { attrs: { "aria-pressed": "true" } });
   const h = bootContent({
     querySelectorImpl: (sel) => sel.includes("like-button-view-model") ? likeBtn : undefined
   });
   h.eval("probeInitialWatchPageLikeState()");
-  assert.strictEqual(h.sent.length, 1);
-  assert.deepStrictEqual(h.store.wg_probed_likes, ["currentvid01"]);
-  // Simulating a WG_APP_STATE refresh must NOT resurrect the probed like
+  assert.ok(h.sent.some(m => m.type === "WG_MARK_PROBED_LIKE" && m.videoId === "currentvid01"));
+  const beforeSyncCount = h.sent.filter(m => m.type === "WALLGARDEN_SYNC").length;
   h.getStorageChanged()({ wg_app_state: { newValue: { playlists: [], savedVideoIds: [] } } }, "local");
   h.eval("probeInitialWatchPageLikeState()");
-  assert.strictEqual(h.sent.length, 1, "WG_APP_STATE update must not re-probe already probed like");
+  assert.strictEqual(h.sent.filter(m => m.type === "WALLGARDEN_SYNC").length, beforeSyncCount, "WG_APP_STATE must not re-probe");
 
-  // Cold-load /playlist?list=LL schedules scrape; list=LLabc does not
-  const ll = bootContent({ locationOverrides: { pathname: "/playlist", search: "?list=LL" } });
+  // Cold-load /playlist?list=LL retries until rows hydrate and emits LIKED_SYNC_BATCH; list=LLabc does not
+  let llRows = [];
+  const ll = bootContent({
+    locationOverrides: { pathname: "/playlist", search: "?list=LL" },
+    querySelectorAllImpl: (sel) => sel === "ytd-playlist-video-renderer" ? llRows : []
+  });
   assert.strictEqual(ll.eval("isLikedPlaylistPage()"), true);
+  ll.timeouts.splice(0).forEach(t => t.fn()); // first attempt sees 0 rows -> schedules retry
+  llRows = [makeFakeEl("ytd-playlist-video-renderer", {
+    querySelector: (sel) => sel.includes("video-title") ? { getAttribute: () => "/watch?v=likedVid001", textContent: "Liked Song" } : null
+  })];
+  ll.timeouts.splice(0).forEach(t => t.fn()); // retry sees hydrated row
+  assert.ok(ll.sent.some(m => m.data && m.data.action === "LIKED_SYNC_BATCH" && m.data.videos[0].id === "likedVid001"));
+
   const llBad = bootContent({ locationOverrides: { pathname: "/playlist", search: "?list=LLabc" } });
   assert.strictEqual(llBad.eval("isLikedPlaylistPage()"), false);
+  llBad.timeouts.splice(0).forEach(t => t.fn());
+  assert.ok(!llBad.sent.some(m => m.data && m.data.action === "LIKED_SYNC_BATCH"));
   assert.ok(popupSrc.includes("searchParams.get('list') === 'LL'"), "popup.js must check exact searchParams list=LL");
-  console.log("✅ wg_probed_likes persistence and exact list=LL checks verified");
+  console.log("✅ serialized wg_probed_likes and cold-load list=LL retry scrape verified");
 }
 
 // 11. Bug 9: Shared _flushPromise concurrency, alarm dedup, AbortSignal.timeout & network-error break.
@@ -709,9 +764,10 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(h.fypObserved.length, 0, "FYP must ignore /results cards");
 
   const watchH = bootContent({ locationOverrides: { pathname: "/watch", search: "?v=mainvideo01" } });
+  let relVid = "relVid12345";
   const relatedCard = makeFakeEl("yt-lockup-view-model", {
-    closest: (sel) => sel === "#related" ? {} : null,
-    querySelector: (sel) => sel.includes("watch?v=") ? { getAttribute: () => "/watch?v=relVid12345" } : null
+    closest: (sel) => sel === "#related" ? {} : (sel.includes("yt-lockup-view-model") ? relatedCard : null),
+    querySelector: (sel) => sel.includes("watch?v=") ? { getAttribute: () => `/watch?v=${relVid}` } : null
   });
   const nonRelatedCard = makeFakeEl("yt-lockup-view-model", {
     closest: () => null,
@@ -720,21 +776,48 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   watchH.eval("observeFypCardElements")([relatedCard, nonRelatedCard]);
   assert.strictEqual(watchH.fypObserved.length, 1, "on /watch, FYP observes only #related cards");
   watchH.getFypCallback()([{ isIntersecting: true, intersectionRatio: 0.8, target: relatedCard }]);
-  assert.strictEqual(relatedCard.getListeners("click")[0]?.capture, true, "click listener must be capture-phase");
-  assert.strictEqual(relatedCard.getListeners("auxclick")[0]?.capture, true, "auxclick listener must be capture-phase");
-  watchH.eval("sendSaveEvent")({ videoId: "relVid12345" });
-  assert.strictEqual(watchH.eval("_seenFypCards.get('relVid12345').clicked"), true, "sendSaveEvent must mark FYP card clicked");
+  const auxListeners = watchH.docListeners.get("auxclick") || [];
+  // Right-click (button 2) must NOT mark clicked; middle-click (button 1) MUST mark clicked
+  auxListeners.forEach(fn => fn({ type: "auxclick", button: 2, target: relatedCard }));
+  assert.strictEqual(watchH.eval("_seenFypCards.get('relVid12345').clicked"), false, "right-click must not mark FYP clicked");
+  auxListeners.forEach(fn => fn({ type: "auxclick", button: 1, target: relatedCard }));
+  assert.strictEqual(watchH.eval("_seenFypCards.get('relVid12345').clicked"), true, "middle-click must mark FYP clicked");
+  // Recycled card reads live videoId on click
+  relVid = "recVid99999";
+  watchH.getFypCallback()([{ isIntersecting: true, intersectionRatio: 0.8, target: relatedCard }]);
+  watchH.eval("sendSaveEvent")({ videoId: "recVid99999" });
+  assert.strictEqual(watchH.eval("_seenFypCards.get('recVid99999').clicked"), true, "sendSaveEvent must mark FYP card clicked");
 
-  // Grapheme counting for ZWJ emoji + mounted DOM comment counts
+  // Grapheme counting for ZWJ + flag emojis + comment allowlist reconciliation & removal mutation
   assert.strictEqual(watchH.eval("countEmojiGraphemes('👨‍👩‍👧‍👦')"), 1, "ZWJ family emoji must count as 1 grapheme");
-  assert.strictEqual(watchH.eval("countEmojiGraphemes('😂😂😂😂😂😂')"), 6);
-  const cmH = bootContent({
-    querySelectorAllImpl: (sel) => sel === "ytd-comment-thread-renderer.wg-comment-filtered"
-      ? [{ dataset: { wgCfRule: "scam" } }, { dataset: { wgCfRule: "scam" } }, { dataset: { wgCfRule: "lowEffort" } }]
-      : []
+  assert.strictEqual(watchH.eval("countEmojiGraphemes('🇺🇸🇨🇦🇫🇷🇬🇧🇯🇵🇧🇷')"), 6, "6 flag emojis must count as 6");
+  assert.strictEqual(watchH.eval("countEmojiGraphemes('😂😂🇺🇸🇺🇸')"), 4);
+
+  const cfBar = makeFakeEl("div", { dataset: {} });
+  const cfHost = makeFakeEl("ytd-comments", { querySelector: (s) => s.includes(".wg-cf-bar") ? cfBar : null });
+  const thread1 = makeFakeEl("ytd-comment-thread-renderer", {
+    classes: ["wg-comment-filtered"],
+    dataset: { wgCfRule: "scam" },
+    matches: (s) => s === "ytd-comment-thread-renderer",
+    querySelector: (s) => {
+      if (s.includes("#content-text")) return { textContent: "dm me on telegram" };
+      if (s.includes("#author-text")) return { textContent: "Bot" };
+      if (s.includes("lc=")) return { getAttribute: () => "?lc=cid_allow" };
+      return null;
+    }
   });
-  assert.deepStrictEqual(clone(cmH.eval("collectCommentFilterCounts()")), { scam: 2, lowEffort: 1 });
-  console.log("✅ FYP scope/auxclick/save-terminal, emoji grapheme counting, and DOM comment counts verified");
+  let filteredThreads = [thread1];
+  const cmH = bootContent({
+    querySelectorImpl: (s) => s === "ytd-comments#comments" ? cfHost : undefined,
+    querySelectorAllImpl: (sel) => sel === "ytd-comment-thread-renderer.wg-comment-filtered" ? filteredThreads : []
+  });
+  assert.deepStrictEqual(clone(cmH.eval("collectCommentFilterCounts()")), { scam: 1 });
+  cmH.getStorageChanged()({ commentAllowlist: { newValue: ["cid_allow"] } }, "local");
+  assert.strictEqual(thread1.classList.contains("wg-comment-filtered"), false, "allowlist change must unfilter mounted thread");
+  filteredThreads = [];
+  cmH.getObserverCallback()([{ type: "childList", target: cfHost, addedNodes: [], removedNodes: [thread1] }]);
+  assert.strictEqual(cfBar.isConnected, false, "removal-only comment thread mutation refreshes bar");
+  console.log("✅ delegated FYP auxclick/recycled, flag graphemes, and comment allowlist/removal reconciliation verified");
 }
 
 console.log("\nAll extension sync audit tests passed!");
