@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -39,30 +41,51 @@ DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 COLLECTION = "feed_candidates"
 MAX_ROWS_PER_REQUEST = 500
 MAX_TICKERS = 8
+_BSON_INT64_MIN = -(2**63)
+_BSON_INT64_MAX = 2**63 - 1
 
 _client = None
+_client_lock = threading.Lock()
+_indexes_ensured = False
 
 
 def _get_collection():
     """Lazy Mongo handle: importing this module must not need a network."""
-    global _client
-    if _client is None:
-        from pymongo import MongoClient
+    global _client, _indexes_ensured
+    with _client_lock:
+        if _client is None:
+            from pymongo import MongoClient
 
-        uri = os.environ.get("MONGO_URI")
-        if not uri:
-            raise RuntimeError("MONGO_URI is required to persist feed candidates")
-        _client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-    return _client[DB_NAME][COLLECTION]
+            uri = os.environ.get("MONGO_URI")
+            if not uri:
+                raise RuntimeError("MONGO_URI is required to persist feed candidates")
+            _client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        col = _client[DB_NAME][COLLECTION]
+        if not _indexes_ensured:
+            _indexes_ensured = True
+            try:
+                col.create_index(
+                    [("video_id", 1), ("topic", 1), ("form", 1)],
+                    unique=True,
+                )
+                col.create_index([("t", -1)])
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "feed_candidates index creation skipped: %s", exc
+                )
+        return col
 
 
 def _as_int(value, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     try:
-        return int(value)
+        parsed = int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+    if parsed < _BSON_INT64_MIN or parsed > _BSON_INT64_MAX:
+        return default
+    return parsed
 
 
 def _finite_float(value) -> float | None:
@@ -166,7 +189,7 @@ def normalize_row(row, received_at: datetime | None = None) -> dict | None:
         "channel_evidence": _clean_evidence(row.get("channel_evidence")),
         "tickers": _clean_tickers(row.get("tickers")),
         "drip_mode": _clean_str(row.get("drip_mode"), 20),
-        "t": _as_int(row.get("t")),
+        "t": max(0, _as_int(row.get("t"))),
         "received_at": received_at or datetime.now(timezone.utc),
     }
 
@@ -176,7 +199,8 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
 
     Returns {"received", "stored", "dropped"} — instrumentation must never
     break the feed, so malformed rows are dropped rather than raising. Rows
-    past `MAX_ROWS_PER_REQUEST` are also counted in `dropped`, keeping
+    past `MAX_ROWS_PER_REQUEST` and duplicate `(video_id, topic, form)` rows
+    superseded within the same batch are counted in `dropped`, keeping
     `stored + dropped == received`.
     """
     from pymongo import UpdateOne
@@ -184,15 +208,25 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
     if not isinstance(rows, list):
         rows = []
     received_at = now or datetime.now(timezone.utc)
-    ops: list[UpdateOne] = []
+    by_key: dict[tuple[str, str, str], dict] = {}
     dropped = max(0, len(rows) - MAX_ROWS_PER_REQUEST)
     for row in rows[:MAX_ROWS_PER_REQUEST]:
         clean_row = normalize_row(row, received_at=received_at)
         if clean_row is None:
             dropped += 1
             continue
-        upsert_key = {"video_id": clean_row["video_id"], "topic": clean_row["topic"], "form": clean_row["form"]}
-        ops.append(UpdateOne(upsert_key, {"$set": clean_row}, upsert=True))
+        dedup_key = (clean_row["video_id"], clean_row["topic"], clean_row["form"])
+        if dedup_key in by_key:
+            dropped += 1
+        by_key[dedup_key] = clean_row
+    ops = [
+        UpdateOne(
+            {"video_id": k[0], "topic": k[1], "form": k[2]},
+            {"$set": clean_row},
+            upsert=True,
+        )
+        for k, clean_row in by_key.items()
+    ]
     if ops:
         _get_collection().bulk_write(ops, ordered=False)
     return {"received": len(rows), "stored": len(ops), "dropped": dropped}

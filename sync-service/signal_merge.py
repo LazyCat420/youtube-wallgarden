@@ -30,20 +30,17 @@ def _is_finite_number(value):
 
 
 def _merge_max_dict(base, incoming):
-    """Numeric high-water max per key, skipping non-numeric/non-finite values."""
+    """Numeric high-water max per key, dropping non-numeric/non-finite values and clamping negatives."""
     base = base if isinstance(base, dict) else {}
     incoming = incoming if isinstance(incoming, dict) else {}
     out = {
-        key: val
+        key: max(0, val)
         for key, val in base.items()
-        if not (isinstance(val, (int, float)) and not isinstance(val, bool) and not _is_finite_number(val))
+        if _is_finite_number(val)
     }
     for key, val in incoming.items():
         if _is_finite_number(val):
-            cur = out.get(key)
-            if not _is_finite_number(cur):
-                cur = 0
-            out[key] = max(cur, val)
+            out[key] = max(out.get(key, 0), max(0, val))
     return out
 
 

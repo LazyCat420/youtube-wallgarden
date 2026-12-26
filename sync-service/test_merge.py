@@ -1077,6 +1077,284 @@ def test_ranking_with_infinite_signal_values_stays_finite():
             assert math.isfinite(seed[key]), key
 
 
+def test_mutate_state_doc_cas_insert_legacy_and_retry():
+    import main as sync_main
+    from fastapi import HTTPException
+    from pymongo.errors import DuplicateKeyError
+
+    class _FakeWriteResult:
+        def __init__(self, matched_count):
+            self.matched_count = matched_count
+
+    class _FakeState:
+        def __init__(self, initial=None):
+            self.doc = dict(initial) if initial is not None else None
+            self.fail_first_insert = False
+            self.fail_updates = 0
+            self.last_filter = None
+
+        def find_one(self, flt):
+            return dict(self.doc) if self.doc is not None else None
+
+        def insert_one(self, doc):
+            if self.fail_first_insert:
+                self.fail_first_insert = False
+                self.doc = {"_id": "global", "_rev": 1, "ratings": {"v0": {"r": 5, "t": 1}}}
+                raise DuplicateKeyError("dup")
+            self.doc = dict(doc)
+
+        def update_one(self, flt, update):
+            self.last_filter = flt
+            if self.fail_updates > 0:
+                self.fail_updates -= 1
+                self.doc["_rev"] = self.doc.get("_rev", 0) + 1
+                self.doc.setdefault("ratings", {})["concurrent"] = {"r": 5, "t": 50}
+                return _FakeWriteResult(0)
+            self.doc.update(update["$set"])
+            return _FakeWriteResult(1)
+
+    orig_state = sync_main._state
+    orig_notify = sync_main._notify_music_player_async
+    sync_main._notify_music_player_async = lambda ts: None
+    try:
+        # Insert race: DuplicateKeyError retries and merges with winner.
+        fake = _FakeState(None)
+        fake.fail_first_insert = True
+        sync_main._state = fake
+        out = sync_main.put_state("global", {"fields": {"ratings": {"v1": {"r": 5, "t": 10}}}})
+        assert set(out["fields"]["ratings"]) == {"v0", "v1"}
+        assert fake.doc["_rev"] == 2
+
+        # Legacy doc without _rev uses {"$exists": False} filter and sets _rev=1.
+        fake_legacy = _FakeState({"_id": "global", "ratings": {"v0": {"r": 5, "t": 1}}})
+        sync_main._state = fake_legacy
+        sync_main.put_state("global", {"fields": {"ratings": {"v2": {"r": 5, "t": 20}}}})
+        assert fake_legacy.last_filter == {"_id": "global", "_rev": {"$exists": False}}
+        assert fake_legacy.doc["_rev"] == 1
+
+        # CAS conflict retries and preserves concurrent writes on both put_state & reject-facet.
+        fake_cas = _FakeState({"_id": "global", "_rev": 3, "ratings": {}})
+        fake_cas.fail_updates = 1
+        sync_main._state = fake_cas
+        sync_main.post_brain_reject_facet({"phrase": "vegan bbq", "positivePhrases": ["texas bbq"]})
+        assert "concurrent" in fake_cas.doc["ratings"]
+        assert "vegan" in fake_cas.doc["rejectedFacets"]
+        assert fake_cas.doc["_rev"] == 5
+
+        # Exhausting retries raises 409.
+        fake_exhaust = _FakeState({"_id": "global", "_rev": 1})
+        fake_exhaust.fail_updates = 20
+        sync_main._state = fake_exhaust
+        try:
+            sync_main.put_state("global", {"fields": {"ratings": {"v3": {"r": 5, "t": 30}}}})
+            assert False, "expected HTTPException 409"
+        except HTTPException as exc:
+            assert exc.status_code == 409
+    finally:
+        sync_main._state = orig_state
+        sync_main._notify_music_player_async = orig_notify
+
+
+def test_put_state_sanitizes_bson_and_guards_non_dict_and_notify():
+    import main as sync_main
+
+    class _FakeWriteResult:
+        matched_count = 1
+
+    class _FakeState:
+        def __init__(self):
+            self.doc = None
+
+        def find_one(self, flt):
+            return dict(self.doc) if self.doc is not None else None
+
+        def insert_one(self, doc):
+            self.doc = dict(doc)
+
+        def update_one(self, flt, update):
+            self.doc.update(update["$set"])
+            return _FakeWriteResult()
+
+    fake = _FakeState()
+    notify_calls = []
+    orig_state = sync_main._state
+    orig_notify = sync_main._notify_music_player_async
+    sync_main._state = fake
+    sync_main._notify_music_player_async = lambda ts: notify_calls.append(ts)
+    try:
+        # Non-dict fields does not crash and does not notify.
+        out = sync_main.put_state("global", {"fields": ["not-a-dict"]})
+        assert out["fields"] == {}
+        assert notify_calls == []
+
+        # Non-finite floats & >64-bit ints are stripped recursively; ratings change notifies.
+        sync_main.put_state("global", {
+            "fields": {
+                "ratings": {
+                    "v1": {
+                        "r": 5,
+                        "t": 100,
+                        "bad_nan": float("nan"),
+                        "bad_inf": float("inf"),
+                        "bad_big": 2**63,
+                        "ok_bool": True,
+                        "nested": [1, float("nan"), -(2**63) - 1, 2**63 - 1],
+                    }
+                }
+            }
+        })
+        saved = fake.doc["ratings"]["v1"]
+        assert "bad_nan" not in saved and "bad_inf" not in saved and "bad_big" not in saved
+        assert saved["ok_bool"] is True
+        assert saved["nested"] == [1, 2**63 - 1]
+        assert len(notify_calls) == 1
+
+        # Re-pushing identical ratings must NOT notify again.
+        sync_main.put_state("global", {"fields": {"ratings": {"v1": saved}}})
+        assert len(notify_calls) == 1
+
+        # Mined update for an unrated video must NOT notify.
+        sync_main.put_state("global", {"fields": {"mined": {"unrated": {"t": 200, "topics": ["jazz"]}}}})
+        assert len(notify_calls) == 1
+
+        # Mined update for a rated video MUST notify.
+        sync_main.put_state("global", {"fields": {"mined": {"v1": {"t": 300, "topics": ["jazz"]}}}})
+        assert len(notify_calls) == 2
+    finally:
+        sync_main._state = orig_state
+        sync_main._notify_music_player_async = orig_notify
+
+
+def test_channel_profiles_reject_non_finite_and_out_of_range_timestamps():
+    now = 1_800_000_000_000
+    out = _merge_channel_profiles(
+        {},
+        {
+            "nan": {"t": float("nan")},
+            "inf": {"t": float("inf")},
+            "neg": {"t": -5},
+            "huge": {"t": 2**63},
+            "bool": {"t": True},
+            "ok": {"t": now},
+        },
+        now_ms=now,
+    )
+    assert set(out) == {"ok"}
+
+
+def test_audit_markers_and_case_insensitive_disliked_dropped_from_labels():
+    from brain_graph import _video_topic_labels
+
+    rec = {
+        "r": 5,
+        "t": 1000,
+        "v": {
+            "matchedTopics": [
+                "ALL-CAPS",
+                "punctuation",
+                "Viral-Spam",
+                "vintage",
+                "liked-channel",
+                "user-liked",
+                "user-disliked",
+                "Disliked: jazz",
+                "  DISLIKED: rock",
+                "ceramic glaze",
+            ],
+        },
+    }
+    assert _video_topic_labels(rec, None) == ["ceramic glaze"]
+
+
+def test_classify_music_video_handles_non_string_meta_and_audit_markers():
+    # Non-string title/channelName must not crash.
+    bad = classify_music_video("v_bad", {"r": 5, "t": 100, "v": {"title": 123, "channelName": ["x"]}})
+    assert bad["isMusic"] is False
+    assert bad["rawTitle"] == ""
+
+    # Audit markers / non-strings in matchedTopics must not block artist_dash_title.
+    song = classify_music_video(
+        "v_song",
+        {
+            "r": 5,
+            "t": 100,
+            "v": {
+                "title": "Khruangbin - August 10",
+                "channelName": "Some Channel",
+                "duration": 240,
+                "matchedTopics": ["viral-spam", "user-liked", 999],
+            },
+        },
+    )
+    assert song["isMusic"] is True
+    # one-value: allow — verifies the exact reason string emitted by classify_music_video
+    assert song["reason"] == "artist_dash_title"
+
+
+def test_extract_music_likes_feed_tracks_mined_t_and_excludes_music_tombstone():
+    doc = {
+        "ratings": {
+            "v_mined": {"r": 5, "t": 100, "v": {"title": "Untitled", "channelName": "Uploader"}},
+            "v_unliked_music": {
+                "r": 0,
+                "t": 250,
+                "v": {"title": "Weightless", "channelName": "Marconi Union - Topic"},
+            },
+        },
+        "mined": {
+            "v_mined": {"t": 300, "topics": ["ambient jazz"]},
+        },
+    }
+    feed = extract_music_likes_feed(doc, since=200, include_unliked=False)
+    assert [it["videoId"] for it in feed["items"]] == ["v_mined"]
+    assert feed["cursor"] == 300
+
+
+def test_extract_discriminating_facets_excludes_burned_phrase_from_corpus():
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "t": 1700000000000, "v": {"discoveryTopic": "texas brisket bbq"}},
+        },
+        "topicSignals": {
+            "vegan bbq": {"t": 1700000000000, "c": {"cA": {"imp": 2, "play": 1}}, "f": {}},
+        },
+    }
+    res = extract_discriminating_facets("vegan bbq", doc=doc, now_ms=1700000000000)
+    assert res["protectedAnchors"] == ["bbq"]
+    assert "vegan" in res["rejectedFacets"]
+
+
+def test_ground_topics_single_bad_hit_and_malformed_metrics():
+    year = time.gmtime().tm_year
+    rejected = {"vegan": {"facet": "vegan", "aliases": ["vegan"], "permanent": True}}
+    # 1 title hits BOTH spam regex and rejected facet out of 3 -> bad_hits=1, spam_ratio=0.33 (not SLOP).
+    verdicts = ground_topics_algorithmically(
+        [
+            {
+                "topic": "bbq smoking",
+                "channels": "not-a-list",
+                "results": [
+                    {"title": "TOP 10 SHOCKING vegan bbq GONE WRONG!!!", "channel": "Ch1", "views": True, "year": True},
+                    {"title": "Texas BBQ Smoking Guide", "channel": "Ch2", "views": 10**400, "year": year},
+                    {"title": "Offset BBQ Smoking Basics", "channel": "Ch3", "views": float("nan"), "year": year},
+                ],
+            }
+        ],
+        rejected_facets=rejected,
+    )
+    assert verdicts[0]["verdict"] == "MIXED", verdicts[0]
+
+
+def test_merge_max_dict_sanitizes_base_and_clamps_negatives():
+    from signal_merge import _merge_max_dict
+
+    out = _merge_max_dict(
+        {"bad_str": "x", "bad_bool": True, "bad_nan": float("nan"), "neg": -5, "ok": 3},
+        {"neg": -2, "ok": 1, "inc_neg": -4, "inc_inf": float("inf"), "inc_ok": 7},
+    )
+    assert out == {"neg": 0, "ok": 3, "inc_neg": 0, "inc_ok": 7}
+
+
 def _run_all():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

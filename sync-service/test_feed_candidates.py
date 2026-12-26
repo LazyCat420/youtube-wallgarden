@@ -228,6 +228,85 @@ def test_tickers_only_from_accepted_finance_rows():
     assert out["distinct_tickers"] == 1
 
 
+def test_normalize_clamps_negative_and_rejects_int64_overflow():
+    assert normalize_row({"video_id": "v1", "t": -500})["t"] == 0
+    assert normalize_row({"video_id": "v1", "t": 2**63})["t"] == 0
+    assert normalize_row({"video_id": "v1", "t": -(2**63) - 1})["t"] == 0
+    assert normalize_row({"video_id": "v1", "t": 2**63 - 1})["t"] == 2**63 - 1
+
+
+def test_record_candidates_deduplicates_batch_keeping_latest():
+    import feed_candidates as fc
+
+    class _FakeCollection:
+        def __init__(self):
+            self.ops = []
+
+        def bulk_write(self, ops, ordered=False):
+            self.ops.extend(ops)
+
+    fake = _FakeCollection()
+    original = fc._get_collection
+    fc._get_collection = lambda: fake
+    try:
+        rows = [
+            {"video_id": "v1", "topic": "equities", "form": "broad", "title": "first", "t": 100},
+            {"video_id": "v1", "topic": "equities", "form": "broad", "title": "latest", "t": 200},
+            {"video_id": "v2", "topic": "equities", "form": "broad", "title": "other", "t": 150},
+        ]
+        out = fc.record_candidates(rows)
+    finally:
+        fc._get_collection = original
+    assert out == {"received": 3, "stored": 2, "dropped": 1}
+    assert len(fake.ops) == 2
+    by_vid = {op._filter["video_id"]: op._doc["$set"] for op in fake.ops}
+    assert by_vid["v1"]["title"] == "latest"
+    assert by_vid["v1"]["t"] == 200
+
+
+def test_get_collection_creates_indexes_once_and_handles_errors():
+    import feed_candidates as fc
+
+    class _FakeCol:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.indexes = []
+
+        def create_index(self, keys, **kwargs):
+            if self.fail:
+                raise RuntimeError("legacy duplicate key")
+            self.indexes.append((keys, kwargs))
+
+    class _FakeClient:
+        def __init__(self, col):
+            self._col = col
+
+        def __getitem__(self, name):
+            return {fc.COLLECTION: self._col}
+
+    orig_client = fc._client
+    orig_ensured = fc._indexes_ensured
+    try:
+        col = _FakeCol()
+        fc._client = _FakeClient(col)
+        fc._indexes_ensured = False
+        assert fc._get_collection() is col
+        assert fc._get_collection() is col
+        assert col.indexes == [
+            ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
+            ([("t", -1)], {}),
+        ]
+
+        # Index creation error is logged and swallowed.
+        bad_col = _FakeCol(fail=True)
+        fc._client = _FakeClient(bad_col)
+        fc._indexes_ensured = False
+        assert fc._get_collection() is bad_col
+    finally:
+        fc._client = orig_client
+        fc._indexes_ensured = orig_ensured
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for test in tests:

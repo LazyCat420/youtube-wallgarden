@@ -30,15 +30,17 @@ Merge model — signals are EVENTS, not a set:
 """
 
 import json
+import math
 import os
 import re
 import threading
 import urllib.request
 from datetime import datetime, timezone
 
-from fastapi import Body, FastAPI, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError
 
 from brain_graph import (
     EXPLORE_FRONTIER_LIMIT,
@@ -56,6 +58,12 @@ DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 DOC_ID = "global"  # single monolithic document
 CHANNEL_PROFILE_TTL_MS = 30 * 86_400_000
 CHANNEL_PROFILE_MAX = 400
+_BSON_INT64_MIN = -(2**63)
+_BSON_INT64_MAX = 2**63 - 1
+_STATE_MUTATION_MAX_RETRIES = 8
+_DROP_VALUE = object()
+
+_state_lock = threading.Lock()
 
 # The music player's sync webhook: called after ratings change so the player
 # pulls the new likes without waiting for its own poll interval.
@@ -141,6 +149,39 @@ SYNC_FIELDS = [
 ]
 
 
+def _sanitize_bson_value(value):
+    """Recursively drop non-finite floats and ints outside 64-bit signed BSON range."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _DROP_VALUE
+    if isinstance(value, int):
+        return value if _BSON_INT64_MIN <= value <= _BSON_INT64_MAX else _DROP_VALUE
+    if isinstance(value, dict):
+        cleaned = {}
+        for k, v in value.items():
+            sv = _sanitize_bson_value(v)
+            if sv is not _DROP_VALUE:
+                cleaned[k] = sv
+        return cleaned
+    if isinstance(value, list):
+        cleaned_list = []
+        for item in value:
+            sv = _sanitize_bson_value(item)
+            if sv is not _DROP_VALUE:
+                cleaned_list.append(sv)
+        return cleaned_list
+    return value
+
+
+def _sanitize_fields(fields):
+    """Sanitize an incoming fields dict so BSON encoding never fails."""
+    if not isinstance(fields, dict):
+        return {}
+    cleaned = _sanitize_bson_value(fields)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
 def _merge_lww_map(base, incoming):
     """Per-key last-write-wins on `t`. Newest decision wins — so a tombstone
     (rating r=0, or queue p=0) with a newer timestamp overrides an older add.
@@ -188,7 +229,12 @@ def _merge_channel_profiles(base, incoming, now_ms=None):
         if not isinstance(rec, dict):
             continue
         updated_ms = rec.get("t")
-        if isinstance(updated_ms, bool) or not isinstance(updated_ms, (int, float)):
+        if (
+            isinstance(updated_ms, bool)
+            or not isinstance(updated_ms, (int, float))
+            or not math.isfinite(updated_ms)
+            or not (0 <= updated_ms <= _BSON_INT64_MAX)
+        ):
             continue
         if now_ms - updated_ms > CHANNEL_PROFILE_TTL_MS:
             continue
@@ -292,6 +338,51 @@ def _load_state_doc():
     return _state.find_one({"_id": DOC_ID}) or {}
 
 
+def _mutate_state_doc(mutator):
+    """Atomically read-modify-write the global doc with optimistic `_rev` CAS.
+
+    `mutator(existing)` returns `(updates, result)`. Returning `updates=None`
+    skips writing. Serializes in-process threads via `_state_lock` and retries
+    on cross-process `_rev` conflicts or concurrent initial inserts.
+    """
+    with _state_lock:
+        for _ in range(_STATE_MUTATION_MAX_RETRIES):
+            doc = _state.find_one({"_id": DOC_ID})
+            existing = doc if isinstance(doc, dict) else {}
+            updates, result = mutator(existing)
+            if updates is None:
+                return result
+            if doc is None:
+                try:
+                    _state.insert_one({**updates, "_id": DOC_ID, "_rev": 1})
+                    return result
+                except DuplicateKeyError:
+                    continue
+            prev_rev = doc.get("_rev")
+            if isinstance(prev_rev, int) and not isinstance(prev_rev, bool):
+                flt = {"_id": DOC_ID, "_rev": prev_rev}
+                next_rev = prev_rev + 1
+            else:
+                flt = {"_id": DOC_ID, "_rev": {"$exists": False}}
+                next_rev = 1
+            write_res = _state.update_one(flt, {"$set": {**updates, "_rev": next_rev}})
+            if getattr(write_res, "matched_count", 0) > 0:
+                return result
+    raise HTTPException(status_code=409, detail="Concurrent state update conflict")
+
+
+def _should_notify_music_player(existing: dict, merged: dict) -> bool:
+    """True only when ratings changed or mined topics changed for a rated video."""
+    if (merged.get("ratings") or {}) != (existing.get("ratings") or {}):
+        return True
+    old_mined = existing.get("mined") if isinstance(existing.get("mined"), dict) else {}
+    new_mined = merged.get("mined") if isinstance(merged.get("mined"), dict) else {}
+    if old_mined == new_mined:
+        return False
+    ratings = merged.get("ratings") if isinstance(merged.get("ratings"), dict) else {}
+    return any(new_mined.get(vid) != old_mined.get(vid) for vid in ratings)
+
+
 def _syncable_fields(doc):
     """Return only the syncable fields present in a stored document."""
     return {field: doc[field] for field in SYNC_FIELDS if field in doc}
@@ -363,22 +454,24 @@ def post_brain_reject_facet(body: dict = Body(default={})):
         if isinstance(raw_positive, list)
         else []
     )
-    doc = _load_state_doc()
-    facet_result = extract_discriminating_facets(phrase, doc=doc, extra_positive_phrases=positive_phrases)
-    if facet_result.get("rejectedFacets"):
-        merged_facets = _merge_lww_map(doc.get("rejectedFacets") or {}, facet_result["rejectedFacets"])
-        _state.update_one(
-            {"_id": DOC_ID},
-            {
-                "$set": {
-                    "rejectedFacets": merged_facets,
-                    "updatedAt": datetime.now(timezone.utc).isoformat(),
-                }
-            },
-            upsert=True,
+
+    def _apply_reject(existing):
+        facet_result = extract_discriminating_facets(
+            phrase, doc=existing, extra_positive_phrases=positive_phrases
+        )
+        if not facet_result.get("rejectedFacets"):
+            return None, facet_result
+        merged_facets = _merge_lww_map(
+            existing.get("rejectedFacets") or {}, facet_result["rejectedFacets"]
         )
         facet_result["mergedRejectedFacets"] = merged_facets
-    return facet_result
+        updates = {
+            "rejectedFacets": merged_facets,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        return updates, facet_result
+
+    return _mutate_state_doc(_apply_reject)
 
 
 # Discovery-feed candidate ledger. The dashboard posts one row per candidate
@@ -427,11 +520,16 @@ def get_state(profile: str = "global", request: Request = None, response: Respon
     updated_at = doc.get("updatedAt")
     if updated_at:
         etag = f'"{updated_at}"'
-        if request is not None and _if_none_match_matches(request.headers.get("if-none-match") or "", etag):
-            return Response(
-                status_code=304,
-                headers={"ETag": etag, "Cache-Control": "no-cache"},
-            )
+        if request is not None:
+            if hasattr(request.headers, "getlist"):
+                inm_header = ", ".join(request.headers.getlist("if-none-match"))
+            else:
+                inm_header = request.headers.get("if-none-match") or ""
+            if _if_none_match_matches(inm_header, etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
         if response is not None:
             response.headers["ETag"] = etag
             response.headers["Cache-Control"] = "no-cache"
@@ -452,15 +550,19 @@ def get_music_likes(profile: str = "global", since: int = 0, include_unliked: bo
 # via navigator.sendBeacon() (which can only POST) lands as well.
 @app.api_route("/sync/{profile}", methods=["PUT", "POST"])
 def put_state(profile: str = "global", body: dict = Body(default={})):
-    incoming = (body or {}).get("fields", {}) or {}
-    existing = _load_state_doc()
+    raw_fields = (body or {}).get("fields")
+    incoming = _sanitize_fields(raw_fields) if isinstance(raw_fields, dict) else {}
 
-    merged = _merge_fields(existing, incoming)
-    merged["updatedAt"] = datetime.now(timezone.utc).isoformat()
-    _state.update_one({"_id": DOC_ID}, {"$set": merged}, upsert=True)
+    def _apply_put(existing):
+        merged = _merge_fields(existing, incoming)
+        merged["updatedAt"] = datetime.now(timezone.utc).isoformat()
+        should_notify = _should_notify_music_player(existing, merged)
+        return merged, (merged, should_notify)
 
-    # A like landed: nudge the music player so it re-reads the feed now.
-    if "ratings" in incoming and incoming["ratings"]:
+    merged, should_notify = _mutate_state_doc(_apply_put)
+
+    # Nudge the music player only when ratings or mined topics for rated videos changed.
+    if should_notify:
         _notify_music_player_async(int(datetime.now(timezone.utc).timestamp() * 1000))
 
     return {"fields": _syncable_fields(merged), "updatedAt": merged["updatedAt"]}
