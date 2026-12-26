@@ -14145,6 +14145,7 @@ async function groundNextQueuedTopics() {
     try {
         const items = [];
         for (const topic of pending) {
+            // One cheap relevance search per topic — sequential, kind to yt-dlp.
             try {
                 const results = await withScraperSlot(2, async () => {
                     const controller = new AbortController();
@@ -14608,8 +14609,9 @@ async function fillSmartFeedPreloadBuffer() {
                 slateCtx: { now: timestamp, targetEra: deriveEraPrior(undefined, timestamp) }, knownIds
             };
             const absorb = (entry) => {
-                if (isStale()) return;
-                if (absorbPreloadTopicResult(entry, roundCtx)) maybePaintAfterPreloadAbsorb(mixerOn);
+                if (isStale() || !absorbPreloadTopicResult(entry, roundCtx)) return;
+                if (state.currentView === "smart-feed" && !state.smartFeedLoading && state.smartFeedVideos.length === 0 && distinctTopicCount(state.smartFeedSuggestionPool) >= 2 && (!mixerOn || canRenderFirstBatch(state.smartFeedSuggestionPool))) loadNextSmartFeedBatch();
+                else maybePaintAfterPreloadAbsorb(mixerOn);
             };
 
             if (fanStored) absorbStoredFastFan(fanStored, topicsToFetch, absorb);
