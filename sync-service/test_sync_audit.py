@@ -657,7 +657,7 @@ def test_finale_and_bracketed_plural_clips_rejected():
 
 
 def test_raw_channel_handles_excluded_from_rank_and_frontier():
-    for bad in ("@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel"):
+    for bad in ("@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel", "@陶芸", "@陶芸教室"):
         assert is_broad_or_noisy_topic(bad) is True, bad
     assert is_broad_or_noisy_topic("ceramic glaze chemistry") is False
 
@@ -667,12 +667,13 @@ def test_raw_channel_handles_excluded_from_rank_and_frontier():
             "v1": {
                 "r": 5,
                 "t": now_ms,
-                "v": {"discoveryTopic": "ceramic glaze chemistry", "matchedTopics": ["@bigabonus"]},
+                "v": {"discoveryTopic": "ceramic glaze chemistry", "matchedTopics": ["@bigabonus", "@陶芸"]},
             },
         },
         "topicSignals": {
             "@bigabonus": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "@aswathdamodaranonvaluation": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "@陶芸": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
         },
     }
@@ -681,7 +682,9 @@ def test_raw_channel_handles_excluded_from_rank_and_frontier():
     frontier_topics = {r["topic"] for r in ranking["exploreFrontier"]}
     assert "@bigabonus" not in rec_topics
     assert "@aswathdamodaranonvaluation" not in rec_topics
+    assert "@陶芸" not in rec_topics
     assert "@bigabonus" not in frontier_topics
+    assert "@陶芸" not in frontier_topics
     assert "ceramic glaze chemistry" in rec_topics
     assert "wood ash glaze" in frontier_topics
 

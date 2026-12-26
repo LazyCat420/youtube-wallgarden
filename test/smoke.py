@@ -54,26 +54,62 @@ def serve(directory):
     return httpd, httpd.server_address[1]
 
 
+def _check_sticky_headers(page, check):
+    """Verify .main-header sticks flush with .feed-section across desktop, watch mode, and mobile."""
+    for label, vp, wm in (
+        ("desktop", {"width": 1280, "height": 720}, False),
+        ("desktop watch-mode", {"width": 1280, "height": 720}, True),
+        ("mobile", {"width": 390, "height": 844}, False),
+    ):
+        page.set_viewport_size(vp)
+        page.wait_for_timeout(100)
+        header_scroll = page.evaluate(
+            """({ watchMode }) => {
+                const hadWatch = document.body.classList.contains('watch-mode');
+                document.body.classList.toggle('watch-mode', watchMode);
+                const fs = document.querySelector('.feed-section');
+                const mh = document.querySelector('.main-header');
+                const spacer = document.createElement('div');
+                spacer.style.height = '1800px';
+                fs.appendChild(spacer);
+                fs.scrollTop = 400;
+                const fsTop = fs.getBoundingClientRect().top;
+                const mhTop = mh.getBoundingClientRect().top;
+                spacer.remove();
+                fs.scrollTop = 0;
+                document.body.classList.toggle('watch-mode', hadWatch);
+                return { fsTop, mhTop, gap: mhTop - fsTop };
+            }""",
+            {"watchMode": wm},
+        )
+        check(
+            f"scrolled sticky header flush ({label})",
+            abs(header_scroll["gap"]) <= 1.0,
+            str(header_scroll),
+        )
+
+
+def _stub_body(url):
+    # Give the geo/weather chain real-shaped payloads so its normal success
+    # path runs (an empty {} would make it throw and muddy the error check).
+    if "ipapi.co" in url:
+        return '{"latitude":0,"longitude":0,"city":"Testville"}'
+    if "geocoding-api.open-meteo" in url:
+        return '{"results":[{"latitude":0,"longitude":0,"name":"Testville"}]}'
+    if "api.open-meteo" in url:
+        return '{"current_weather":{"temperature":20,"weathercode":0,"windspeed":5}}'
+    if "/sync/" in url:
+        # Shape the cross-browser sync service returns: a profile with fields
+        return '{"profile":"default","fields":{},"updatedAt":null}'
+    return "{}"
+
+
 def main():
     httpd, port = serve(APP_DIR)
     base = f"http://127.0.0.1:{port}"
     errors = []
     app_js = (APP_DIR / "app.js").read_text()
     app_css = (APP_DIR / "app.css").read_text()
-
-    def stub_body(url):
-        # Give the geo/weather chain real-shaped payloads so its normal success
-        # path runs (an empty {} would make it throw and muddy the error check).
-        if "ipapi.co" in url:
-            return '{"latitude":0,"longitude":0,"city":"Testville"}'
-        if "geocoding-api.open-meteo" in url:
-            return '{"results":[{"latitude":0,"longitude":0,"name":"Testville"}]}'
-        if "api.open-meteo" in url:
-            return '{"current_weather":{"temperature":20,"weathercode":0,"windspeed":5}}'
-        if "/sync/" in url:
-            # Shape the cross-browser sync service returns: a profile with fields
-            return '{"profile":"default","fields":{},"updatedAt":null}'
-        return "{}"
 
     def route(r):
         url = r.request.url
@@ -82,7 +118,7 @@ def main():
         elif "app.min.css" in url:  # test the SOURCE stylesheet too
             r.fulfill(status=200, content_type="text/css", body=app_css)
         elif any(m in url for m in STUB_MARKERS):
-            r.fulfill(status=200, content_type="application/json", body=stub_body(url))
+            r.fulfill(status=200, content_type="application/json", body=_stub_body(url))
         else:
             r.continue_()
 
@@ -242,26 +278,8 @@ def main():
                   era_only["view"] == "smart-feed" and "before:2015" not in era_only["title"],
                   str(era_only))
 
-            # 9. Scrolled .main-header sticks flush at the top of .feed-section
-            #    so cards never peek above the sticky header bar.
-            header_scroll = page.evaluate(
-                """() => {
-                    const fs = document.querySelector('.feed-section');
-                    const mh = document.querySelector('.main-header');
-                    const spacer = document.createElement('div');
-                    spacer.style.height = '1800px';
-                    fs.appendChild(spacer);
-                    fs.scrollTop = 400;
-                    const fsTop = fs.getBoundingClientRect().top;
-                    const mhTop = mh.getBoundingClientRect().top;
-                    spacer.remove();
-                    fs.scrollTop = 0;
-                    return { fsTop, mhTop, gap: mhTop - fsTop };
-                }"""
-            )
-            check("scrolled sticky header stays flush with feed-section top",
-                  abs(header_scroll["gap"]) <= 1.0,
-                  str(header_scroll))
+            # 9. Scrolled .main-header sticks flush at the top of .feed-section.
+            _check_sticky_headers(page, check)
 
             browser.close()
     finally:

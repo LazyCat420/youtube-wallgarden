@@ -524,7 +524,7 @@ console.log("Running Video Filter Tests...\n");
       "streamer clips", "comedy podcast analysis", "gardening management",
       "video game commentary", "soil studies", "gpu compute optimization",
       "official game development",
-      "@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel",
+      "@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel", "@陶芸", "@陶芸教室",
     ]) {
       assert.strictEqual(isNoisy(noisy), true, `expected noisy: ${noisy}`);
     }
@@ -631,6 +631,7 @@ console.log("Running Video Filter Tests...\n");
     sw.get("localStorage").setItem("wallgarden_work_topics", JSON.stringify([
       { phrase: "prince official audio", weight: 10, origin: "like-mined", addedAt: now },
       { phrase: "@bigabonus", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "@陶芸", weight: 10, origin: "like-mined", addedAt: now },
       { phrase: "raku kiln reduction", weight: 10, origin: "like-mined", addedAt: now },
     ]));
     sw.get("globalThis").hydrateBootSettingsUI = () => {};
@@ -643,12 +644,15 @@ console.log("Running Video Filter Tests...\n");
     const workPhrases = sw.state.topics.map(t => t.phrase);
     assert.ok(!workPhrases.includes("prince official audio"), "switchProfile runs v6 cleanup on incoming v5 profile");
     assert.ok(!workPhrases.includes("@bigabonus"), "switchProfile purges persisted @handle topics");
+    assert.ok(!workPhrases.includes("@陶芸"), "switchProfile purges persisted non-Latin @handle topics");
     assert.ok(workPhrases.includes("raku kiln reduction"));
 
-    // recordTopicSignal ignores raw @handle channel handles.
-    const sigRes = sw.get("recordTopicSignal")("@bigabonus", "imp", "vid1", "smart-feed");
-    assert.strictEqual(sigRes, false, "recordTopicSignal refuses raw @handle");
-    assert.strictEqual((sw.state.topicSignals || {})["@bigabonus"], undefined);
+    // recordTopicSignal ignores raw @handle channel handles (ASCII & non-Latin).
+    for (const handle of ["@bigabonus", "@陶芸"]) {
+      const sigRes = sw.get("recordTopicSignal")(handle, "imp", "vid1", "smart-feed");
+      assert.strictEqual(sigRes, false, `recordTopicSignal refuses raw @handle: ${handle}`);
+      assert.strictEqual((sw.state.topicSignals || {})[handle], undefined);
+    }
     console.log("✅ existingTopics mining, supply self-check, cooldown, cache floor, race guard, and v6 noisy-topic cleanup");
   }
 }

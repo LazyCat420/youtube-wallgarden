@@ -3029,12 +3029,12 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
 const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
-const NOISY_ARTIFACT_RE = /(?:(?:^|\s)@[a-z0-9._-]+|\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:official\s+)?(?:audio|video|music\s+video|lyrics?\s+video|visualizer|lyrics?)(?:\s+(?:hd|4k|hq))?\s*[\)\]]|\blyrics?(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|(?:\b(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|pilot|episode|scene|scenes|sitcom|interview|monologue|standup|moment|moments|finale|premiere|season|outtake|outtakes|deleted)\s+clips)|[\(\[]\s*clips?(?:\s+(?:hd|4k|hq))?\s*[\)\]])(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)/i;
+const RAW_HANDLE_TOPIC_RE = /(?:^|\s)@[\p{L}\p{N}._-]+/u;
+const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:official\s+)?(?:audio|video|music\s+video|lyrics?\s+video|visualizer|lyrics?)(?:\s+(?:hd|4k|hq))?\s*[\)\]]|\blyrics?(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|(?:\b(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|pilot|episode|scene|scenes|sitcom|interview|monologue|standup|moment|moments|finale|premiere|season|outtake|outtakes|deleted)\s+clips)|[\(\[]\s*clips?(?:\s+(?:hd|4k|hq))?\s*[\)\]])(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)/i;
 const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
-function isNoisyArtifactTopic(phrase) {
-    const norm = normalizeTopic(phrase);
-    return !!norm && (NOISY_ARTIFACT_RE.test(norm) || (NOISY_ACADEMIC_SUFFIX_RE.test(norm) && !NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a))));
-}
+const isRawHandleTopic = (phrase) => { const norm = normalizeTopic(phrase); return !!norm && RAW_HANDLE_TOPIC_RE.test(norm); };
+const isBlockedTopicSignal = (phrase) => isRawHandleTopic(phrase) || isBurned(phrase) || (state.dislikedTopics || []).includes(phrase);
+function isNoisyArtifactTopic(phrase) { const norm = normalizeTopic(phrase); return !!norm && (isRawHandleTopic(norm) || NOISY_ARTIFACT_RE.test(norm) || (NOISY_ACADEMIC_SUFFIX_RE.test(norm) && !NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a)))); }
 function isPurgeableNoisyTopic(phrase, rec) { return !(rec && rec.origin === "hand") && isNoisyArtifactTopic(phrase); }
 function isSkippedMinedPhrase(phrase, prior) { return !phrase || isBurned(phrase) || isPurgeableNoisyTopic(phrase, prior); }
 function copyRetiredFields(rec2, prev) {
@@ -3367,11 +3367,7 @@ function topicSignalTotal(topic, kind) {
  */
 function recordTopicSignal(topic, kind, dedupeKey, view) {
     const phrase = normalizeTopic(topic);
-    if (!phrase || !SIGNAL_THRESHOLDS[kind]) return false;
-    // Raw YouTube @handles are channel identifiers, never discovery topics.
-    if (/(?:^|\s)@[a-z0-9._-]+/i.test(phrase)) return false;
-    // A topic the user already rejected must never climb back via browsing.
-    if (isBurned(phrase) || (state.dislikedTopics || []).includes(phrase)) return false;
+    if (!phrase || !SIGNAL_THRESHOLDS[kind] || isBlockedTopicSignal(phrase)) return false;
 
     if (!state.topicSignals) state.topicSignals = {};
     const rec = state.topicSignals[phrase] || (state.topicSignals[phrase] = { t: 0, c: {}, f: {} });
