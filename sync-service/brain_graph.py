@@ -1,75 +1,12 @@
-"""
-Smart Brain Graph & Algorithmic Facet Engine for YouTube Wallgarden
-===================================================================
+"""Smart Brain Graph & Algorithmic Facet Engine for YouTube Wallgarden.
 
-Runs on NAS CPU inside `sync-service` (< 10ms per call, zero LLM tokens) so the
-Jetson (`nemotron35`) is reserved strictly for creative topic generation and
-liked-video topic mining.
-
-Provides:
-1. Contrastive discriminating-facet extraction (`extract_discriminating_facets`):
-   Burning a compound topic like "vegan bbq" protects positive anchors ("bbq")
-   while permanently blocking the discriminating modifier ("vegan") and its
-   semantic association cluster ("plant-based", "meatless", "seitan", "tofu", ...).
-2. Personalized PageRank (PPR) + Beta-Bernoulli Thompson Sampling (`rank_brain_topics`):
-   Ranks topics from time-decayed likes (30-day half-life), plays, opens,
-   unengaged impressions, and negative signals.
-3. Algorithmic Grounding (`ground_topics_algorithmically`):
-   Replaces LLM `/wallgarden/judge-topics` with a deterministic < 5ms scorer over
-   scraped YouTube result titles, channel diversity, views, and spam markers.
-
-Topic representation and ranking pipeline
------------------------------------------
-* A **topic** is a normalized phrase: lowercase, whitespace collapsed
-  (`normalize_phrase`). Its matching tokens are alphanumeric/hyphenated words
-  longer than 2 chars minus `STOPWORDS` (`tokenize_topic`).
-* Topic labels come from three server-visible sources:
-  - liked/disliked video metadata on `ratings[vid].v`: `discoveryTopic`,
-    `matchedTopics` (entries prefixed `disliked:` are ignored);
-  - LLM mined labels in `mined[vid].topics`;
-  - per-browser counters in `topicSignals[topic] = {t, c:{clientId:{imp,open,play}},
-    f:{...}, lastPlayAt?, lastEngagedAt?, impSinceEngage?, view?, viewAt?}`.
-  `resetAt` (epoch ms) voids any topicSignals record with `t < resetAt`; likes
-  and mined topics survive resets.
-* **Positive corpus** (`collect_positive_corpus`): labels from fresh likes
-  (weight = 0.5^(age/LIKE_HALF_LIFE_MS)), legacy likes count as weight 1; plus
-  signal topics with plays > 0 or opens >= 2 weighted `plays + 0.35*opens`, plus
-  explicit `extra_positive_phrases` (weight >= 1). Tokens from likes younger
-  than 0.25 weight are protected anchors; older likes still add topic weight but
-  do not protect tokens.
-* **Facet rejection** (`extract_discriminating_facets`): burning a phrase splits
-  it into protected tokens present in the positive corpus and unprotected tokens.
-  Every unprotected token is rejected if there is a protected anchor or it has
-  a curated `FACET_ASSOCIATION_GRAPH` cluster; aliases containing protected
-  tokens are spared. `is_rejected_by_facets` matches facets/aliases on word
-  boundaries; deleted facets are ignored.
-* **Association graph** (`rank_brain_topics`): nodes are non-rejected normalized
-  topics (likes, dislikes, signals, graph endpoints). Edges are:
-  - co-occurrence on a like: weight = decayed like weight for every pair of
-    labels mined on that video;
-  - token overlap: `0.35 / sqrt(len(members))` between each pair of topics
-    sharing a non-stopword token, only for tokens appearing in 2..25 topics.
-* **PPR**: restart probability alpha = 0.25 for 15 power iterations. The
-  personalization vector is normalized like seed weight (a like contributes
-  `2 * decayed_weight` per topic); with no seed weight it falls back to a
-  uniform distribution over all topics. Dangling nodes (no positive edges)
-  retain `(1-alpha)` of their mass rather than teleporting it.
-* **Ranking**: each topic's Beta-Bernoulli posterior is
-  `alpha = 1 + 2*likes + 1.2*plays + 0.5*opens`,
-  `beta = 1 + 0.15*unengaged_imp + 3*dislikes` where
-  `unengaged_imp = max(0, imp - play - open)`. `deterministic=True` uses the
-  posterior mean; otherwise a Thompson sample is drawn. The combined score is
-  `0.55 * sample + 0.45 * min(1, ppr * 15)` (rounding: score 4dp, ppr 5dp).
-  Roles: `core` when likes >= 0.5 or plays >= 2, `explore` when imp == 0,
-  otherwise `adjacent`. Topics with likes < 0.5, impressions >=
-  `FRONTIER_MAX_IMPRESSIONS` and zero plays/opens are hard-skipped.
-* **Explore frontier**: among ranked (non-skipped) topics, those with
-  `imp < FRONTIER_MAX_IMPRESSIONS`, positive PPR and likes < 0.5; ordered by
-  `(-ppr, impressions, topic)` and capped at `EXPLORE_FRONTIER_LIMIT` (15).
-  Recommendations are ordered by `(-score, topic)` and truncated to `n`.
-* **Signals merge** lives in `signal_merge._merge_topic_signals`: per-client
-  counters high-water max, `f` max, engagement metadata monotonic/LWW, never
-  summed, so repeated 1.5 s pushes are idempotent.
+Runs on NAS CPU inside `sync-service` (< 10ms per call, zero LLM tokens):
+1. Contrastive discriminating-facet extraction (`extract_discriminating_facets`).
+2. Personalized PageRank (PPR, alpha=0.25, 15 iters) + Beta-Bernoulli Thompson
+   sampling (`rank_brain_topics`) over decayed likes (30d half-life), signals,
+   and `resetAt`-filtered impressions.
+3. Algorithmic grounding (`ground_topics_algorithmically`) and music-like feed
+   classification (`classify_music_video`, `extract_music_likes_feed`).
 """
 
 from __future__ import annotations
