@@ -438,50 +438,35 @@ def test_bridge_stop_tokens_block_false_niche_bridges():
 
 def test_channel_cooccurrence_edges_bridge_topics_from_same_channel():
     now_ms = 1_700_000_000_000
-    doc = {
-        "ratings": {
-            "v1": {
-                "r": 5,
-                "t": now_ms,
-                "v": {"discoveryTopic": "raku firing", "channelId": "UCmaker"},
-            },
-            "v2": {
-                "r": 5,
-                "t": now_ms,
-                "v": {"discoveryTopic": "sourdough hydration", "channelId": "UCmaker"},
-            },
-        },
-        "topicSignals": {
-            "sourdough starter": {"t": now_ms, "c": {"cA": {"imp": 0}}, "f": {}},
-        },
-    }
-    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
-    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
-    assert by_topic["raku firing"]["ppr"] > 0
-    assert by_topic["sourdough hydration"]["ppr"] > 0
+    day = 86400 * 1000
 
-    # Verify channel co-occurrence propagates PPR from a liked topic to an unliked
-    # co-channel topic via a 2-video channel (fallback to channelName).
-    doc_name_fallback = {
-        "ratings": {
-            "v1": {
-                "r": 5,
-                "t": now_ms,
-                "v": {"discoveryTopic": "blacksmith forging", "channelName": "Craft House"},
+    def _run(v1_meta, v2_meta):
+        doc = {
+            "ratings": {
+                "v1": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "raku firing", **v1_meta}},
+                "v2": {"r": 5, "t": now_ms - 180 * day, "v": {"discoveryTopic": "sourdough hydration", **v2_meta}},
             },
-            "v2": {
-                "r": 5,
-                "t": now_ms - 90 * 86400 * 1000,
-                "v": {"discoveryTopic": "leather stitching", "channelName": "Craft House"},
+            "topicSignals": {
+                "sourdough starter": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             },
-        },
-        "topicSignals": {
-            "saddle stitching": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
-        },
-    }
-    r_fb = rank_brain_topics(doc_name_fallback, n=10, now_ms=now_ms, deterministic=True)
-    fb_by = {r["topic"]: r for r in r_fb["recommendations"]}
-    assert fb_by["saddle stitching"]["ppr"] > 0, "channelName fallback bridges blacksmith -> leather -> saddle stitching"
+        }
+        return {r["topic"]: r for r in rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)["recommendations"]}
+
+    # Same channelId propagates PPR from fresh like -> stale co-channel topic -> frontier neighbor.
+    same_id = _run({"channelId": "UCmaker"}, {"channelId": "UCmaker"})
+    diff_id = _run({"channelId": "UCmaker"}, {"channelId": "UCother"})
+    assert same_id["sourdough hydration"]["ppr"] > diff_id["sourdough hydration"]["ppr"]
+    assert same_id["sourdough starter"]["ppr"] > diff_id["sourdough starter"]["ppr"]
+
+    # Same channelName fallback (no channelId) also propagates PPR vs different channelName.
+    same_name = _run({"channelName": "Craft House"}, {"channelName": "Craft House"})
+    diff_name = _run({"channelName": "Craft House"}, {"channelName": "Other House"})
+    assert same_name["sourdough hydration"]["ppr"] > diff_name["sourdough hydration"]["ppr"]
+    assert same_name["sourdough starter"]["ppr"] > diff_name["sourdough starter"]["ppr"]
+
+    # Prefixing prevents a channelId from colliding with an identically-named channelName.
+    cross_ns = _run({"channelId": "studio"}, {"channelName": "studio"})
+    assert cross_ns["sourdough hydration"]["ppr"] == diff_id["sourdough hydration"]["ppr"]
 
 
 def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
@@ -497,12 +482,18 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "video games",
         "official audio",
         "prince official video",
+        "lyric video",
+        "pixar vs dreamworks",
+        "video game commentary",
+        "large language model development",
         "solo track",
         "jazz standard",
         "90s anthem",
         "seinfeld bloopers",
         "alternate takes",
         "streamer clips",
+        "coffee",
+        "stocks",
     ):
         assert is_broad_or_noisy_topic(bad) is True, bad
     for good in (
@@ -511,6 +502,8 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "ambient techno",
         "70s music videos",
         "lo-fi hip hop",
+        "music theory",
+        "rust game development",
     ):
         assert is_broad_or_noisy_topic(good) is False, good
 
@@ -522,7 +515,7 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
                 "t": now_ms,
                 "v": {
                     "discoveryTopic": "ceramic glaze chemistry",
-                    "matchedTopics": ["ceramic glaze chemistry", "pop music", "prince official audio"],
+                    "matchedTopics": ["ceramic glaze chemistry", "pop music", "prince official audio", "pixar vs dreamworks"],
                 },
             },
         },
@@ -535,7 +528,7 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
     ranking = rank_brain_topics(doc, n=20, now_ms=now_ms, deterministic=True)
     rec_topics = {r["topic"] for r in ranking["recommendations"]}
     frontier_topics = {r["topic"] for r in ranking["exploreFrontier"]}
-    for bad in ("pop music", "prince official audio", "trap music", "streamer clips"):
+    for bad in ("pop music", "prince official audio", "pixar vs dreamworks", "trap music", "streamer clips"):
         assert bad not in rec_topics
         assert bad not in frontier_topics
     assert "ceramic glaze chemistry" in rec_topics
@@ -544,27 +537,35 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
 
 def test_single_video_unengaged_spike_dampened_below_engaged_or_multi_like():
     now_ms = 1_700_000_000_000
-    doc = {
+    day = 86400 * 1000
+    # Branch 1: engaged (plays > 0) outranks 1-video unengaged spike.
+    doc_engaged = {
         "ratings": {
-            "v_spike": {
-                "r": 5,
-                "t": now_ms,
-                "v": {"discoveryTopic": "random fidget clip"},
-            },
-            "v_engaged": {
-                "r": 5,
-                "t": now_ms,
-                "v": {"discoveryTopic": "ceramic glaze chemistry"},
-            },
+            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "random fidget clip"}},
+            "v_engaged": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "ceramic glaze chemistry"}},
         },
         "topicSignals": {
             "ceramic glaze chemistry": {"t": now_ms, "c": {"cA": {"imp": 2, "play": 1, "open": 0}}, "f": {}},
         },
     }
-    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
-    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
-    assert by_topic["ceramic glaze chemistry"]["ppr"] > by_topic["random fidget clip"]["ppr"]
-    assert by_topic["ceramic glaze chemistry"]["score"] > by_topic["random fidget clip"]["score"]
+    by_eng = {r["topic"]: r for r in rank_brain_topics(doc_engaged, n=10, now_ms=now_ms, deterministic=True)["recommendations"]}
+    assert by_eng["ceramic glaze chemistry"]["ppr"] > by_eng["random fidget clip"]["ppr"]
+    assert by_eng["ceramic glaze chemistry"]["score"] > by_eng["random fidget clip"]["score"]
+
+    # Branch 2: >=2 likes with 0 plays/opens (2x 30d-decayed = 1.0 total weight) outranks
+    # 1 fresh unengaged like of identical total weight (1.0) because 2.0x > 1.1x seed multiplier.
+    # Include enough background topics so PPR stays below the 1/15 saturation cap.
+    doc_multi = {
+        "ratings": {
+            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "random fidget clip"}},
+            "v_m1": {"r": 5, "t": now_ms - 30 * day, "v": {"discoveryTopic": "raku kiln reduction"}},
+            "v_m2": {"r": 5, "t": now_ms - 30 * day, "v": {"discoveryTopic": "raku kiln reduction"}},
+            **{f"v_bg{i}": {"r": 5, "t": now_ms, "v": {"discoveryTopic": f"orchard pruning topic {i}"}} for i in range(25)},
+        },
+    }
+    by_multi = {r["topic"]: r for r in rank_brain_topics(doc_multi, n=30, now_ms=now_ms, deterministic=True)["recommendations"]}
+    assert by_multi["raku kiln reduction"]["ppr"] > by_multi["random fidget clip"]["ppr"]
+    assert by_multi["raku kiln reduction"]["score"] > by_multi["random fidget clip"]["score"]
 
 
 if __name__ == "__main__":

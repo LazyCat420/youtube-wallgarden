@@ -289,14 +289,16 @@ console.log("Running Video Filter Tests...\n");
   const micro = mk("micro1", { duration: 30, viewCount: 25000 });
   const staleLow = mk("stale1", { duration: 600, viewCount: 250, published: now - 45 * day });
   const freshLow = mk("fresh1", { duration: 600, viewCount: 250, published: now - 5 * day });
+  const freshEpochSec = mk("freshSec1", { duration: 600, viewCount: 250, published: Math.floor((now - 5 * day) / 1000) });
   const unknownAge = mk("unkAge1", { duration: 600, viewCount: 250, published: null });
   const unknownViews = mk("unkViews1", { duration: 600, viewCount: null, published: now - 90 * day });
   const good = mk("good1", { duration: 600, viewCount: 5000, published: now - 90 * day });
 
-  const kept = gate([micro, staleLow, freshLow, unknownAge, unknownViews, good], topic, policy).map(v => v.id);
+  const kept = gate([micro, staleLow, freshLow, freshEpochSec, unknownAge, unknownViews, good], topic, policy).map(v => v.id);
   assert.ok(!kept.includes("micro1"), "30s micro-clip dropped on non-music topic");
   assert.ok(!kept.includes("stale1"), "45-day-old 250-view upload dropped");
   assert.ok(kept.includes("fresh1"), "5-day-old 250-view upload kept");
+  assert.ok(kept.includes("freshSec1"), "epoch-second 5-day-old upload kept (not treated as 1970)");
   assert.ok(kept.includes("unkAge1"), "unknown-age low-view upload kept");
   assert.ok(kept.includes("unkViews1"), "unknown-view stale upload kept");
   assert.ok(kept.includes("good1"), "healthy upload kept");
@@ -357,6 +359,8 @@ console.log("Running Video Filter Tests...\n");
     assert.strictEqual(h.get("checkTopicSupplyQuality")("prince eye hate u", dupVideos), "SLOP");
     assert.strictEqual(h.state.groundingVerdicts["prince eye hate u"].verdict, "SLOP");
     assert.strictEqual(h.state.topics.find(t => t.phrase === "prince eye hate u").weight, 0.5);
+    const persistedTopics = JSON.parse(h.get("localStorage").getItem(h.get("getProfileKey")("topics")));
+    assert.strictEqual(persistedTopics.find(t => t.phrase === "prince eye hate u").weight, 0.5, "first-strike demotion persisted");
     const lowViewVideos = [
       { id: "l1", title: "Alpha test video", viewCount: 120 },
       { id: "l2", title: "Beta test video", viewCount: 300 },
@@ -373,13 +377,16 @@ console.log("Running Video Filter Tests...\n");
       "prince official audio", "official video", "solo track", "jazz standard",
       "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",
       "streamer clips", "comedy podcast analysis", "gardening management",
+      "video game commentary", "soil studies", "gpu compute optimization",
+      "official game development",
     ]) {
       assert.strictEqual(isNoisy(noisy), true, `expected noisy: ${noisy}`);
     }
     for (const okPhrase of [
       "finite element analysis", "technical analysis", "game development",
       "web development", "software development", "music theory",
-      "color theory", "state management", "film analysis", "raku kiln reduction",
+      "color theory", "state management", "film analysis", "rust game development",
+      "raku kiln reduction",
     ]) {
       assert.strictEqual(isNoisy(okPhrase), false, `expected allowed: ${okPhrase}`);
     }
@@ -394,6 +401,7 @@ console.log("Running Video Filter Tests...\n");
       { phrase: "music theory", weight: 10, origin: "like-mined", addedAt: now },
       { phrase: "raku kiln reduction", weight: 12, origin: "like-mined", addedAt: now },
     ];
+    p.state.smartFeedTopicsQueue = ["prince official audio", "raku kiln reduction", "seinfeld bloopers"];
     p.state.likedVideos = [{ id: "lk1", title: "Keep Me" }];
     p.state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "Keep Me" } } };
     p.get("purgeUnearnedTopics")();
@@ -405,6 +413,7 @@ console.log("Running Video Filter Tests...\n");
     assert.ok(surviving.includes("streamer clips"));
     assert.ok(surviving.includes("music theory"));
     assert.ok(surviving.includes("raku kiln reduction"));
+    assert.deepStrictEqual([...p.state.smartFeedTopicsQueue], ["raku kiln reduction"], "droppedNoisy unqueued");
     assert.strictEqual(p.state.likedVideos.length, 1);
     assert.ok(p.state.ratingStates.lk1);
     console.log("✅ existingTopics mining, supply self-check, and v5 noisy-topic cleanup");

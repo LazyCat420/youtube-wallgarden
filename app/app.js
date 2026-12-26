@@ -3028,12 +3028,12 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
-const NOISY_ARTIFACT_ALLOWLIST = new Set(["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"]);
+const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
 const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video))?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b)/i;
-const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices)\s*$/i;
+const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
 function isNoisyArtifactTopic(phrase) {
     const norm = normalizeTopic(phrase);
-    return !!norm && !NOISY_ARTIFACT_ALLOWLIST.has(norm) && (NOISY_ARTIFACT_RE.test(norm) || NOISY_ACADEMIC_SUFFIX_RE.test(norm));
+    return !!norm && (NOISY_ARTIFACT_RE.test(norm) || (NOISY_ACADEMIC_SUFFIX_RE.test(norm) && !NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a))));
 }
 function existingTopicsForMining(limit = 50) {
     return (state.topics || []).filter(t => t && t.phrase && t.weight > 0 && !isTooBroadTopic(t.phrase) && !isNoisyArtifactTopic(t.phrase)).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, limit).map(t => t.phrase);
@@ -3077,6 +3077,7 @@ function purgeUnearnedTopics() {
             if (t.weight < 0 || t.origin === "hand" || !isNoisyArtifactTopic(t.phrase)) return true;
             droppedNoisy.push(t.phrase); return false;
         });
+        if (droppedNoisy.length && Array.isArray(state.smartFeedTopicsQueue)) { const ns = new Set(droppedNoisy.map(normalizeTopic)); state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(q => !ns.has(normalizeTopic(q))); }
     }
     // Retire (demote, never delete) broad topics with no earned evidence.
     // The sweep never refuses: over budget it retires the most-shown share and
@@ -13389,9 +13390,7 @@ async function fetchVideosForTopic(topic, opts) {
 
 function isProtectedCoreTopic(topic) {
     const norm = normalizeTopic(topic);
-    if (!norm) return true;
-    const entry = (state.topics || []).find(t => t && normalizeTopic(t.phrase) === norm);
-    return (entry && entry.origin === "hand") || !!getLikedChannelAffinity().has(norm);
+    return !norm || !!(state.topics || []).find(t => t && normalizeTopic(t.phrase) === norm && t.origin === "hand") || !!getLikedChannelAffinity().has(norm);
 }
 
 function checkTopicSupplyQuality(topic, videos) {
@@ -13399,8 +13398,7 @@ function checkTopicSupplyQuality(topic, videos) {
     const sigCounts = new Map(), finiteViews = [];
     let maxSig = 0;
     for (let i = 0; i < videos.length; i++) {
-        const v = videos[i];
-        if (!v) continue;
+        const v = videos[i]; if (!v) continue;
         const sig = videoTitleSignature(v.title);
         if (sig) { const c = (sigCounts.get(sig) || 0) + 1; sigCounts.set(sig, c); if (c > maxSig) maxSig = c; }
         const vc = Number(v.viewCount);
@@ -13412,7 +13410,7 @@ function checkTopicSupplyQuality(topic, videos) {
         const mid = Math.floor(finiteViews.length / 2);
         if ((finiteViews.length % 2 === 1 ? finiteViews[mid] : (finiteViews[mid - 1] + finiteViews[mid]) / 2) < 1000) verdict = "DEAD";
     }
-    if (verdict) { applyGroundingVerdict(topic, verdict); saveGroundingVerdicts(); }
+    if (verdict) { applyGroundingVerdict(topic, verdict); saveGroundingVerdicts(); saveTopics(); }
     return verdict;
 }
 
@@ -13503,7 +13501,7 @@ function discoveryQualityFloorReason(v, ctx, likedExempt) {
     if (!v || likedExempt || ctx.gossipMusicTopic || ctx.likedChannelSupply || v._form === "liked-channel" || v._form === "liked-channel-finance") return null;
     const dur = Number(v.duration);
     if (Number.isFinite(dur) && dur > 0 && dur < 45) return "micro-clip";
-    const views = Number(v.viewCount), pub = Number(v.published);
+    const views = Number(v.viewCount), pub = normalizeTimestamp(Number(v.published));
     if (Number.isFinite(views) && views > 0 && views < 500 && Number.isFinite(pub) && pub > 0 && (Date.now() - pub) / 86400e3 > 30) return "low-view-stale";
     return null;
 }

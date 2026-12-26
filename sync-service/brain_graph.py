@@ -37,11 +37,13 @@ STOPWORDS = frozenset("the a an of and for in on to with at by from into over un
 # Generic YouTube/format tokens that must never bridge unrelated niches via token-overlap edges.
 BRIDGE_STOP_TOKENS = frozenset("official video videos audio guide review live music game code show clip clips part alternate takes method methods analysis techniques beginner intro tutorial explained comparison vs standard anthem single singles remix track 2000s 90s 80s 2014".split())
 CHANNEL_COOCCURRENCE_CAP = 20
-_NOISY_ARTIFACT_TOPIC_RE = re.compile(r"(?:\bofficial(?:\s+(?:audio|video|music\s+video))?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bstreamer\s+clips?\b|\bsource\s+code\s+comments?\b)", re.IGNORECASE)
+_NOISY_ARTIFACT_TOPIC_RE = re.compile(r"(?:\bofficial(?:\s+(?:audio|video|music\s+video))?\b|\b(?:music|lyric)\s+video\b|\bvs\.?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bstreamer\s+clips?\b|\bsource\s+code\s+comments?\b)", re.IGNORECASE)
+_NOISY_ACADEMIC_SUFFIX_RE = re.compile(r"\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$", re.IGNORECASE)
+_NOISY_ARTIFACT_ALLOWLIST = ("finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis")
 _BROAD_FORMAT_WORDS = frozenset("video videos music audio song songs track tracks album albums mix mixes playlist playlists beat beats remix remixes official visualizer live full hd 4k clip clips short shorts reel reels highlight highlights compilation compilations content media channel youtube podcast podcasts interview interviews vlog vlogs stream streamer streaming commentary reaction reactions review reviews tutorial tutorials guide guides tips tricks hacks ideas basics 101 overview intro introduction explained documentary documentaries film films movie movies show shows series television tv episode episodes special specials routine performance performances release roundup coverage story stories news update updates challenge viral trending exclusive anthem exposed minute minutes hour hours second seconds duration length extended long form feature part parts solo discography record records soundtrack soundtracks theme cover session sessions recording recordings demo".split())
 _BROAD_ERA_MEDIA_WORDS = frozenset("music video videos film films movie movies tv television song songs album albums audio mix soundtrack mixes soundtracks beat beats track tracks".split())
 _BROAD_GENERIC_MODS = frozenset("the a an of in for with and or to on at by from best top new old good great big small high low modern classic real true local global world general basic advanced simple easy quick fast slow deep how why what diy home daily weekly popular famous experimental instrumental indie alternative mainstream digital online social public free open personal pro techniques technique methods method skills skill style styles design designs making make build building creation development engineering science theory history culture art arts craft industry market business analysis research study studies management systems system principles fundamentals essentials optimization optimizing processing maintenance solutions solution strategy strategies patterns profile profiles lifestyle living aesthetic vibes mood focus relaxing chill funny weird crazy celebrity star random misc stuff things level stage experience truth impact ratio comparison mishap accident varieties variety types kinds way ways future past early sustainable eco friendly minimalist outdoor indoor natural fine fun thing topic anything something whatever ten ever some days one first".split())
-_BROAD_UMBRELLA_FAMILY: dict[str, str] = {k: v for pair in "pop:pop rock:rock rap:hiphop hip:hiphop hop:hiphop jazz:jazz blues:blues metal:metal punk:punk folk:folk country:country soul:soul funk:funk disco:disco techno:techno house:house trance:trance ambient:ambient trap:trap electronic:electronic edm:electronic dance:electronic classical:classical reggae:reggae club:club comedy:comedy standup:comedy stand:comedy up:comedy skit:comedy humor:comedy satire:comedy drama:drama horror:horror action:action fantasy:fantasy anime:anime animation:animation cartoon:animation gaming:gaming game:gaming games:gaming esports:gaming tech:tech technology:tech software:software hardware:hardware computer:tech computers:tech computing:tech programming:software coding:software code:software developer:software ai:ai web:web app:software data:data gardening:gardening garden:gardening plants:plants plant:plants cooking:cooking cook:cooking food:food baking:baking kitchen:cooking recipe:cooking recipes:cooking fitness:fitness workout:fitness health:health sports:sports sport:sports travel:travel fashion:fashion cars:cars car:cars finance:finance investing:finance crypto:crypto politics:politics education:education nature:nature animals:animals space:space photography:photography pottery:pottery woodworking:woodworking electronics:electronics entertainment:entertainment".split() for k, v in [pair.split(":")]}
+_BROAD_UMBRELLA_FAMILY: dict[str, str] = {k: v for pair in "pop:pop rock:rock rap:hiphop hip:hiphop hop:hiphop jazz:jazz blues:blues metal:metal punk:punk folk:folk country:country soul:soul funk:funk disco:disco techno:techno house:house trance:trance ambient:ambient trap:trap electronic:electronic edm:electronic dance:electronic classical:classical reggae:reggae club:club comedy:comedy standup:comedy stand:comedy up:comedy skit:comedy humor:comedy satire:comedy drama:drama horror:horror action:action fantasy:fantasy anime:anime animation:animation cartoon:animation gaming:gaming game:gaming games:gaming esports:gaming hero:gaming tech:tech technology:tech software:software hardware:hardware computer:tech computers:tech computing:tech programming:software coding:software code:software developer:software ai:ai web:web app:software data:data gardening:gardening garden:gardening plants:plants plant:plants cooking:cooking cook:cooking food:food baking:baking dining:food snack:food snacks:food drink:drink drinks:drink coffee:coffee tea:tea kitchen:cooking recipe:cooking recipes:cooking fitness:fitness workout:fitness health:health wellness:health sports:sports sport:sports fishing:fishing hunting:hunting camping:camping travel:travel fashion:fashion beauty:beauty makeup:beauty shopping:shopping cars:cars car:cars auto:cars automotive:cars finance:finance investing:finance money:finance economy:finance stocks:finance stock:finance crypto:crypto consumer:finance politics:politics political:politics law:law crime:crime police:police military:military war:war education:education learning:education math:math physics:physics chemistry:chemistry biology:biology nature:nature animals:animals space:space photography:photography writing:writing reading:reading books:books painting:painting drawing:drawing pottery:pottery woodworking:woodworking electronics:electronics mechanics:mechanics architecture:architecture aerospace:aerospace farm:farm equipment:equipment entertainment:entertainment scam:scam vinyl:vinyl grilling:cooking bread:bread meat:meat spice:spice".split() for k, v in [pair.split(":")]}
 _BROAD_ERA_FAMILIES = frozenset("pop rock hiphop jazz blues metal punk folk country soul funk disco techno house trance ambient trap electronic classical reggae club comedy drama horror action fantasy anime animation gaming fashion cars".split())
 _BROAD_ERA_TOKEN_RE = re.compile(r"^(\d{2}s|(19|20)\d{2}s?)$")
 _BROAD_DECADE_RE = re.compile(r"^(\d0s|(19|20)\d0s)$")
@@ -97,9 +99,13 @@ def tokenize_topic(phrase: str) -> list[str]:
 
 
 def is_broad_or_noisy_topic(phrase: str) -> bool:
-    """True when `phrase` is a bare umbrella/format label or single-song/clip artifact."""
+    """True when `phrase` is a bare umbrella/format label or single-song/clip/academic artifact."""
     norm = re.sub(r"(\d{2})['\u2019]s\b", r"\1s", normalize_phrase(phrase))
     if not norm or _NOISY_ARTIFACT_TOPIC_RE.search(norm):
+        return True
+    if any(norm == a or norm.endswith(" " + a) for a in _NOISY_ARTIFACT_ALLOWLIST):
+        return False
+    if _NOISY_ACADEMIC_SUFFIX_RE.search(norm):
         return True
     if _BROAD_CJK_RE.search(norm) and len(re.sub(r"\s+", "", norm)) >= 2:
         return False
@@ -124,12 +130,12 @@ def is_broad_or_noisy_topic(phrase: str) -> bool:
 
 
 def _channel_key(video_meta: dict) -> str:
-    for field in ("channelId", "channelName"):
+    for prefix, field in (("id:", "channelId"), ("name:", "channelName")):
         raw = video_meta.get(field)
         if isinstance(raw, str) and raw.strip():
             key = normalize_phrase(raw)
             if key:
-                return key
+                return prefix + key
     return ""
 
 
