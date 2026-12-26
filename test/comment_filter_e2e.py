@@ -5,6 +5,7 @@ and the "Not spam" undo path.
 """
 import pathlib, sys
 from playwright.sync_api import sync_playwright
+from _playwright_chromium import launch_chromium
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTENT_JS = (ROOT / "extension/scripts/content.js").read_text()
@@ -79,7 +80,7 @@ def check(name, ok, detail=""):
     if not ok: failures += 1
 
 with sync_playwright() as p:
-    b = p.chromium.launch()
+    b = launch_chromium(p)
     pg = b.new_page()
     pg.on("console", lambda m: print("  [console]", m.text) if m.type == "error" else None)
     pg.set_content(PAGE)

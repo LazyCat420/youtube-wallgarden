@@ -7,6 +7,7 @@ Anything that regresses that is caught here.
 """
 import pathlib, sys
 from playwright.sync_api import sync_playwright
+from _playwright_chromium import launch_chromium
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 POPUP = ROOT / "extension/popup/popup.html"
@@ -34,7 +35,7 @@ def check(name, ok, detail=""):
         failures += 1
 
 with sync_playwright() as p:
-    b = p.chromium.launch()
+    b = launch_chromium(p)
     pg = b.new_page(viewport=POPUP_VIEWPORT)
     pg.add_init_script(CHROME_STUB)
     pg.goto(POPUP.as_uri())

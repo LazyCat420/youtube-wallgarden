@@ -524,6 +524,7 @@ console.log("Running Video Filter Tests...\n");
       "streamer clips", "comedy podcast analysis", "gardening management",
       "video game commentary", "soil studies", "gpu compute optimization",
       "official game development",
+      "@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel",
     ]) {
       assert.strictEqual(isNoisy(noisy), true, `expected noisy: ${noisy}`);
     }
@@ -619,16 +620,17 @@ console.log("Running Video Filter Tests...\n");
     assert.ok(afterReplay.includes("official video") && afterReplay.includes("wood ash glaze"));
     assert.ok(p.state.minedVideos.lk2, "minedVideos marker still recorded");
 
-    // switchProfile runs v5 purge on an incoming v4 profile.
+    // switchProfile runs v6 purge on an incoming v5 profile and purges raw @handles.
     const sw = boot();
     sw.state.profiles = ["default", "work"];
     sw.state.currentProfile = "default";
     sw.get("localStorage").setItem("wallgarden_profiles", JSON.stringify(["default", "work"]));
     sw.get("localStorage").setItem("wallgarden_work_channels", "[]");
     sw.get("localStorage").setItem("wallgarden_work_blocked_channels", "[]");
-    sw.get("localStorage").setItem("wallgarden_work_topic_purge_version", "4");
+    sw.get("localStorage").setItem("wallgarden_work_topic_purge_version", "5");
     sw.get("localStorage").setItem("wallgarden_work_topics", JSON.stringify([
       { phrase: "prince official audio", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "@bigabonus", weight: 10, origin: "like-mined", addedAt: now },
       { phrase: "raku kiln reduction", weight: 10, origin: "like-mined", addedAt: now },
     ]));
     sw.get("globalThis").hydrateBootSettingsUI = () => {};
@@ -639,9 +641,15 @@ console.log("Running Video Filter Tests...\n");
     sw.get("globalThis").initSmartFeed = () => {};
     sw.get("switchProfile")("work");
     const workPhrases = sw.state.topics.map(t => t.phrase);
-    assert.ok(!workPhrases.includes("prince official audio"), "switchProfile runs v5 cleanup on incoming v4 profile");
+    assert.ok(!workPhrases.includes("prince official audio"), "switchProfile runs v6 cleanup on incoming v5 profile");
+    assert.ok(!workPhrases.includes("@bigabonus"), "switchProfile purges persisted @handle topics");
     assert.ok(workPhrases.includes("raku kiln reduction"));
-    console.log("✅ existingTopics mining, supply self-check, cooldown, cache floor, race guard, and v5 noisy-topic cleanup");
+
+    // recordTopicSignal ignores raw @handle channel handles.
+    const sigRes = sw.get("recordTopicSignal")("@bigabonus", "imp", "vid1", "smart-feed");
+    assert.strictEqual(sigRes, false, "recordTopicSignal refuses raw @handle");
+    assert.strictEqual((sw.state.topicSignals || {})["@bigabonus"], undefined);
+    console.log("✅ existingTopics mining, supply self-check, cooldown, cache floor, race guard, and v6 noisy-topic cleanup");
   }
 }
 

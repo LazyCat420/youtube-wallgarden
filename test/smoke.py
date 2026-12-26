@@ -22,6 +22,7 @@ import sys
 import threading
 
 from playwright.sync_api import sync_playwright
+from _playwright_chromium import launch_chromium
 
 APP_DIR = (pathlib.Path(__file__).resolve().parent.parent / "app").resolve()
 
@@ -58,6 +59,7 @@ def main():
     base = f"http://127.0.0.1:{port}"
     errors = []
     app_js = (APP_DIR / "app.js").read_text()
+    app_css = (APP_DIR / "app.css").read_text()
 
     def stub_body(url):
         # Give the geo/weather chain real-shaped payloads so its normal success
@@ -77,6 +79,8 @@ def main():
         url = r.request.url
         if "app.min.js" in url:  # test the SOURCE, not the built bundle
             r.fulfill(status=200, content_type="application/javascript", body=app_js)
+        elif "app.min.css" in url:  # test the SOURCE stylesheet too
+            r.fulfill(status=200, content_type="text/css", body=app_css)
         elif any(m in url for m in STUB_MARKERS):
             r.fulfill(status=200, content_type="application/json", body=stub_body(url))
         else:
@@ -84,9 +88,7 @@ def main():
 
     try:
         with sync_playwright() as p:
-            # SMOKE_CHROMIUM points at a system/CI Chromium when the
-            # ms-playwright cache has no matching build.
-            browser = p.chromium.launch(executable_path=os.environ.get("SMOKE_CHROMIUM") or None)
+            browser = launch_chromium(p)
             ctx = browser.new_context()
             ctx.add_init_script(
                 "(()=>{const s=%s;for(const k in s)localStorage.setItem(k,s[k]);})()"
@@ -239,6 +241,27 @@ def main():
             check("era-only search refuses to search the token",
                   era_only["view"] == "smart-feed" and "before:2015" not in era_only["title"],
                   str(era_only))
+
+            # 9. Scrolled .main-header sticks flush at the top of .feed-section
+            #    so cards never peek above the sticky header bar.
+            header_scroll = page.evaluate(
+                """() => {
+                    const fs = document.querySelector('.feed-section');
+                    const mh = document.querySelector('.main-header');
+                    const spacer = document.createElement('div');
+                    spacer.style.height = '1800px';
+                    fs.appendChild(spacer);
+                    fs.scrollTop = 400;
+                    const fsTop = fs.getBoundingClientRect().top;
+                    const mhTop = mh.getBoundingClientRect().top;
+                    spacer.remove();
+                    fs.scrollTop = 0;
+                    return { fsTop, mhTop, gap: mhTop - fsTop };
+                }"""
+            )
+            check("scrolled sticky header stays flush with feed-section top",
+                  abs(header_scroll["gap"]) <= 1.0,
+                  str(header_scroll))
 
             browser.close()
     finally:
