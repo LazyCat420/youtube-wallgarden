@@ -626,7 +626,8 @@ function injectInlineBlockIcon(videoEl, channelName) {
         e.preventDefault();
         e.stopPropagation();
         const liveMeta = scrapeCardMetadata(videoEl);
-        const liveChannel = (liveMeta && liveMeta.channelName) || readCardChannelName(videoEl) || channelName;
+        const liveChannel = (liveMeta && liveMeta.channelName) || readCardChannelName(videoEl);
+        if (!liveChannel) return;
         blockChannelAndHide(liveChannel, videoEl);
     });
 
@@ -1367,7 +1368,7 @@ function collectObserverMutations(mutations, state) {
         const m = mutations[i];
         const targetEl = m.target && m.target.nodeType === Node.ELEMENT_NODE ? m.target : (m.target && m.target.parentElement);
         if (isIgnoredPlayerMutation(m.target)) continue;
-        if (targetEl && targetEl.closest && targetEl.closest('.wg-save-wrap, .wg-collapse-bar, .wg-cf-bar')) continue;
+        if (targetEl && targetEl.closest && targetEl.closest('.wg-save-wrap, .wg-collapse-bar, .wg-cf-bar, .wg-inline-block, .wg-inline-save')) continue;
         sawRelevant = true;
         if (document.hidden) {
             state.needsVisibilityRescan = true;
@@ -1445,7 +1446,7 @@ function startObserver() {
         if (state.needsVisibilityRescan) { state.needsVisibilityRescan = false; rescanVisiblePage(); }
     });
 
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'title'] });
     rescanVisiblePage();
 
     setInterval(() => {
@@ -1578,6 +1579,10 @@ function processSingleVideoCard(videoEl) {
     if (settings.enableSmartBlock) injectInlineBlockIcon(videoEl, channelText);
     const saveMeta = scrapeCardMetadata(videoEl);
     if (saveMeta) injectInlineSaveIcon(videoEl, saveMeta);
+    else {
+        const staleSave = videoEl.querySelector && videoEl.querySelector('.wg-inline-save');
+        if (staleSave) staleSave.remove();
+    }
 }
 
 function processVideos(videoElements) {
@@ -2442,7 +2447,8 @@ function injectInlineSaveIcon(videoEl, meta) {
     btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const liveMeta = scrapeCardMetadata(videoEl) || meta;
+        const liveMeta = scrapeCardMetadata(videoEl);
+        if (!liveMeta || !liveMeta.videoId) return;
         sendSaveEvent(liveMeta);
         btn.textContent = '🌿';
     });

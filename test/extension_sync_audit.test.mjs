@@ -543,17 +543,17 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   // Observer drives: (a) menu mounting later, (b) staggered href + channel text, (c) hidden recycled href, (d) tooltip/badge refresh, (e) >500 overflow
   const obsCb = unblockH.getObserverCallback();
   assert.strictEqual(unblockH.getObserverOpts().characterData, true);
-  assert.deepStrictEqual(clone(unblockH.getObserverOpts().attributeFilter), ["href"]);
+  assert.deepStrictEqual(clone(unblockH.getObserverOpts().attributeFilter), ["href", "title"]);
   let dynTitle = "", dynChan = "GoodChan", dynMenu = null, dynVid = "partVid0001";
   const partCard = makeFakeEl("yt-lockup-view-model", {
     matches: (s) => s.includes("yt-lockup-view-model"),
     querySelector: (sel) => {
-      if (sel.includes("watch?v=")) return { getAttribute: () => `/watch?v=${dynVid}` };
+      if (sel.includes("watch?v=")) return dynVid ? { getAttribute: () => `/watch?v=${dynVid}` } : null;
       if (sel.includes("h3 a")) return { textContent: dynTitle, getAttribute: () => dynTitle };
       if (sel.includes("metadata-text")) return { textContent: dynChan, getAttribute: () => "" };
       if (sel.includes("ytd-menu-renderer")) return dynMenu;
-      if (sel === ".wg-inline-block") return dynMenu && dynMenu.children.find(c => c.className === "wg-inline-block") || null;
-      if (sel === ".wg-inline-save") return dynMenu && dynMenu.children.find(c => c.className === "wg-inline-save") || null;
+      if (sel === ".wg-inline-block") return dynMenu && dynMenu.children.find(c => c.className === "wg-inline-block" && c.isConnected) || null;
+      if (sel === ".wg-inline-save") return dynMenu && dynMenu.children.find(c => c.className === "wg-inline-save" && c.isConnected) || null;
       return null;
     }
   });
@@ -592,7 +592,45 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: makeFakeEl("span", { closest: (s) => s.includes("ytd-rich-shelf-renderer") ? lateShelf : null }) }, addedNodes: [] }]);
   assert.strictEqual(lateShelf.style.display, "none", "text-only characterData mutation hydrates & hides shelf");
 
-  // (e) >500 visible additions trigger full rescanVisiblePage()
+  // (e) ID-less recycled stage removes retained .wg-inline-save & ignores click; later href restores & saves NEW ID
+  const prevSaveBtn = dynMenu.children.find(c => c.className === "wg-inline-save" && c.isConnected);
+  const sentBeforeIdless = unblockH.sent.length;
+  dynVid = ""; dynTitle = "Idless Stage"; dynChan = "GoodChan";
+  prevSaveBtn.emit("click", { preventDefault() {}, stopPropagation() {} });
+  assert.strictEqual(unblockH.sent.length, sentBeforeIdless, "clicking save while ID-less must not save stale video");
+  obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: makeFakeEl("span", { closest: inPartCard }) }, addedNodes: [] }]);
+  assert.strictEqual(prevSaveBtn.isConnected, false, "retained .wg-inline-save must be removed on ID-less recycle");
+  dynVid = "freshNew005";
+  obsCb([{ type: "attributes", attributeName: "href", target: makeFakeEl("a", { closest: inPartCard }), addedNodes: [] }]);
+  const newSaveBtn = dynMenu.children.find(c => c.className === "wg-inline-save" && c.isConnected);
+  assert.ok(newSaveBtn, ".wg-inline-save must re-appear once new watch link arrives");
+  newSaveBtn.emit("click", { preventDefault() {}, stopPropagation() {} });
+  assert.strictEqual(unblockH.sent[unblockH.sent.length - 1].data.videoId, "freshNew005", "save click sends NEW video ID");
+
+  // (f) title attribute hydration on /results evaluates & hides card; .wg-inline-block title mutation is ignored
+  const resH = bootContent({ locationOverrides: { pathname: "/results", search: "?search_query=test" } });
+  let attrTitle = "";
+  const attrCard = makeFakeEl("ytd-video-renderer", {
+    matches: (s) => s.includes("ytd-video-renderer"),
+    querySelector: (sel) => {
+      if (sel.includes("watch?v=")) return { getAttribute: () => "/watch?v=attrVid0001" };
+      if (sel.includes("a[title]")) return { textContent: "", getAttribute: (k) => k === "title" ? attrTitle : null };
+      if (sel.includes("metadata-text")) return { textContent: "SomeChan", getAttribute: () => "" };
+      return null;
+    }
+  });
+  resH.eval("processVideos")([attrCard]);
+  assert.strictEqual(attrCard.style.display, undefined);
+  attrTitle = "SHOCKING ALL CAPS CLICKBAIT!!!";
+  const titleAnchor = makeFakeEl("a", { closest: (s) => s.includes("ytd-video-renderer") ? attrCard : null });
+  resH.getObserverCallback()([{ type: "attributes", attributeName: "title", target: titleAnchor, addedNodes: [] }]);
+  assert.strictEqual(attrCard.style.display, "none", "title attribute mutation evaluates & hides card on /results");
+  const selfBlkBtn = makeFakeEl("button", { closest: (s) => s.includes(".wg-inline-block") ? selfBlkBtn : attrCard });
+  attrCard.style.display = "";
+  resH.getObserverCallback()([{ type: "attributes", attributeName: "title", target: selfBlkBtn, addedNodes: [] }]);
+  assert.strictEqual(attrCard.style.display, "", "mutating .wg-inline-block title must be ignored");
+
+  // (g) >500 visible additions trigger full rescanVisiblePage()
   mountedCards = [partCard];
   dynVid = "recycled505";
   obsCb([{ type: "childList", target: makeFakeEl("div"), addedNodes: Array.from({ length: 505 }, () => makeFakeEl("div")) }]);
