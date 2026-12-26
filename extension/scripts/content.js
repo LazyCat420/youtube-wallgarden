@@ -128,9 +128,29 @@ function findCardMenuRenderer(cardEl) {
         || null;
 }
 
+const _cardHoverState = new WeakMap();
+
+function setInlineBtnVisibility(btn, visible) {
+    btn.style.opacity = visible ? '1' : '0';
+    btn.style.transform = visible ? 'scale(1)' : 'scale(0.7)';
+    btn.style.pointerEvents = visible ? 'auto' : 'none';
+}
+
 function attachCardHoverReveal(btn, cardEl) {
-    cardEl.addEventListener('mouseenter', () => { btn.style.opacity = '1'; btn.style.transform = 'scale(1)'; btn.style.pointerEvents = 'auto'; });
-    cardEl.addEventListener('mouseleave', () => { btn.style.opacity = '0'; btn.style.transform = 'scale(0.7)'; btn.style.pointerEvents = 'none'; });
+    let state = _cardHoverState.get(cardEl);
+    if (!state) {
+        state = { hovered: false };
+        _cardHoverState.set(cardEl, state);
+        const toggle = (vis) => {
+            state.hovered = vis;
+            if (cardEl.querySelectorAll) {
+                cardEl.querySelectorAll('.wg-inline-block, .wg-inline-save').forEach(b => setInlineBtnVisibility(b, vis));
+            }
+        };
+        cardEl.addEventListener('mouseenter', () => toggle(true));
+        cardEl.addEventListener('mouseleave', () => toggle(false));
+    }
+    if (state.hovered) setInlineBtnVisibility(btn, true);
 }
 
 // Cache of the dashboard's state, mirrored back to us over the reverse channel
@@ -1674,10 +1694,7 @@ function getActionContext(preferWatchPage = false) {
         if (wp) return wp;
     }
     const activeTarget = getActiveMenuTarget();
-    if (activeTarget) {
-        const meta = scrapeCardMetadata(activeTarget);
-        if (meta) return meta;
-    }
+    if (activeTarget) return scrapeCardMetadata(activeTarget) || null;
     return watchPageContext();
 }
 

@@ -450,6 +450,17 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(wl.sent[0].data.action, "WATCHLIST_REMOVE");
   assert.strictEqual(wl.sent[0].data.videoId, "wlVideo0001");
 
+  // ID-less sidebar card menu on /watch must not fall back to the currently playing watch video
+  const idlessCard = makeFakeEl("yt-lockup-view-model", { querySelector: () => null });
+  const idlessBtn = makeFakeEl("button", { closest: (s) => s.includes("More actions") ? idlessBtn : (s.includes("yt-lockup-view-model") ? idlessCard : null) });
+  const sentBeforeIdlessMenu = h.sent.length;
+  fireDocClick(idlessBtn);
+  menuItem.textContent = "Save to Watch later";
+  fireDocClick(innerSpan);
+  menuItem.textContent = "Remove from Watch later";
+  fireDocClick(innerSpan);
+  assert.strictEqual(h.sent.length, sentBeforeIdlessMenu, "ID-less sidebar card menu must not sync watch-page videoId");
+
   // blockChannelAndHide syncs BLOCK_CHANNEL without substituting watch-page videoId
   h.eval("blockChannelAndHide")("DirectChan", null);
   const blockEvt = h.sent[h.sent.length - 1].data;
@@ -592,9 +603,10 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: makeFakeEl("span", { closest: (s) => s.includes("ytd-rich-shelf-renderer") ? lateShelf : null }) }, addedNodes: [] }]);
   assert.strictEqual(lateShelf.style.display, "none", "text-only characterData mutation hydrates & hides shelf");
 
-  // (e) ID-less recycled stage removes retained .wg-inline-save & ignores click; later href restores & saves NEW ID
+  // (e) ID-less recycled stage removes retained .wg-inline-save & ignores click; hover listeners do not leak and replacement stays visible while hovered
   const prevSaveBtn = dynMenu.children.find(c => c.className === "wg-inline-save" && c.isConnected);
   const sentBeforeIdless = unblockH.sent.length;
+  partCard.emit("mouseenter");
   dynVid = ""; dynTitle = "Idless Stage"; dynChan = "GoodChan";
   prevSaveBtn.emit("click", { preventDefault() {}, stopPropagation() {} });
   assert.strictEqual(unblockH.sent.length, sentBeforeIdless, "clicking save while ID-less must not save stale video");
@@ -604,6 +616,9 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   obsCb([{ type: "attributes", attributeName: "href", target: makeFakeEl("a", { closest: inPartCard }), addedNodes: [] }]);
   const newSaveBtn = dynMenu.children.find(c => c.className === "wg-inline-save" && c.isConnected);
   assert.ok(newSaveBtn, ".wg-inline-save must re-appear once new watch link arrives");
+  assert.strictEqual(partCard.getListeners("mouseenter").length, 1, "hover listeners must not grow on button recreation");
+  assert.strictEqual(partCard.getListeners("mouseleave").length, 1);
+  assert.strictEqual(newSaveBtn.style.opacity, "1", "replacement save button stays visible while card is hovered");
   newSaveBtn.emit("click", { preventDefault() {}, stopPropagation() {} });
   assert.strictEqual(unblockH.sent[unblockH.sent.length - 1].data.videoId, "freshNew005", "save click sends NEW video ID");
 
