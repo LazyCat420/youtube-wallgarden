@@ -264,18 +264,30 @@ def test_record_candidates_deduplicates_batch_keeping_latest():
     assert by_vid["v1"]["t"] == 200
 
 
-def test_get_collection_creates_indexes_once_and_handles_errors():
+def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
     import feed_candidates as fc
+    from pymongo.errors import DuplicateKeyError
 
     class _FakeCol:
-        def __init__(self, fail_unique=False):
-            self.fail_unique = fail_unique
+        def __init__(self, fail_mode=None):
+            self.fail_mode = fail_mode
             self.indexes = []
+            self.create_calls = 0
+            self.ops = []
 
         def create_index(self, keys, **kwargs):
-            if self.fail_unique and kwargs.get("unique"):
-                raise RuntimeError("legacy duplicate key")
+            self.create_calls += 1
+            if self.fail_mode == "dup_unique" and kwargs.get("unique"):
+                raise DuplicateKeyError("legacy duplicate key")
+            if self.fail_mode == "transient":
+                raise RuntimeError("transient network timeout")
             self.indexes.append((keys, kwargs))
+
+        def find(self, flt):
+            return []
+
+        def bulk_write(self, ops, ordered=False):
+            self.ops.extend(ops)
 
     class _FakeClient:
         def __init__(self, col):
@@ -285,27 +297,61 @@ def test_get_collection_creates_indexes_once_and_handles_errors():
             return {fc.COLLECTION: self._col}
 
     orig_client = fc._client
-    orig_ensured = fc._indexes_ensured
+    orig_ensured = set(fc._ensured_indexes)
+    orig_retry = dict(fc._index_retry_after)
     try:
+        # Read-only load_candidates must issue 0 create_index calls.
         col = _FakeCol()
         fc._client = _FakeClient(col)
-        fc._indexes_ensured = False
-        assert fc._get_collection() is col
-        assert fc._get_collection() is col
+        fc._ensured_indexes.clear()
+        fc._index_retry_after.clear()
+        assert fc.load_candidates(7, now_ms=NOW) == []
+        assert col.create_calls == 0
+
+        # Write path record_candidates creates both indexes once.
+        fc.record_candidates([{"video_id": "v1", "t": NOW}])
+        fc.record_candidates([{"video_id": "v2", "t": NOW}])
         assert col.indexes == [
             ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
             ([("t", -1)], {}),
         ]
+        assert col.create_calls == 2
 
-        # Unique index error is logged and swallowed while [("t", -1)] still gets created.
-        partial_col = _FakeCol(fail_unique=True)
-        fc._client = _FakeClient(partial_col)
-        fc._indexes_ensured = False
-        assert fc._get_collection() is partial_col
-        assert partial_col.indexes == [([("t", -1)], {})]
+        # Permanent DuplicateKeyError skips unique index permanently while creating t_desc.
+        dup_col = _FakeCol(fail_mode="dup_unique")
+        fc._client = _FakeClient(dup_col)
+        fc._ensured_indexes.clear()
+        fc._index_retry_after.clear()
+        fc.record_candidates([{"video_id": "v1", "t": NOW}])
+        fc.record_candidates([{"video_id": "v2", "t": NOW}])
+        assert dup_col.indexes == [([("t", -1)], {})]
+        assert dup_col.create_calls == 2
+
+        # Transient error backs off, then retries and succeeds after backoff expires.
+        tr_col = _FakeCol(fail_mode="transient")
+        fc._client = _FakeClient(tr_col)
+        fc._ensured_indexes.clear()
+        fc._index_retry_after.clear()
+        fc._ensure_indexes(tr_col)
+        assert tr_col.indexes == []
+        assert tr_col.create_calls == 2
+        # Still inside backoff window -> no retry yet.
+        fc._ensure_indexes(tr_col)
+        assert tr_col.create_calls == 2
+        # Expire backoff and recover -> both indexes created.
+        fc._index_retry_after.clear()
+        tr_col.fail_mode = None
+        fc._ensure_indexes(tr_col)
+        assert tr_col.indexes == [
+            ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
+            ([("t", -1)], {}),
+        ]
     finally:
         fc._client = orig_client
-        fc._indexes_ensured = orig_ensured
+        fc._ensured_indexes.clear()
+        fc._ensured_indexes.update(orig_ensured)
+        fc._index_retry_after.clear()
+        fc._index_retry_after.update(orig_retry)
 
 
 if __name__ == "__main__":

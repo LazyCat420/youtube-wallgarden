@@ -37,21 +37,29 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
+from signal_merge import _finite_float
+
 DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 COLLECTION = "feed_candidates"
 MAX_ROWS_PER_REQUEST = 500
 MAX_TICKERS = 8
 _BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
+_INDEX_RETRY_BACKOFF_S = 30.0
+_INDEX_SPECS = (
+    ("video_topic_form_unique", [("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
+    ("t_desc", [("t", -1)], {}),
+)
 
 _client = None
 _client_lock = threading.Lock()
-_indexes_ensured = False
+_ensured_indexes: set[str] = set()
+_index_retry_after: dict[str, float] = {}
 
 
 def _get_collection():
-    """Lazy Mongo handle: importing this module must not need a network."""
-    global _client, _indexes_ensured
+    """Lazy read-only Mongo handle: importing or reading must not create indexes."""
+    global _client
     with _client_lock:
         if _client is None:
             from pymongo import MongoClient
@@ -60,21 +68,33 @@ def _get_collection():
             if not uri:
                 raise RuntimeError("MONGO_URI is required to persist feed candidates")
             _client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-        col = _client[DB_NAME][COLLECTION]
-        if not _indexes_ensured:
-            _indexes_ensured = True
-            index_specs = (
-                ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
-                ([("t", -1)], {}),
-            )
-            for keys, kwargs in index_specs:
-                try:
-                    col.create_index(keys, **kwargs)
-                except Exception as exc:
+        return _client[DB_NAME][COLLECTION]
+
+
+def _ensure_indexes(col) -> None:
+    """Create feed_candidates indexes once on the write path, retrying transient failures."""
+    from pymongo.errors import DuplicateKeyError
+
+    with _client_lock:
+        now = time.monotonic()
+        for name, keys, kwargs in _INDEX_SPECS:
+            if name in _ensured_indexes or now < _index_retry_after.get(name, 0.0):
+                continue
+            try:
+                col.create_index(keys, **kwargs)
+                _ensured_indexes.add(name)
+                _index_retry_after.pop(name, None)
+            except Exception as exc:
+                if isinstance(exc, DuplicateKeyError) or getattr(exc, "code", None) == 11000:
+                    _ensured_indexes.add(name)
                     logging.getLogger(__name__).warning(
-                        "feed_candidates index %s creation skipped: %s", keys, exc
+                        "feed_candidates index %s creation skipped (duplicates): %s", keys, exc
                     )
-        return col
+                else:
+                    _index_retry_after[name] = now + _INDEX_RETRY_BACKOFF_S
+                    logging.getLogger(__name__).warning(
+                        "feed_candidates index %s creation failed (will retry): %s", keys, exc
+                    )
 
 
 def _as_int(value, default: int = 0) -> int:
@@ -87,17 +107,6 @@ def _as_int(value, default: int = 0) -> int:
     if parsed < _BSON_INT64_MIN or parsed > _BSON_INT64_MAX:
         return default
     return parsed
-
-
-def _finite_float(value) -> float | None:
-    """Parse `value` as a finite float; None for bools, non-numbers and inf/nan."""
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
 
 
 def _as_unit_float(value, default: float = 0.0) -> float:
@@ -229,7 +238,9 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
         for k, clean_row in by_key.items()
     ]
     if ops:
-        _get_collection().bulk_write(ops, ordered=False)
+        col = _get_collection()
+        _ensure_indexes(col)
+        col.bulk_write(ops, ordered=False)
     return {"received": len(rows), "stored": len(ops), "dropped": dropped}
 
 

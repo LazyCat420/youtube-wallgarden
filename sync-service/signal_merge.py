@@ -9,15 +9,31 @@ with small helpers to stay low-complexity and omit absent keys on legacy rows.
 
 import math
 
+_BSON_INT64_MAX = 2**63 - 1
+
 
 def _as_epoch_ms(value):
-    """Coerce a stored/pushed epoch to a non-negative int; garbage reads as 0."""
+    """Coerce a stored/pushed epoch to a non-negative int64; garbage or overflow reads as 0."""
     if isinstance(value, bool):
         return 0
     try:
-        return max(0, int(value or 0))
+        parsed = int(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+    if parsed < 0 or parsed > _BSON_INT64_MAX:
+        return 0
+    return parsed
+
+
+def _finite_float(value):
+    """Parse `value` as a finite float; None for bools, non-numbers, overflow, and inf/nan."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _is_finite_number(value):

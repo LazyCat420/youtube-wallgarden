@@ -1,7 +1,10 @@
 """Regression tests for sync-service CAS, BSON sanitization, brain_graph, and signal_merge."""
 
+import json
 import os
 import time
+
+import bson
 
 os.environ.setdefault("MONGO_URI", "mongodb://localhost:27017/?serverSelectionTimeoutMS=1")
 
@@ -12,8 +15,8 @@ from brain_graph import (
     extract_music_likes_feed,
     ground_topics_algorithmically,
 )
-from main import _merge_channel_profiles
-from signal_merge import _merge_max_dict
+from main import _merge_channel_profiles, _merge_fields, _syncable_fields
+from signal_merge import _as_epoch_ms, _merge_max_dict
 
 
 def test_mutate_state_doc_cas_insert_legacy_and_retry():
@@ -286,6 +289,95 @@ def test_merge_max_dict_sanitizes_base_and_clamps_negatives():
         {"neg": -2, "ok": 1, "inc_neg": -4, "inc_inf": float("inf"), "inc_ok": 7},
     )
     assert out == {"neg": 0, "ok": 3, "inc_neg": 0, "inc_ok": 7}
+
+
+def test_epoch_ms_rejects_int64_overflow_and_bson_encodes():
+    assert _as_epoch_ms(1e20) == 0
+    assert _as_epoch_ms(1e21) == 0
+    assert _as_epoch_ms("9223372036854775808") == 0
+    assert _as_epoch_ms(-10) == 0
+    assert _as_epoch_ms(2**63 - 1) == 2**63 - 1
+
+    merged = _merge_fields(
+        {},
+        {
+            "watched": {"v1": 1e20, "v2": "9223372036854775808", "v3": 500},
+            "resetAt": "9223372036854775808",
+            "topicSignals": {
+                "jazz": {"t": 1e21, "c": {"cA": {"imp": 2}}, "f": {}},
+            },
+        },
+    )
+    assert merged["watched"] == {"v1": 0, "v2": 0, "v3": 500}
+    assert merged["resetAt"] == 0
+    assert merged["topicSignals"]["jazz"]["t"] == 0
+    assert bson.encode(merged)
+
+
+def test_legacy_stored_doc_sanitized_for_bson_and_strict_json():
+    legacy = {
+        "ratings": {
+            "v1": {"r": 5, "t": 100, "bad_nan": float("nan"), "bad_inf": float("inf")},
+            "bad\x00key": {"r": 5, "t": 200},
+        },
+        "watched": {"v1": 100},
+    }
+    merged = _merge_fields(legacy, {"watched": {"v2": 200}})
+    assert "bad\x00key" not in merged["ratings"]
+    assert "bad_nan" not in merged["ratings"]["v1"]
+    assert "bad_inf" not in merged["ratings"]["v1"]
+    assert bson.encode(merged)
+    assert json.dumps(merged, allow_nan=False)
+
+    synced = _syncable_fields(legacy)
+    assert "bad\x00key" not in synced["ratings"]
+    assert "bad_nan" not in synced["ratings"]["v1"]
+    assert json.dumps(synced, allow_nan=False)
+
+
+def test_extract_music_likes_feed_reclassification_both_directions():
+    # v_to_music: non-music -> music via mined jazz topic at t=300
+    # v_to_non_music: artist-dash-title music -> non-music via mined cooking topic at t=400
+    doc = {
+        "ratings": {
+            "v_to_music": {"r": 5, "t": 100, "v": {"title": "Untitled", "channelName": "Uploader"}},
+            "v_to_non_music": {
+                "r": 5,
+                "t": 100,
+                "v": {"title": "Chef - Special", "channelName": "Chef", "duration": 200},
+            },
+        },
+        "mined": {
+            "v_to_music": {"t": 300, "topics": ["ambient jazz"]},
+            "v_to_non_music": {"t": 400, "topics": ["cooking recipe"]},
+        },
+    }
+    # Full sync (since=0) stays music-only: emits v_to_music, not v_to_non_music.
+    full = extract_music_likes_feed(doc, since=0, include_unliked=True)
+    assert [it["videoId"] for it in full["items"]] == ["v_to_music"]
+    assert full["cursor"] == 400
+
+    # Incremental sync (since=200) emits both: v_to_music (isMusic=True) AND v_to_non_music (isMusic=False)
+    # so the music player deletes its stale mirror row for v_to_non_music.
+    inc = extract_music_likes_feed(doc, since=200, include_unliked=True)
+    by_id = {it["videoId"]: it for it in inc["items"]}
+    assert set(by_id) == {"v_to_music", "v_to_non_music"}
+    assert by_id["v_to_music"]["isMusic"] is True
+    assert by_id["v_to_non_music"]["isMusic"] is False
+
+    # With include_unliked=False, reclassified-out item is suppressed.
+    inc_no_unliked = extract_music_likes_feed(doc, since=200, include_unliked=False)
+    assert [it["videoId"] for it in inc_no_unliked["items"]] == ["v_to_music"]
+
+
+def test_extract_discriminating_facets_excludes_burned_from_extra_positive():
+    res = extract_discriminating_facets(
+        "vegan bbq",
+        extra_positive_phrases=["texas bbq", "Vegan BBQ"],
+        now_ms=1700000000000,
+    )
+    assert res["protectedAnchors"] == ["bbq"]
+    assert "vegan" in res["rejectedFacets"]
 
 
 if __name__ == "__main__":

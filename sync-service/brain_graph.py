@@ -17,7 +17,7 @@ import re
 import time
 from collections import defaultdict
 
-from signal_merge import _merge_topic_signals
+from signal_merge import _finite_float, _merge_topic_signals
 
 LIKE_HALF_LIFE_MS = 30 * 86400 * 1000
 
@@ -281,7 +281,7 @@ def collect_positive_corpus(
         extra_positive_phrases = []
     for p in extra_positive_phrases:
         norm_p = normalize_phrase(p)
-        if norm_p:
+        if norm_p and (not excluded_norm or norm_p != excluded_norm):
             topic_weights[norm_p] = max(topic_weights[norm_p], 1.0)
             pos_tokens.update(tokenize_topic(norm_p))
 
@@ -559,11 +559,10 @@ def _collect_result_row_metrics(
     if result_row.get("channel"):
         channels.add(str(result_row["channel"]).strip().lower())
     views = result_row.get("views")
-    if not isinstance(views, bool):
-        if isinstance(views, int) and views.bit_length() <= 1023:
-            views_list.append(float(views))
-        elif isinstance(views, float) and math.isfinite(views):
-            views_list.append(views)
+    if isinstance(views, (int, float)):
+        finite_views = _finite_float(views)
+        if finite_views is not None:
+            views_list.append(finite_views)
     year = result_row.get("year")
     if isinstance(year, int) and not isinstance(year, bool):
         years_list.append(year)
@@ -890,7 +889,15 @@ def extract_music_likes_feed(doc: dict, since: int = 0, include_unliked: bool = 
         if changed_at <= since_ms:
             continue
         item = classify_music_video(vid, rec, mined_entry)
-        if (item["isMusic"] and item["rating"] > 0) or (include_unliked and item["rating"] <= 0):
+        reclassified_out = (
+            include_unliked
+            and since_ms > 0
+            and mined_t > since_ms
+            and item["rating"] > 0
+            and not item["isMusic"]
+            and classify_music_video(vid, rec, None)["isMusic"]
+        )
+        if (item["isMusic"] and item["rating"] > 0) or (include_unliked and item["rating"] <= 0) or reclassified_out:
             items.append(item)
 
     items.sort(key=lambda it: it["ratedAt"])

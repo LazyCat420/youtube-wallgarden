@@ -160,6 +160,8 @@ def _sanitize_bson_value(value):
     if isinstance(value, dict):
         cleaned = {}
         for k, v in value.items():
+            if not isinstance(k, str) or "\x00" in k:
+                continue
             sv = _sanitize_bson_value(v)
             if sv is not _DROP_VALUE:
                 cleaned[k] = sv
@@ -313,8 +315,8 @@ def _merge_fields(existing, incoming):
     `resetAt`, or only stale signals. Every other field (ratings, mined, queue,
     avoided, rejectedFacets, watched, ...) merges as before: a reset keeps likes.
     """
-    existing = existing if isinstance(existing, dict) else {}
-    incoming = incoming if isinstance(incoming, dict) else {}
+    existing = _sanitize_fields(existing) if isinstance(existing, dict) else {}
+    incoming = _sanitize_fields(incoming) if isinstance(incoming, dict) else {}
     merged = {}
     if "resetAt" in incoming or "resetAt" in existing:
         merged["resetAt"] = _merge_reset_at(existing.get("resetAt"), incoming.get("resetAt"))
@@ -384,8 +386,9 @@ def _should_notify_music_player(existing: dict, merged: dict) -> bool:
 
 
 def _syncable_fields(doc):
-    """Return only the syncable fields present in a stored document."""
-    return {field: doc[field] for field in SYNC_FIELDS if field in doc}
+    """Return only the sanitized syncable fields present in a stored document."""
+    raw = {field: doc[field] for field in SYNC_FIELDS if field in doc}
+    return _sanitize_fields(raw)
 
 
 @app.get("/health")
