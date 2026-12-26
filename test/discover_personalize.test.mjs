@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { makeEl, makeFragment } from "./_discover_dom.mjs";
 
 const root = new URL("../", import.meta.url);
 const read = (p) => fs.readFileSync(new URL(p, root), "utf8");
@@ -13,65 +14,6 @@ function makeStorage(seed = {}) {
         removeItem: (k) => { map.delete(k); },
         _map: map
     };
-}
-
-function makeEl(tag, id = "") {
-    const attrs = new Map();
-    const el = {
-        tagName: tag.toUpperCase(),
-        id,
-        className: "",
-        textContent: "",
-        value: "",
-        hidden: false,
-        disabled: false,
-        children: [],
-        get firstChild() { return this.children[0] || null; },
-        setAttribute(k, v) { attrs.set(k, String(v)); },
-        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-        removeAttribute(k) { attrs.delete(k); },
-        appendChild(child) {
-            if (!child) return child;
-            if (child._isFrag) {
-                child.children.forEach((c) => { c.parentElement = this; this.children.push(c); });
-                child.children = [];
-                return child;
-            }
-            child.parentElement = this;
-            this.children.push(child);
-            return child;
-        },
-        insertBefore(child, ref) {
-            const idx = this.children.indexOf(ref);
-            if (idx === -1) return this.appendChild(child);
-            if (child._isFrag) {
-                const items = child.children.splice(0);
-                items.forEach((c) => { c.parentElement = this; });
-                this.children.splice(idx, 0, ...items);
-                return child;
-            }
-            child.parentElement = this;
-            this.children.splice(idx, 0, child);
-            return child;
-        },
-        removeChild(child) {
-            const idx = this.children.indexOf(child);
-            if (idx !== -1) this.children.splice(idx, 1);
-            return child;
-        },
-        addEventListener(type, fn) {
-            if (!el._listeners) el._listeners = [];
-            el._listeners.push({ type, fn });
-        },
-        removeEventListener(type, fn) {
-            if (!el._listeners) return;
-            el._listeners = el._listeners.filter((l) => l.type !== type || l.fn !== fn);
-        },
-        dispatch(type, event) {
-            (el._listeners || []).filter((l) => l.type === type).forEach((l) => l.fn(event));
-        }
-    };
-    return el;
 }
 
 function bootDiscoverEnv({ profile = "default", signals = null, fetchHandler = null } = {}) {
@@ -99,7 +41,7 @@ function bootDiscoverEnv({ profile = "default", signals = null, fetchHandler = n
         document: {
             getElementById: (id) => ids.get(id) || null,
             createElement: (tag) => makeEl(tag),
-            createDocumentFragment: () => ({ _isFrag: true, children: [], appendChild(c) { this.children.push(c); return c; } })
+            createDocumentFragment: () => makeFragment()
         },
         getProfileKey: (k) => `wallgarden_${activeProfile}_${k}`,
         wgGetDiscoverySignals: () => signals,
@@ -367,7 +309,10 @@ console.log("Running Discover Personalization & Feedback Tests...");
     const P = ctx.WGDiscoverPersonalize;
     const cats = ctx.WGTaxonomy.categories();
 
-    // Non-finite weights must not poison category scores with NaN
+    // Non-finite weights must not poison or influence ranking vs a valid-only control
+    const control = P.rankCategoriesForProfile(cats, {
+        topics: [{ phrase: "espresso dialing", weight: 6 }]
+    });
     const grouped = P.rankCategoriesForProfile(cats, {
         topics: [
             { phrase: "rust ownership", weight: NaN },
@@ -376,8 +321,19 @@ console.log("Running Discover Personalization & Feedback Tests...");
             { phrase: "espresso dialing", weight: 6 }
         ]
     });
+    const shape = (list) => list.map((e) => ({
+        id: e.category.id,
+        score: e.score,
+        matchedTerms: Array.from(e.matchedTerms)
+    }));
     assert.ok(grouped.pickedForYou.every((e) => Number.isFinite(e.score)), "scores remain finite");
-    assert.ok(grouped.pickedForYou.length >= 1, "valid weighted topic still ranks");
+    assert.deepEqual(shape(grouped.pickedForYou), shape(control.pickedForYou),
+        "non-finite weighted topics must not alter ranking or scores");
+    const allMatchedTerms = grouped.pickedForYou.flatMap((e) => Array.from(e.matchedTerms));
+    for (const invalidTerm of ["rust", "ownership", "sourdough", "starter", "quantum", "mechanics"]) {
+        assert.equal(allMatchedTerms.includes(invalidTerm), false,
+            `invalid-weight term ${invalidTerm} must not appear in matchedTerms`);
+    }
 
     // Prototype property names are not treated as stop words
     const toks = P.tokenize("constructor toString valueOf prototype");

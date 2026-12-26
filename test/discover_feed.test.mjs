@@ -1,79 +1,22 @@
 import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
+import { makeEl, makeFragment } from "./_discover_dom.mjs";
 
 console.log("Running Discover Feed Tests...");
 
 const src = fs.readFileSync(new URL("../app/discoverFeed.js", import.meta.url), "utf8");
 const eraSrc = fs.readFileSync(new URL("../app/eraWindow.js", import.meta.url), "utf8");
 
-function makeEl(tag) {
-    const attrs = Object.create(null);
-    const listeners = [];
-    const live = (type) => listeners.filter((l) => l.type === type && !(l.signal && l.signal.aborted));
-    const el = {
-        tagName: tag,
-        children: [],
-        className: "",
-        textContent: "",
-        value: "",
-        hidden: false,
-        type: "",
-        style: {},
-        classList: {
-            add() {},
-            remove() {},
-            toggle() {},
-            contains() { return false; }
-        },
-        appendChild(child) {
-            if (child && child.tagName === "#fragment") {
-                child.children.forEach((c) => el.children.push(c));
-                child.children = [];
-                return child;
-            }
-            el.children.push(child);
-            return child;
-        },
-        insertBefore(child) {
-            if (child && child.tagName === "#fragment") {
-                const items = child.children.splice(0);
-                el.children.unshift(...items);
-                return child;
-            }
-            el.children.unshift(child);
-            return child;
-        },
-        removeChild(child) {
-            const i = el.children.indexOf(child);
-            if (i >= 0) el.children.splice(i, 1);
-            return child;
-        },
-        setAttribute(k, v) { attrs[k] = String(v); },
-        getAttribute(k) { return k in attrs ? attrs[k] : null; },
-        removeAttribute(k) { delete attrs[k]; },
-        addEventListener(type, fn, opts) {
-            listeners.push({ type, fn, signal: opts && opts.signal ? opts.signal : null });
-        },
-        removeEventListener(type, fn) {
-            const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
-            if (i >= 0) listeners.splice(i, 1);
-        },
-        listenerCount: (type) => live(type).length,
-        dispatch(type, event) { live(type).forEach((l) => l.fn(event)); },
-        get firstChild() { return el.children[0] || null; }
-    };
-    return el;
-}
-
 const ids = new Map();
 for (const id of [
     "discover-feed-container", "discover-cat-rail", "discover-detail-bar",
     "discover-sub-chips", "discover-topic-input", "discover-topic-add",
     "discover-custom-chips", "discover-grid", "discover-topic-status",
-    "discover-load-more", "discover-search-input"
+    "discover-load-more", "discover-search-input",
+    "discover-era-after", "discover-era-before", "discover-era-status"
 ]) {
-    ids.set(id, makeEl("div"));
+    ids.set(id, makeEl("div", id));
 }
 
 const fetchCalls = [];
@@ -89,7 +32,7 @@ const store = new Map();
 const documentStub = {
     getElementById: (id) => ids.get(id) || null,
     createElement: (tag) => makeEl(tag),
-    createDocumentFragment: () => makeEl("#fragment"),
+    createDocumentFragment: () => makeFragment(),
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener() {}
@@ -637,17 +580,25 @@ assert.deepEqual(
     WG.resetState();
 }
 
-/* --- onProfileSwitch clears grid, load-more, search input, status, range, and invalid sub --- */
+/* --- onProfileSwitch clears grid, load-more, search/era UI controls, status, range, and invalid sub --- */
 {
     WG.resetState();
     fetchImpl = defaultFetch;
     await WG.loadCategory("music-videos", "nonexistent-sub");
+    const callsBefore = fetchCalls.length;
     ids.get("discover-search-input").value = "old query";
+    ids.get("discover-era-after").value = "2010";
+    ids.get("discover-era-before").value = "2015";
+    ids.get("discover-era-status").textContent = "2010 — 2015";
     ids.get("discover-topic-status").textContent = "old status";
     WG.onProfileSwitch();
+    assert.equal(fetchCalls.length, callsBefore, "onProfileSwitch does not trigger a fetch");
     assert.equal(ids.get("discover-grid").children.length, 0, "grid cleared on profile switch");
     assert.equal(ids.get("discover-load-more").hidden, true, "load-more hidden on profile switch");
     assert.equal(ids.get("discover-search-input").value, "", "search input cleared on profile switch");
+    assert.equal(ids.get("discover-era-after").value, "", "era after input cleared on profile switch");
+    assert.equal(ids.get("discover-era-before").value, "", "era before input cleared on profile switch");
+    assert.equal(ids.get("discover-era-status").textContent, "", "era status cleared on profile switch");
     assert.equal(ids.get("discover-topic-status").textContent, "", "status cleared on profile switch");
     assert.equal(WG.currentSub(), null, "invalid sub cleared on profile switch");
 }

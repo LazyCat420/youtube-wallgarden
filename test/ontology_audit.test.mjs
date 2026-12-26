@@ -21,6 +21,7 @@ const graphProcessWatch = get("graphProcessWatch");
 const graphPropagateNegative = get("graphPropagateNegative");
 const graphBuildChannelSimilarity = get("graphBuildChannelSimilarity");
 const graphSmartPrune = get("graphSmartPrune");
+const graphMigrateNodeIds = get("graphMigrateNodeIds");
 const graphScoreVideo = get("graphScoreVideo");
 const graphGetRelatedForDiscovery = get("graphGetRelatedForDiscovery");
 const makeNodeId = get("makeNodeId");
@@ -235,6 +236,58 @@ assert.deepStrictEqual(
     assert.strictEqual(g2.edges["edge_node_zeta__node_alpha"], undefined);
     assert.strictEqual(g2.edges["edge_node_alpha__node_zeta"].weight, 2);
     assert.strictEqual(g2.edges["edge_node_alpha__node_zeta"].source, "node_alpha");
+
+    // Merging opposite-sign legacy reverse edges recomputes rating type from combined weight
+    const g3 = blankGraph();
+    const nAlpha = graphUpsertNode(g3, "alpha", "Topic", 3);
+    const nZeta = graphUpsertNode(g3, "zeta", "Topic", 3);
+    g3.edges["edge_node_alpha__node_zeta"] = {
+        id: "edge_node_alpha__node_zeta", source: nAlpha, target: nZeta,
+        type: "CO_DISLIKED", weight: -1, createdAt: Date.now(), lastUpdated: Date.now()
+    };
+    g3.edges["edge_node_zeta__node_alpha"] = {
+        id: "edge_node_zeta__node_alpha", source: nZeta, target: nAlpha,
+        type: "CO_LIKED", weight: 3, createdAt: Date.now(), lastUpdated: Date.now()
+    };
+    graphSmartPrune(g3);
+    const merged = g3.edges["edge_node_alpha__node_zeta"];
+    assert.strictEqual(merged.weight, 2);
+    assert.strictEqual(merged.type, "CO_LIKED", "net-positive merged legacy reverse edge becomes CO_LIKED");
+    assert.deepStrictEqual(Array.from(graphGetRelatedForDiscovery(g3, ["alpha"])), ["zeta"]);
+}
+
+// 8b. graphMigrateNodeIds rekeys legacy punctuated/non-Latin nodes, merges collisions, preserves channels
+{
+    const g = blankGraph();
+    g.nodes["node_c"] = { id: "node_c", label: "c++", type: "Topic", weight: 3, hitCount: 2, createdAt: 10, lastSeen: 20 };
+    g.nodes["node_legacy_cpp"] = { id: "node_legacy_cpp", label: "C++", type: "Topic", weight: 2, hitCount: 1, createdAt: 5, lastSeen: 30 };
+    g.nodes["node_"] = { id: "node_", label: "日本語", type: "Topic", weight: 4, hitCount: 1, createdAt: 12, lastSeen: 15 };
+    g.nodes["node_uc123"] = { id: "node_uc123", label: "garden lab", type: "Channel", weight: 5, hitCount: 2, createdAt: 1, lastSeen: 10 };
+    g.edges["edge_node_c__node_"] = {
+        id: "edge_node_c__node_", source: "node_c", target: "node_",
+        type: "CO_LIKED", weight: 2, createdAt: 10, lastUpdated: 20
+    };
+    g.edges["edge_node_legacy_cpp__node_"] = {
+        id: "edge_node_legacy_cpp__node_", source: "node_legacy_cpp", target: "node_",
+        type: "CO_LIKED", weight: 1, createdAt: 10, lastUpdated: 25
+    };
+    g.clusters = { cl1: ["node_c", "node_legacy_cpp", "node_"] };
+
+    assert.strictEqual(graphMigrateNodeIds(g), true);
+    const cppId = makeNodeId("c++");
+    const jpId = makeNodeId("日本語");
+    assert.ok(g.nodes[cppId], "legacy c++ rekeyed to canonical v3 ID");
+    assert.strictEqual(g.nodes[cppId].weight, 5, "colliding c++ nodes merge weight");
+    assert.strictEqual(g.nodes[cppId].hitCount, 3, "colliding c++ nodes merge hitCount");
+    assert.strictEqual(g.nodes[cppId].createdAt, 5);
+    assert.strictEqual(g.nodes[cppId].lastSeen, 30);
+    assert.ok(g.nodes[jpId], "legacy non-Latin node rekeyed to Unicode ID");
+    assert.ok(g.nodes["node_uc123"], "existing canonical Channel ID preserved");
+    assert.strictEqual(g.nodes["node_"], undefined);
+    const edgeId = makeEdgeId(cppId, jpId);
+    assert.strictEqual(g.edges[edgeId].weight, 3, "incident edges remapped and merged");
+    assert.deepStrictEqual(Array.from(g.clusters.cl1), [cppId, jpId]);
+    assert.strictEqual(graphMigrateNodeIds(g), false, "migration is idempotent");
 }
 
 // 9. graphRevertRating reverses likes and dislikes without negative propagation

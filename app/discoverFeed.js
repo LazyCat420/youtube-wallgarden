@@ -1782,8 +1782,11 @@
         clearSkeletons(grid);
         clearNode(grid);
         updateLoadMoreButton(false);
-        var searchInput = elById("discover-search-input");
-        if (searchInput) searchInput.value = "";
+        ["discover-search-input", "discover-era-after", "discover-era-before"].forEach(function (id) {
+            var input = elById(id);
+            if (input) input.value = "";
+        });
+        setText(elById("discover-era-status"), "");
         setStatus("");
         renderChrome();
     }
@@ -1819,19 +1822,16 @@
     }
 
     /* Category rail, sub chips, detail bar and custom-topic chips. */
-    function renderChrome() {
+    function renderChrome(count) {
         renderCategoryRail();
-        renderDetailBar();
+        renderDetailBar(count);
         renderSubChips();
         renderCustomChips();
     }
 
     function refreshChrome(statusMessage) {
-        renderCategoryRail();
         var grid = elById("discover-grid");
-        renderDetailBar(grid ? countGridCards(grid) : undefined);
-        renderSubChips();
-        renderCustomChips();
+        renderChrome(grid ? countGridCards(grid) : undefined);
         if (typeof statusMessage === "string") setStatus(statusMessage);
     }
 

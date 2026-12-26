@@ -390,10 +390,13 @@ console.log("Running Core Audit Tests...\n");
   assert.strictEqual(get("findCachedVideo")("missingVid"), null);
 
   let pullCalls = 0;
-  ctx.pullRemoteState = () => { pullCalls++; };
+  ctx.pullRemoteState = async () => {
+    pullCalls++;
+    state.playlists.pl_remote_123 = { id: "pl_remote_123", name: "Remote PL", createdAt: 1, videos: [] };
+  };
   state.playlists = {};
   state.queue = [];
-  get("handleExtensionSyncEvent")({
+  await get("EXTENSION_SYNC_HANDLERS").WALLGARDEN_SAVE({
     action: "WALLGARDEN_SAVE",
     videoId: "vidPL1",
     title: "Saved To Remote Playlist",
@@ -404,7 +407,179 @@ console.log("Running Core Audit Tests...\n");
     "unknown playlistId must NOT fall back to Watchlist");
   assert.strictEqual(pullCalls, 1,
     "unknown playlistId must trigger pullRemoteState()");
-  console.log("✅ (k) findCachedVideo direct-object safety & WALLGARDEN_SAVE unknown-playlist sync");
+  assert.ok(state.playlists.pl_remote_123.videos.some(v => v.id === "vidPL1"),
+    "after pullRemoteState resolves, WALLGARDEN_SAVE must retry and insert into synced playlist");
+  console.log("✅ (k) findCachedVideo direct-object safety & WALLGARDEN_SAVE unknown-playlist sync+retry");
+}
+
+// (l) Round 1 codex review fixes: switchProfile shadow seeding, deleteProfile cleanup,
+// real ontology.js rating transitions & remote unlike/flip, v3 node-ID migration,
+// safeYoutubeThumbUrl & fetchWallgardenModels XSS, grounding HTTP 500 + topicRole(),
+// and mid-flight profile switch staleness guard.
+{
+  const fs = await import("node:fs");
+  const vm = await import("node:vm");
+  const ontSrc = fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8");
+
+  // 1. switchProfile seeds sync shadows so immediate deletion tombstones cleanly
+  {
+    const h = boot();
+    h.ctx.document.getElementById = () => ({ textContent: "", value: "", classList: { add() {}, remove() {}, toggle() {} } });
+    h.ctx.hydrateBootSettingsUI = () => {};
+    h.ctx.migrateTopicsToGraph = () => {};
+    h.ctx.renderFeed = () => {};
+    h.ctx.renderSearchSuggestions = () => {};
+    h.ctx.pullRemoteState = () => {};
+    h.ctx.showToast = () => {};
+    h.state.profiles = ["default", "work"];
+    h.store.set("wallgarden_profiles", JSON.stringify(["default", "work"]));
+    h.store.set("wallgarden_work_channels", "[]");
+    h.store.set("wallgarden_work_topics", "[]");
+    h.store.set("wallgarden_work_blocked_channels", "[]");
+    h.store.set("wallgarden_work_queue", JSON.stringify([{ id: "wq1", title: "WQ1" }]));
+    h.store.set("wallgarden_work_video_ratings", JSON.stringify({ wr1: 5 }));
+    h.store.set("wallgarden_work_playlists", JSON.stringify({ wp1: { id: "wp1", name: "WorkPL", createdAt: 1, videos: [{ id: "wpv1", title: "WPV1" }] } }));
+    h.get("switchProfile")("work");
+    h.state.queue = [];
+    h.get("saveQueue")();
+    delete h.state.videoRatings.wr1;
+    h.get("saveVideoRatings")();
+    delete h.state.playlists.wp1;
+    h.get("savePlaylists")();
+    assert.strictEqual(h.state.queueStates.wq1.p, 0, "immediate queue delete after switchProfile must tombstone");
+    assert.strictEqual(h.state.ratingStates.wr1.r, 0, "immediate rating delete after switchProfile must tombstone");
+    assert.strictEqual(h.state.playlistStates.wp1.deleted, true, "immediate playlist delete after switchProfile must tombstone");
+  }
+
+  // 2. deleteProfile cleans up watched, rating_states, queue_states, playlist_states
+  {
+    const h = boot();
+    h.ctx.confirm = () => true;
+    h.ctx.renderProfileDropdowns = () => {};
+    h.ctx.showToast = () => {};
+    h.state.profiles = ["default", "temp"];
+    for (const suffix of ["watched", "rating_states", "queue_states", "playlist_states"]) {
+      h.store.set(`wallgarden_temp_${suffix}`, "{}");
+    }
+    h.get("deleteProfile")("temp");
+    for (const suffix of ["watched", "rating_states", "queue_states", "playlist_states"]) {
+      assert.strictEqual(h.store.has(`wallgarden_temp_${suffix}`), false,
+        `deleteProfile must remove wallgarden_temp_${suffix}`);
+    }
+  }
+
+  // 3. Real ontology.js rating transitions (like->dislike->clear, repeated LIKE, remote unlike/flip)
+  //    & v3 node-ID migration on loadState()
+  {
+    const h = boot();
+    vm.runInContext(ontSrc, h.ctx, { filename: "ontology.js" });
+    h.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+    const vid = { id: "ontV1", title: "Optics", channelName: "Lab", channelId: "UClab", matchedTopics: ["optics"] };
+    const topicId = h.get("makeNodeId")("optics");
+
+    // like -> repeated like (no double weight) -> dislike -> clear
+    h.get("applyVideoRating")(vid, 5);
+    const wAfterLike = h.state.ontologyGraph.nodes[topicId].weight;
+    h.get("applyVideoRating")(vid, 5);
+    assert.strictEqual(h.state.ontologyGraph.nodes[topicId].weight, wAfterLike,
+      "repeated LIKE must not double-mutate ontology weight");
+    h.get("applyVideoRating")(vid, -5);
+    const wAfterFlip = h.state.ontologyGraph.nodes[topicId].weight;
+    assert.ok(wAfterFlip < 0, "like -> dislike flip must revert like and apply dislike");
+    h.get("applyVideoRating")(vid, 0);
+    assert.strictEqual(h.state.ontologyGraph.nodes[topicId].weight, 0,
+      "clearing dislike must revert weight back to 0");
+
+    // Remote unlike & flip via _wgApplyRemoteRatings
+    h.state.ratingStates = { ontV1: { r: 5, t: 100, v: vid } };
+    h.get("applyVideoRating")(vid, 5);
+    assert.ok(h.state.ontologyGraph.nodes[topicId].weight > 0);
+    h.get("_wgApplyRemoteRatings")({ ontV1: { r: 0, t: 200, v: vid } });
+    assert.strictEqual(h.state.ontologyGraph.nodes[topicId].weight, 0,
+      "remote unlike must revert ontology weight via graphRevertRating");
+
+    // v3 ontology node-ID migration on loadState()
+    const legacyGraph = {
+      nodes: {
+        c: { id: "c", label: "c++", type: "Topic", weight: 4, hitCount: 2 },
+        rust: { id: "rust", label: "rust", type: "Topic", weight: 3, hitCount: 1 },
+      },
+      edges: { "c--rust": { id: "c--rust", source: "c", target: "rust", type: "CO_LIKED", weight: 2 } },
+      clusters: {},
+    };
+    h.store.set("wallgarden_default_channels", "[]");
+    h.store.set("wallgarden_default_topics", "[]");
+    h.store.set("wallgarden_default_blocked_channels", "[]");
+    h.store.set("wallgarden_default_ontology_graph", JSON.stringify(legacyGraph));
+    h.store.set("wallgarden_default_ontology_v2_migrated", "1");
+    h.ctx.hydrateBootSettingsUI = () => {};
+    h.get("loadState")();
+    const cppId = h.get("makeNodeId")("c++");
+    assert.ok(h.state.ontologyGraph.nodes[cppId], "loadState must migrate pre-v3 'c++' node ID");
+    assert.strictEqual(h.store.get("wallgarden_default_ontology_v3_migrated"), "1");
+  }
+
+  // 4. safeYoutubeThumbUrl rejects malformed IDs; fetchWallgardenModels catch uses DOM option
+  {
+    const h = boot();
+    assert.strictEqual(h.get("safeYoutubeThumbUrl")("dQw4w9WgXcQ", "default"), "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg");
+    assert.strictEqual(h.get("safeYoutubeThumbUrl")("bad'\"id<script>", "hqdefault"), "");
+    assert.strictEqual(h.get("safeYoutubeThumbUrl")("../escape", "hqdefault"), "");
+
+    const appended = [];
+    const fakeSelect = {
+      innerHTML: "old",
+      appendChild(el) { appended.push(el); },
+    };
+    h.ctx.document.getElementById = (id) => (id === "select-llm-model" ? fakeSelect : null);
+    h.ctx.document.createElement = (tag) => ({ tagName: tag.toUpperCase(), value: "", textContent: "" });
+    h.ctx.fetch = async () => { throw new Error("offline"); };
+    h.state.settings.llmModel = '"><img src=x onerror=alert(1)>';
+    await h.get("fetchWallgardenModels")();
+    assert.strictEqual(fakeSelect.innerHTML, "", "fallback must clear innerHTML and append DOM option");
+    assert.strictEqual(appended.length, 1);
+    assert.strictEqual(appended[0].textContent, '"><img src=x onerror=alert(1)>');
+  }
+
+  // 5. Grounding HTTP 500 never burns; legacy high-weight topic without .role skipped via topicRole()
+  {
+    let fetchCalls = 0;
+    const h = boot({
+      fetch: async () => { fetchCalls++; return { ok: false, status: 500, json: async () => ({}) }; },
+    });
+    h.state.settings.groundingEnabled = true;
+    h.state.topics = [
+      { phrase: "legacy core", weight: 12, addedAt: now, origin: "hand" },
+      { phrase: "explore candidate", weight: 4, addedAt: now, origin: "brainstorm", role: "explore" },
+    ];
+    h.state.smartFeedTopicsQueue = ["legacy core", "explore candidate"];
+    await h.get("groundNextQueuedTopics")();
+    assert.strictEqual(fetchCalls, 1, "legacy core topic (weight >= 10 via topicRole) must be skipped");
+    assert.strictEqual(h.state.groundingVerdicts["explore candidate"], undefined,
+      "HTTP 500 must NOT record DEAD verdict");
+    assert.strictEqual(h.state.burnedQueries.length, 0, "HTTP 500 must never burn");
+  }
+
+  // 6. Mid-flight profile switch discards stale fetchSmartFeedFallbackTopic results
+  {
+    let resolveFetch;
+    const h = boot();
+    h.ctx.__resolveHook = (res) => { resolveFetch = res; };
+    h.get("updateStatusText = () => {}; fetchVideosForTopic = () => new Promise(res => globalThis.__resolveHook(res));");
+    h.state.currentProfile = "default";
+    h.state.currentView = "smart-feed";
+    h.state.smartFeedTopicsQueue = ["pottery"];
+    const p = h.get("fetchSmartFeedFallbackTopic")({ querySelectorAll: () => [], appendChild() {} }, null);
+    h.state.currentProfile = "other";
+    h.get("endPreloadGeneration")();
+    resolveFetch([{ id: "staleFallback1", title: "Pottery", channelName: "C", channelId: "UC1" }]);
+    await p;
+    assert.strictEqual(h.state.smartFeedVideos.length, 0,
+      "stale fallback fetch after profile switch must not write into incoming profile smartFeedVideos");
+    assert.strictEqual(h.state.smartFeedSuggestionPool.length, 0,
+      "stale fallback fetch after profile switch must not write into incoming profile pool");
+  }
+  console.log("✅ (l) Round 1 codex review fixes (profile shadows/delete, ontology transitions/v3, XSS, grounding 500/topicRole, stale preload)");
 }
 
 console.log("\ncore_audit: all invariant checks passed");

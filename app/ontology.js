@@ -159,30 +159,46 @@ function graphDeleteNode(graph, nodeId) {
 
 // ── Edge CRUD ────────────────────────────────────────────────
 
-function mergeLegacyReverseEdge(graph, sourceId, targetId, canonicalId) {
-    const legacyId = "edge_" + targetId + "__" + sourceId;
-    if (legacyId === canonicalId || !graph.edges[legacyId]) return;
-    const legacy = graph.edges[legacyId];
+const RATING_EDGE_TYPES = new Set(["CO_LIKED", "CO_DISLIKED"]);
+
+function mergeEdgeIntoCanonical(graph, edge, sourceId, targetId, canonicalId) {
     if (!graph.edges[canonicalId]) {
         graph.edges[canonicalId] = {
-            ...legacy,
+            ...edge,
             id: canonicalId,
             source: sourceId,
             target: targetId
         };
-    } else {
-        graph.edges[canonicalId].weight += legacy.weight || 0;
-        if (graph.edges[canonicalId].type === "CO_VIEWED" && legacy.type && legacy.type !== "CO_VIEWED") {
-            graph.edges[canonicalId].type = legacy.type;
-        }
+        return;
     }
+    const target = graph.edges[canonicalId];
+    target.source = sourceId;
+    target.target = targetId;
+    target.weight = (target.weight || 0) + (edge.weight || 0);
+    target.lastUpdated = Math.max(target.lastUpdated || 0, edge.lastUpdated || 0);
+    if (RATING_EDGE_TYPES.has(target.type) || RATING_EDGE_TYPES.has(edge.type)) {
+        target.type = target.weight >= 0 ? "CO_LIKED" : "CO_DISLIKED";
+    } else if (target.type === "CO_VIEWED" && edge.type && edge.type !== "CO_VIEWED") {
+        target.type = edge.type;
+    }
+}
+
+function mergeLegacyReverseEdge(graph, sourceId, targetId, canonicalId) {
+    const legacyId = "edge_" + targetId + "__" + sourceId;
+    if (legacyId === canonicalId || !graph.edges[legacyId]) return;
+    const legacy = graph.edges[legacyId];
     delete graph.edges[legacyId];
+    mergeEdgeIntoCanonical(graph, legacy, sourceId, targetId, canonicalId);
 }
 
 function normalizeGraphEdges(graph) {
     Object.keys(graph.edges).forEach(edgeKey => {
         const edge = graph.edges[edgeKey];
         if (!edge) return;
+        if (edge.source === edge.target) {
+            delete graph.edges[edgeKey];
+            return;
+        }
         const [s, t] = canonicalEdgeEndpoints(edge.source, edge.target);
         const canonicalId = "edge_" + s + "__" + t;
         if (edgeKey === canonicalId) {
@@ -190,16 +206,77 @@ function normalizeGraphEdges(graph) {
             edge.target = t;
             return;
         }
-        if (!graph.edges[canonicalId]) {
-            graph.edges[canonicalId] = { ...edge, id: canonicalId, source: s, target: t };
-        } else {
-            graph.edges[canonicalId].weight += edge.weight || 0;
-            if (graph.edges[canonicalId].type === "CO_VIEWED" && edge.type && edge.type !== "CO_VIEWED") {
-                graph.edges[canonicalId].type = edge.type;
-            }
-        }
         delete graph.edges[edgeKey];
+        mergeEdgeIntoCanonical(graph, edge, s, t, canonicalId);
     });
+}
+
+function targetNodeIdForMigration(key, node) {
+    if (!node || typeof node !== "object") return key;
+    if (node.type === "Channel") {
+        if (node.channelId) return makeNodeId(node.channelId);
+        if (key.startsWith("node_")) {
+            const raw = key.slice(5);
+            const canonical = makeNodeId(raw);
+            return canonical === key ? key : canonical;
+        }
+        return key;
+    }
+    if (node.label != null && String(node.label).trim() !== "") {
+        return makeNodeId(node.label);
+    }
+    return key;
+}
+
+// Rekeys legacy nodes whose canonical v3 node ID differs from their stored key,
+// merges collisions, and rewrites incident edges & cluster references.
+function graphMigrateNodeIds(graph) {
+    if (!graph || !graph.nodes || typeof graph.nodes !== "object") return false;
+    const idRemap = {};
+    const nextNodes = {};
+    let modified = false;
+
+    Object.entries(graph.nodes).forEach(([key, node]) => {
+        if (!node || typeof node !== "object") return;
+        const targetId = targetNodeIdForMigration(key, node);
+        idRemap[key] = targetId;
+        if (node.id && node.id !== key) idRemap[node.id] = targetId;
+        if (targetId !== key || node.id !== targetId) modified = true;
+
+        if (!nextNodes[targetId]) {
+            nextNodes[targetId] = { ...node, id: targetId };
+        } else {
+            const dest = nextNodes[targetId];
+            dest.weight = (dest.weight || 0) + (node.weight || 0);
+            dest.hitCount = (dest.hitCount || 0) + (node.hitCount || 0);
+            const cA = typeof dest.createdAt === "number" ? dest.createdAt : Infinity;
+            const cB = typeof node.createdAt === "number" ? node.createdAt : Infinity;
+            dest.createdAt = isFinite(Math.min(cA, cB)) ? Math.min(cA, cB) : Date.now();
+            dest.lastSeen = Math.max(dest.lastSeen || 0, node.lastSeen || 0);
+            modified = true;
+        }
+    });
+
+    if (!modified) return false;
+    graph.nodes = nextNodes;
+
+    if (graph.edges && typeof graph.edges === "object") {
+        Object.keys(graph.edges).forEach(edgeKey => {
+            const edge = graph.edges[edgeKey];
+            if (!edge) return;
+            edge.source = idRemap[edge.source] || edge.source;
+            edge.target = idRemap[edge.target] || edge.target;
+        });
+        normalizeGraphEdges(graph);
+    }
+    if (graph.clusters && typeof graph.clusters === "object") {
+        Object.keys(graph.clusters).forEach(clusterId => {
+            const members = graph.clusters[clusterId];
+            if (!Array.isArray(members)) return;
+            graph.clusters[clusterId] = [...new Set(members.map(id => idRemap[id] || id))];
+        });
+    }
+    return true;
 }
 
 function graphUpsertEdge(graph, sourceId, targetId, type, weightDelta, descriptionFn) {
