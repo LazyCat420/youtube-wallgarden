@@ -359,7 +359,8 @@ function upsertVideoNodes(graph, video, weightDelta) {
 
 function upsertRatingNodes(graph, video, nodeDelta) {
     const involvedIdSet = upsertVideoNodes(graph, video, nodeDelta);
-    (video.matchedTopics || []).forEach(marker => {
+    const markers = new Set([...(video.matchedTopics || []), ...(video.contentPatterns || [])]);
+    markers.forEach(marker => {
         if (CONTENT_PATTERN_MARKERS.has(marker)) {
             involvedIdSet.add(graphUpsertNode(graph, marker, "ContentPattern", nodeDelta));
         }

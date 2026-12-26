@@ -610,6 +610,19 @@ console.log("Running Core Audit Tests...\n");
     const migratedId = h.get("makeNodeId")("UCab-cd");
     assert.ok(h.state.ontologyGraph.nodes[migratedId], "loadState must migrate legacy node_ucabcd via state.channels");
     assert.strictEqual(h.state.ontologyGraph.nodes[migratedId].channelId, "UCab-cd");
+
+    // Also migrate when channelId exists ONLY in persisted playlists/queue/channelProfiles
+    const hPl = boot();
+    vm.runInContext(ontSrc, hPl.ctx, { filename: "ontology.js" });
+    hPl.store.set("wallgarden_default_channels", "[]");
+    hPl.store.set("wallgarden_default_topics", "[]");
+    hPl.store.set("wallgarden_default_blocked_channels", "[]");
+    hPl.store.set("wallgarden_default_playlists", JSON.stringify({ p1: { id: "p1", name: "PL", videos: [{ id: "pv1", channelId: "UCab-cd" }] } }));
+    hPl.store.set("wallgarden_default_ontology_graph", JSON.stringify(legacyGraph));
+    hPl.store.set("wallgarden_default_ontology_v2_migrated", "1");
+    hPl.ctx.hydrateBootSettingsUI = () => {};
+    hPl.get("loadState")();
+    assert.ok(hPl.state.ontologyGraph.nodes[migratedId], "loadState must migrate legacy node_ucabcd via persisted playlists");
   }
 
   // 2. resetDiscoveryFeed releases in-flight preload & fallback loading flags
@@ -622,7 +635,8 @@ console.log("Running Core Audit Tests...\n");
     assert.strictEqual(h.state.smartFeedLoading, false, "resetDiscoveryFeed must clear smartFeedLoading");
   }
 
-  // 3. Delayed liked-channel upload response discarded after profile switch
+  // 3. Delayed liked-channel upload response discarded after profile switch,
+  //    and same-profile endPreloadGeneration rolls back stamps so replacement fetches immediately
   {
     let resolveSupply;
     const h = boot({
@@ -641,10 +655,49 @@ console.log("Running Core Audit Tests...\n");
     const res = await p;
     assert.strictEqual(res.length, 0, "stale liked-channel supply after profile switch must return []");
     assert.strictEqual(h.state.smartFeedSuggestionPool.length, 0, "stale liked-channel supply must not pollute incoming pool");
+
+    // Same-profile endPreloadGeneration during unresolved request rolls back stamp for replacement fetch
+    let fetchCount = 0;
+    const hSame = boot({
+      fetch: () => {
+        fetchCount++;
+        if (fetchCount === 1) return new Promise(() => {});
+        return Promise.resolve({ ok: true, json: async () => ({ items: [{ video_id: "freshUp2", title: "Fresh Upload", channel: "Ch", channel_id: "UCch1", duration_secs: 300 }] }) });
+      },
+    });
+    hSame.state.currentProfile = "default";
+    hSame.state.ratingStates = {
+      l1: { r: 5, t: Date.now(), v: { id: "l1", title: "T1", channelName: "Ch", channelId: "UCch1" } },
+      l2: { r: 5, t: Date.now(), v: { id: "l2", title: "T2", channelName: "Ch", channelId: "UCch1" } },
+    };
+    hSame.get("fetchLikedChannelUploads")();
+    await new Promise(r => setTimeout(r, 5));
+    assert.strictEqual(fetchCount, 1);
+    hSame.get("endPreloadGeneration")();
+    const res2 = await hSame.get("fetchLikedChannelUploads")();
+    assert.strictEqual(fetchCount, 2, "same-profile endPreloadGeneration must roll back stamp so replacement fetch runs");
+    assert.strictEqual(res2.length, 1);
   }
 
-  // 4. WALLGARDEN_SAVE unknown-playlist retry bails if profile changed during pull
+  // 4. WALLGARDEN_SAVE unknown-playlist retry survives same-profile endPreloadGeneration,
+  //    but bails if profile/_syncProfileGen changes during pull
   {
+    let resolvePullSame;
+    const hSame = boot();
+    hSame.ctx.showToast = () => {};
+    hSame.ctx.pullRemoteState = () => new Promise(res => { resolvePullSame = res; });
+    hSame.state.currentProfile = "default";
+    hSame.state.playlists = {};
+    const pSame = hSame.get("EXTENSION_SYNC_HANDLERS").WALLGARDEN_SAVE({
+      action: "WALLGARDEN_SAVE", videoId: "vidSame", title: "Same", playlistId: "plS", playlistName: "PLS"
+    });
+    hSame.get("endPreloadGeneration")();
+    hSame.state.playlists = { plS: { id: "plS", name: "Same PLS", createdAt: 1, videos: [] } };
+    resolvePullSame();
+    await pSame;
+    assert.strictEqual(hSame.state.playlists.plS.videos.length, 1,
+      "same-profile endPreloadGeneration during pull must not cancel pending playlist save");
+
     let resolvePull;
     const h = boot();
     h.ctx.pullRemoteState = () => new Promise(res => { resolvePull = res; });
@@ -654,7 +707,7 @@ console.log("Running Core Audit Tests...\n");
       action: "WALLGARDEN_SAVE", videoId: "vidCross", title: "Cross", playlistId: "plX", playlistName: "PLX"
     });
     h.state.currentProfile = "work";
-    h.get("endPreloadGeneration")();
+    h.get("_syncProfileGen += 1");
     h.state.playlists = { plX: { id: "plX", name: "Work PLX", createdAt: 1, videos: [] } };
     resolvePull();
     await p;
@@ -662,7 +715,8 @@ console.log("Running Core Audit Tests...\n");
       "WALLGARDEN_SAVE retry must not write into incoming profile's playlist after profile switch");
   }
 
-  // 5. _wgSlim preserves matchedTopics so remote tombstone reverts ontology weight to 0
+  // 5. _wgSlim preserves matchedTopics + contentPatterns, and saveVideoRatings(video)
+  //    stamps Discover-only videos so metadata-poor remote tombstones revert all weights & edges to 0
   {
     const h = boot();
     vm.runInContext(ontSrc, h.ctx, { filename: "ontology.js" });
@@ -672,12 +726,34 @@ console.log("Running Core Audit Tests...\n");
     h.get("applyVideoRating")(vid, 5);
     assert.deepStrictEqual(plain(h.state.ratingStates.slimV1.v.matchedTopics), ["optics"],
       "_wgSlim must preserve filtered matchedTopics in ratingStates");
+    assert.deepStrictEqual(plain(h.state.ratingStates.slimV1.v.contentPatterns), ["all-caps"],
+      "_wgSlim must preserve contentPatterns in ratingStates");
     const topicId = h.get("makeNodeId")("optics");
+    const patternId = h.get("makeNodeId")("all-caps");
     assert.ok(h.state.ontologyGraph.nodes[topicId].weight > 0);
-    // Remote tombstone carries no topics — must revert using prevRec.v.matchedTopics
+    assert.ok(h.state.ontologyGraph.nodes[patternId].weight > 0);
     h.get("_wgApplyRemoteRatings")({ slimV1: { r: 0, t: Date.now() + 1000, v: { id: "slimV1" } } });
     assert.strictEqual(h.state.ontologyGraph.nodes[topicId].weight, 0,
-      "remote tombstone without topics must revert ontology weight using prior rating's matchedTopics");
+      "remote tombstone must revert optics node weight to 0");
+    assert.strictEqual(h.state.ontologyGraph.nodes[patternId].weight, 0,
+      "remote tombstone must revert all-caps ContentPattern node weight to 0");
+    Object.values(h.state.ontologyGraph.edges).forEach(e => {
+      assert.strictEqual(e.weight, 0, `incident edge ${e.id} must revert to 0`);
+    });
+
+    // Discover-only disliked video (absent from feeds/likes/queue/cache) reverts cleanly on remote undislike
+    const hDisc = boot();
+    vm.runInContext(ontSrc, hDisc.ctx, { filename: "ontology.js" });
+    hDisc.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+    const discVid = { id: "discOnly1", title: "Ceramics", channelName: "Kiln", channelId: "UCkiln", discoveryTopic: "ceramics" };
+    hDisc.get("applyVideoRating")(discVid, -5);
+    const cerId = hDisc.get("makeNodeId")("ceramics");
+    const chId = hDisc.get("makeNodeId")("UCkiln");
+    assert.ok(hDisc.state.ontologyGraph.nodes[cerId].weight < 0);
+    assert.ok(hDisc.state.ontologyGraph.nodes[chId].weight < 0);
+    hDisc.get("_wgApplyRemoteRatings")({ discOnly1: { r: 0, t: Date.now() + 1000, v: { id: "discOnly1" } } });
+    assert.strictEqual(hDisc.state.ontologyGraph.nodes[cerId].weight, 0, "Discover-only topic weight reverts to 0");
+    assert.strictEqual(hDisc.state.ontologyGraph.nodes[chId].weight, 0, "Discover-only channel weight reverts to 0");
   }
 
   // 6. Zero-result Google API search caches [] so renderSearchView does not re-fetch
@@ -697,15 +773,27 @@ console.log("Running Core Audit Tests...\n");
   }
 
   // 7. Renderer-level XSS checks on renderQueueUI, renderPlaylistsView, showPlaylistModal
+  //    plus finishDiscoverBatch end-of-results messaging for small vs capped caches
   {
     const { FakeDOMElement } = await import("./_dom.mjs");
+    const serializeTree = (el) => {
+      if (!el) return "";
+      const parts = [el.innerHTML || "", el.src || "", (el.style && el.style.backgroundImage) || ""];
+      (el.children || []).forEach(c => parts.push(serializeTree(c)));
+      return parts.join("|");
+    };
     const h = boot();
     const makeNode = (tag = "div") => new FakeDOMElement(tag);
-    const badVid = { id: 'bad"id\'<img src=x onerror=alert(1)>', title: "<b>Bad</b>", channelName: "Ch" };
+    const badId = 'bad"id\'<img src=x onerror=alert(1)>';
+    const badVid = { id: badId, title: "<b>Bad</b>", channelName: "Ch" };
     h.state.queue = [badVid];
     h.state.playlists = { p1: { id: "p1", name: "PL", createdAt: 1, videos: [badVid, badVid] } };
 
+    const inlinePlayer = makeNode("div");
+    inlinePlayer.id = "inline-player";
     const qList = makeNode("div");
+    qList.className = "sidebar-queue-list";
+    inlinePlayer.appendChild(qList);
     const pGrid = makeNode("div");
     const pHdr = makeNode("div");
     const pVGrid = makeNode("div");
@@ -715,7 +803,9 @@ console.log("Running Core Audit Tests...\n");
     const modalInput = makeNode("input");
     const modalCreate = makeNode("button");
     const modalClose = makeNode("button");
+    const vGrid = makeNode("div");
     const idMap = {
+      "inline-player": inlinePlayer, "video-grid": vGrid,
       "playlists-grid": pGrid, "playlist-videos-header": pHdr, "playlist-videos-grid": pVGrid,
       "current-playlist-title": pTitle, "playlist-modal": modal, "playlist-modal-list": modalList,
       "input-new-playlist": modalInput, "btn-submit-new-playlist": modalCreate, "btn-close-playlist-modal": modalClose,
@@ -726,11 +816,35 @@ console.log("Running Core Audit Tests...\n");
     h.ctx.document.createElement = (tag) => makeNode(tag);
 
     h.get("renderQueueUI")();
-    assert.ok(!qList.innerHTML.includes("onerror=alert"), "renderQueueUI must not inject malformed ID into HTML");
+    assert.ok(qList.children.length > 0, "renderQueueUI must render queue items");
+    assert.ok(!serializeTree(qList).includes("onerror=alert") && !serializeTree(qList).includes(badId),
+      "renderQueueUI must not inject malformed ID into DOM");
+
     h.get("renderPlaylistsView")();
-    assert.ok(!pGrid.innerHTML.includes("onerror=alert"), "renderPlaylistsView must not inject malformed ID into HTML/style");
+    assert.ok(pGrid.children.length > 0, "renderPlaylistsView must render playlist cards");
+    assert.ok(!serializeTree(pGrid).includes("onerror=alert") && !serializeTree(pGrid).includes(badId),
+      "renderPlaylistsView must not inject malformed ID into DOM/style");
+
     h.get("showPlaylistModal")(badVid);
-    assert.ok(!modalList.innerHTML.includes("onerror=alert"), "showPlaylistModal must not inject malformed ID into HTML");
+    assert.ok(modalList.children.length > 0, "showPlaylistModal must render playlist rows");
+    assert.ok(!serializeTree(modalList).includes("onerror=alert") && !serializeTree(modalList).includes(badId),
+      "showPlaylistModal must not inject malformed ID into DOM");
+
+    // finishDiscoverBatch end-of-results messaging
+    h.state.currentView = "search_small";
+    h.state.discoverMaxReached = true;
+    h.get("sessionTopicSearchCache").small = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    vGrid.children = [];
+    const cardStub = makeNode("div"); cardStub.className = "video-card";
+    vGrid.appendChild(cardStub);
+    h.get("finishDiscoverBatch")("small", 0);
+    assert.strictEqual(vGrid.querySelector(".end-of-results").textContent, "End of results.");
+
+    h.state.currentView = "search_capped";
+    h.get("sessionTopicSearchCache").capped = Array.from({ length: 150 }, (_, i) => ({ id: "v" + i }));
+    vGrid.children = [cardStub];
+    h.get("finishDiscoverBatch")("capped", 0);
+    assert.ok(vGrid.querySelector(".end-of-results").textContent.includes("Showing top 150"));
   }
   console.log("✅ (m) channelId v3, reset/liked-channel/save staleness, slim topics revert, zero Google cache, renderer XSS");
 }

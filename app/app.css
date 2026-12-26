@@ -4046,3 +4046,15 @@ body.miniplayer-mode #inline-player .player-bar-actions button {
     font-size: 0.6875rem;
 }
 
+.discover-era-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.65rem;
+}
+
+#discover-era-status {
+    white-space: nowrap;
+}
+

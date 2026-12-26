@@ -2568,13 +2568,16 @@ function resetBootDerivedCaches() {
 
 function collectKnownChannelIds() {
     const ids = new Set();
-    (state.channels || []).forEach(c => { if (c && c.id) ids.add(c.id); });
-    (state.likedVideos || []).forEach(v => { if (v && v.channelId) ids.add(v.channelId); });
-    Object.values(state.ratingStates || {}).forEach(st => { if (st && st.v && st.v.channelId) ids.add(st.v.channelId); });
+    const add = (id) => { if (id) ids.add(id); };
+    (state.channels || []).forEach(c => add(c && c.id));
+    (state.likedVideos || []).forEach(v => add(v && v.channelId));
+    (state.queue || []).forEach(v => add(v && v.channelId));
+    Object.values(state.playlists || {}).forEach(pl => (pl && pl.videos || []).forEach(v => add(v && v.channelId)));
+    Object.values(state.ratingStates || {}).forEach(st => add(st && st.v && st.v.channelId));
+    Object.entries(state.channelProfiles || {}).forEach(([k, p]) => { if (k && k.startsWith("UC")) ids.add(k); add(p && p.channelId); });
     Object.entries((state.cache && state.cache.videos) || {}).forEach(([k, entry]) => {
         if (k && k.startsWith("UC")) ids.add(k);
-        if (Array.isArray(entry)) entry.forEach(v => { if (v && v.channelId) ids.add(v.channelId); });
-        else if (entry && entry.channelId) ids.add(entry.channelId);
+        if (Array.isArray(entry)) entry.forEach(v => add(v && v.channelId)); else add(entry && entry.channelId);
     });
     return ids;
 }
@@ -3545,7 +3548,7 @@ function saveDislikedTopics() { persistField("disliked_topics", state.dislikedTo
 function saveTopicPolicies()  { persistField("topic_policies", state.topicPolicies); schedulePushRemoteState(); }
 function saveCandidateClassificationCache() { persistField("candidate_classifications", state.candidateClassificationCache); }
 function saveCache()          { persistField("cache", state.cache); }
-function saveVideoRatings()   { persistField("video_ratings", state.videoRatings); stampRatingStates(); schedulePushRemoteState(); }
+function saveVideoRatings(videoHint) { persistField("video_ratings", state.videoRatings); stampRatingStates(videoHint); schedulePushRemoteState(); }
 function saveAvoidedVideos()  { persistField("avoided_videos", state.avoidedVideos); schedulePushRemoteState(); }
 function saveRejectedFacets() { persistField("rejected_facets", state.rejectedFacets); schedulePushRemoteState(); }
 function saveNewsRatings()    { persistField("news_ratings", state.newsSourceRatings); }
@@ -3686,9 +3689,11 @@ let _lastStampedPlaylists = null; // { playlistId: Set(videoId) }
 
 // Minimal video metadata carried with a rating so any browser can render the
 // liked list even if it never saw the video in its own feed.
-function _wgVideoMeta(videoId) {
-    const v = (typeof findVideoById === "function" && findVideoById(videoId)) ||
-        (state.likedVideos || []).find(x => x && x.id === videoId);
+function _wgVideoMeta(videoId, videoHint) {
+    const v = (videoHint && videoHint.id === videoId ? videoHint : null) ||
+        (typeof findVideoById === "function" && findVideoById(videoId)) ||
+        (state.likedVideos || []).find(x => x && x.id === videoId) ||
+        (state.ratingStates && state.ratingStates[videoId] && state.ratingStates[videoId].v);
     if (!v) return { id: videoId };
     return _wgSlim(v);
 }
@@ -3698,7 +3703,7 @@ function _wgVideoMeta(videoId) {
 // every like/unlike/dislike regardless of which code path made it, without
 // touching each call site. Skipped while applying a remote merge (that path
 // writes ratingStates directly with the authoritative remote timestamps).
-function stampRatingStates() {
+function stampRatingStates(videoHint) {
     if (_syncApplying) return;
     if (!state.ratingStates) state.ratingStates = {};
     const now = Date.now();
@@ -3707,10 +3712,10 @@ function stampRatingStates() {
     Object.entries(vr).forEach(([id, r]) => {
         const cur = state.ratingStates[id];
         if (!cur || cur.r !== r) {
-            state.ratingStates[id] = { r, t: now, v: _wgVideoMeta(id) };
+            state.ratingStates[id] = { r, t: now, v: _wgVideoMeta(id, videoHint) };
             if (r === 5) {
                 markFeedEvent(id, "like");
-                const liked = (typeof findVideoById === "function" && findVideoById(id)) || null;
+                const liked = (videoHint && videoHint.id === id ? videoHint : null) || (typeof findVideoById === "function" && findVideoById(id)) || null;
                 const topic = liked && (liked.discoveryTopic || liked._topic);
                 if (topic) promoteTopicRole(topic, "like");
             }
@@ -3737,19 +3742,20 @@ function stampRatingStates() {
     invalidateLikedChannelCache();
 }
 
+const SLIM_PATTERN_MARKERS = new Set(["all-caps", "punctuation", "viral-spam"]);
 function _wgSlim(v) {
     if (!v || !v.id) return v;
-    const out = {
-        id: v.id, title: v.title, channelName: v.channelName, channelId: v.channelId, published: v.published,
-        thumbnailUrl: v.thumbnailUrl || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
-        duration: v.duration || 0, viewCount: v.viewCount || 0
-    };
+    const out = { id: v.id, title: v.title, channelName: v.channelName, channelId: v.channelId, published: v.published, thumbnailUrl: v.thumbnailUrl || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`, duration: v.duration || 0, viewCount: v.viewCount || 0 };
     if (v.discoveryTopic) out.discoveryTopic = v.discoveryTopic;
     const rawTopics = v._matchedTopics || v.matchedTopics;
+    const patterns = new Set();
     if (Array.isArray(rawTopics)) {
         const clean = rawTopics.filter(isTopicMatchLabel);
         if (clean.length) out.matchedTopics = clean;
+        rawTopics.forEach(m => { if (SLIM_PATTERN_MARKERS.has(m)) patterns.add(m); });
     }
+    if (Array.isArray(v.contentPatterns)) v.contentPatterns.forEach(m => { if (SLIM_PATTERN_MARKERS.has(m)) patterns.add(m); });
+    if (patterns.size) out.contentPatterns = Array.from(patterns);
     return out;
 }
 
@@ -7286,7 +7292,7 @@ function applyVideoRating(video, targetRating, opts) {
     }
 
     saveLikedVideos();
-    saveVideoRatings();
+    saveVideoRatings(video);
     syncVideoCardRatingUI(video.id);
     syncPlayerSidebarRatingUI(video.id);
     if (state.currentView === "liked-videos") renderLikedVideosView();
@@ -7918,12 +7924,9 @@ function renderSearchView(grid, shortsShelf, shortsGrid, emptyState) {
         if (staggeredBatch.length > 0) renderRafs.push(requestAnimationFrame(renderChunk));
 
         if (state.discoverMaxReached) {
-            const cachedCount = (sessionTopicSearchCache[queryTerm] || []).length;
             const endMsg = document.createElement("div");
             endMsg.className = "end-of-results";
-            endMsg.textContent = cachedCount >= DISCOVER_MAX_RESULTS
-                ? `Showing top ${DISCOVER_MAX_RESULTS} results. Refine your search for more.`
-                : "End of results.";
+            endMsg.textContent = formatDiscoverEndMessage(queryTerm);
             grid.appendChild(endMsg);
         }
     }
@@ -9604,6 +9607,11 @@ async function searchDiscoveryViaHtml(topicPhrase, capturedEra) {
 // by appendStreamedDiscoverVideo() as they arrive — a full renderFeed() here
 // would wipe and rebuild the whole grid (re-triggering every thumbnail), so
 // it only runs when nothing streamed in, to surface the empty state.
+function formatDiscoverEndMessage(cacheKey) {
+    return (sessionTopicSearchCache[cacheKey] || []).length >= DISCOVER_MAX_RESULTS
+        ? `Showing top ${DISCOVER_MAX_RESULTS} results. Refine your search for more.` : "End of results.";
+}
+
 function finishDiscoverBatch(cacheKey, offset) {
     const currentActiveTopic = state.currentView.startsWith("topic_") ? state.currentView.substring(6).toLowerCase() : "";
     const currentActiveSearch = state.currentView.startsWith("search_") ? state.currentView.substring(7).toLowerCase() : "";
@@ -9618,7 +9626,7 @@ function finishDiscoverBatch(cacheKey, offset) {
     if (state.discoverMaxReached && !grid.querySelector(".end-of-results")) {
         const endMsg = document.createElement("div");
         endMsg.className = "end-of-results";
-        endMsg.textContent = `Showing top ${DISCOVER_MAX_RESULTS} results. Refine your search for more.`;
+        endMsg.textContent = formatDiscoverEndMessage(cacheKey);
         grid.appendChild(endMsg);
     }
 
@@ -13728,12 +13736,24 @@ function mergeLikedChannelUploadsIntoPool(fresh, knownIds) {
     return added;
 }
 
+let _rollbackLikedChannelSupply = null;
+function rollbackStaleLikedChannelStamps(priorStamps, profile) {
+    if (profile !== state.currentProfile || !state.likedChannelSupplyAt) return;
+    priorStamps.forEach(({ had, prev, stamp }, cid) => {
+        if (state.likedChannelSupplyAt[cid] !== stamp) return;
+        if (had) state.likedChannelSupplyAt[cid] = prev; else delete state.likedChannelSupplyAt[cid];
+    });
+}
+
 async function fetchLikedChannelUploads() {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return [];
     if (_likedChannelSupplyInFlight) return _likedChannelSupplyInFlight;
     const gen = _preloadGeneration;
     const profile = state.currentProfile;
     const isStale = () => gen !== _preloadGeneration || profile !== state.currentProfile;
+    const priorStamps = new Map();
+    const rollback = () => rollbackStaleLikedChannelStamps(priorStamps, profile);
+    _rollbackLikedChannelSupply = rollback;
     const runPromise = (async () => {
         try {
             if (!state.likedChannelSupplyAt || typeof state.likedChannelSupplyAt !== "object") state.likedChannelSupplyAt = {};
@@ -13750,23 +13770,14 @@ async function fetchLikedChannelUploads() {
             const fresh = [];
             const seen = new Set();
             await Promise.all(candidates.map(async c => {
-                // Stamp before the call so a failing channel cannot hot-loop
-                // every pool-fill tick.
-                state.likedChannelSupplyAt[c.channelId] = Date.now();
+                const stamp = Date.now();
+                priorStamps.set(c.channelId, { had: c.channelId in state.likedChannelSupplyAt, prev: state.likedChannelSupplyAt[c.channelId], stamp });
+                state.likedChannelSupplyAt[c.channelId] = stamp;
                 const items = await withScraperSlot(2, async () => { // 2: yields to topic fetches (1)
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 30000);
                     try {
-                        const resp = await postScraperCollect({
-                            source: "youtube",
-                            channels: [c.channelId],
-                            // Option B: finance-trusted channels get 8
-                            // uploads, every other channel keeps 6.
-                            limit: c.financeTrust > 0 ? FINANCE_SUPPLY_MAX_UPLOADS : LIKED_CHANNEL_SUPPLY_MAX_UPLOADS,
-                            days_back: 0,
-                            require_transcript: false,
-                            sort: "date"
-                        }, controller.signal);
+                        const resp = await postScraperCollect({ source: "youtube", channels: [c.channelId], limit: c.financeTrust > 0 ? FINANCE_SUPPLY_MAX_UPLOADS : LIKED_CHANNEL_SUPPLY_MAX_UPLOADS, days_back: 0, require_transcript: false, sort: "date" }, controller.signal);
                         clearTimeout(timeoutId);
                         if (resp.ok) {
                             const collectResult = await resp.json();
@@ -13782,43 +13793,25 @@ async function fetchLikedChannelUploads() {
                     return [];
                 });
                 if (isStale()) return;
-                // discoveryTopic: the channel's dominant mined topic — the
-                // reason the user liked this channel — but only on an upload
-                // whose title carries it. A channel-level claim is not a label
-                // for every upload: the rest carry no topic, only provenance.
                 const minedTopic = dominantMinedTopicForChannel(c.channelName);
                 const minedSubject = new Set(minedTopic ? subjectTokens(minedTopic) : []);
                 items.forEach((item, idx) => {
-                    if (!item || !item.video_id) return;
-                    if (knownIds.has(item.video_id) || seen.has(item.video_id)) return;
+                    if (!item || !item.video_id || knownIds.has(item.video_id) || seen.has(item.video_id)) return;
                     seen.add(item.video_id);
-                    const grounded = minedSubject.size > 0 &&
-                        clusterTokens(item.title || "").some(t => minedSubject.has(t));
+                    const grounded = minedSubject.size > 0 && clusterTokens(item.title || "").some(t => minedSubject.has(t));
                     fresh.push({
-                        id: item.video_id,
-                        title: item.title,
-                        channelName: item.channel || c.channelName,
-                        channelId: item.channel_id || c.channelId,
-                        published: item.published_at ? Date.parse(item.published_at) : null,
-                        publishedEstimated: !!item.published_at_estimated,
-                        description: item.description || "",
-                        duration: item.duration_secs,
-                        viewCount: item.view_count,
-                        ...scraperChannelFields(item),
-                        isDiscover: true,
-                        discoveryTopic: grounded ? minedTopic : "",
-                        _source: "liked-channel",
-                        _sourceChannel: item.channel || c.channelName,
-                        _form: "liked-channel",
-                        _fetchRank: idx
+                        id: item.video_id, title: item.title, channelName: item.channel || c.channelName, channelId: item.channel_id || c.channelId,
+                        published: item.published_at ? Date.parse(item.published_at) : null, publishedEstimated: !!item.published_at_estimated,
+                        description: item.description || "", duration: item.duration_secs, viewCount: item.view_count, ...scraperChannelFields(item),
+                        isDiscover: true, discoveryTopic: grounded ? minedTopic : "", _source: "liked-channel", _sourceChannel: item.channel || c.channelName, _form: "liked-channel", _fetchRank: idx
                     });
                 });
             }));
-            if (isStale()) return [];
+            if (isStale()) { rollback(); return []; }
             persistField("liked_channel_supply_at", state.likedChannelSupplyAt);
             if (!fresh.length) return [];
             const added = mergeLikedChannelUploadsIntoPool(fresh, knownIds);
-            if (isStale()) return [];
+            if (isStale()) { rollback(); return []; }
             if (added.length) {
                 state.smartFeedSuggestionPool.push(...added);
                 saveSmartFeedSuggestionPool();
@@ -13832,7 +13825,10 @@ async function fetchLikedChannelUploads() {
         }
     })();
     _likedChannelSupplyInFlight = runPromise;
-    try { return await runPromise; } finally { if (_likedChannelSupplyInFlight === runPromise) _likedChannelSupplyInFlight = null; }
+    try { return await runPromise; } finally {
+        if (_likedChannelSupplyInFlight === runPromise) _likedChannelSupplyInFlight = null;
+        if (_rollbackLikedChannelSupply === rollback) _rollbackLikedChannelSupply = null;
+    }
 }
 
 // ── Subscriber / verified enrichment (plan §5 B5) ─────────────────────
@@ -14250,6 +14246,7 @@ function endPreloadGeneration() {
     currentPreloadPromise = null;
     state.smartFeedLoading = false;
     _firstRowBatchDeferred = false;
+    if (_rollbackLikedChannelSupply) { _rollbackLikedChannelSupply(); _rollbackLikedChannelSupply = null; }
     _likedChannelSupplyInFlight = null;
 }
 
@@ -16321,15 +16318,15 @@ const EXTENSION_SYNC_HANDLERS = {
             const targetPlaylist = state.playlists && state.playlists[payload.playlistId];
             if (targetPlaylist) { saveIntoPlaylist(targetPlaylist); return; }
             const startProfile = state.currentProfile;
-            const startGen = _preloadGeneration;
+            const startSyncGen = _syncProfileGen;
             const pull = typeof pullRemoteState === "function" ? Promise.resolve(pullRemoteState()) : Promise.resolve();
             return pull.then(() => {
-                if (state.currentProfile !== startProfile || _preloadGeneration !== startGen) return;
+                if (state.currentProfile !== startProfile || _syncProfileGen !== startSyncGen) return;
                 const syncedPl = state.playlists && state.playlists[payload.playlistId];
                 if (syncedPl) saveIntoPlaylist(syncedPl);
                 else showToast(`Playlist "${payload.playlistName || payload.playlistId}" not found after sync`, "warning");
             }).catch(() => {
-                if (state.currentProfile !== startProfile || _preloadGeneration !== startGen) return;
+                if (state.currentProfile !== startProfile || _syncProfileGen !== startSyncGen) return;
                 showToast(`Could not sync playlist "${payload.playlistName || payload.playlistId}"`, "warning");
             });
         }
