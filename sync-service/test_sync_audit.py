@@ -649,6 +649,13 @@ def test_plural_show_clips_rejected():
         assert is_broad_or_noisy_topic(good) is False, good
 
 
+def test_finale_and_bracketed_plural_clips_rejected():
+    for bad in ("seinfeld finale clips", "seinfeld pilot (clips)", "sitcom outtakes clips", "season deleted clips"):
+        assert is_broad_or_noisy_topic(bad) is True, bad
+    for good in ("vintage hair clips", "90s skate clips", "90s horror movie clips", "70s kung-fu movie clips"):
+        assert is_broad_or_noisy_topic(good) is False, good
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

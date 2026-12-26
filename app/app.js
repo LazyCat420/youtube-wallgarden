@@ -3029,7 +3029,7 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
 const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
-const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:official\s+)?(?:audio|video|music\s+video|lyrics?\s+video|visualizer|lyrics?)(?:\s+(?:hd|4k|hq))?\s*[\)\]]|\blyrics?(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|(?:\b(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|pilot|episode|scene|scenes|sitcom|interview|monologue|standup|moment|moments)\s+clips)|[\(\[]\s*clip(?:\s+(?:hd|4k|hq))?\s*[\)\]])(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)/i;
+const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:official\s+)?(?:audio|video|music\s+video|lyrics?\s+video|visualizer|lyrics?)(?:\s+(?:hd|4k|hq))?\s*[\)\]]|\blyrics?(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|(?:\b(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|pilot|episode|scene|scenes|sitcom|interview|monologue|standup|moment|moments|finale|premiere|season|outtake|outtakes|deleted)\s+clips)|[\(\[]\s*clips?(?:\s+(?:hd|4k|hq))?\s*[\)\]])(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)/i;
 const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
 function isNoisyArtifactTopic(phrase) {
     const norm = normalizeTopic(phrase);
@@ -10165,11 +10165,11 @@ function revokeChannelNegative(channelName, channelId) {
 }
 
 /** Music topic: a genre phrase (not a how-to/podcast/review shape) or a seeded music genre. */
-const WG_NON_MUSIC_COMPOUND_RE = /\b(?:rock\s+climbing|metal\s+(?:working|casting|detecting|fabrication)|house\s+(?:framing|plants?|renovation|cleaning|building)|soul\s+food|folk\s+(?:art|medicine)|trap\s+shooting|country\s+(?:living|roads?)|music\s+videos?\s+(?:editing|directing|production|making|breakdown|tutorial|color\s+grading|cinematography|behind\s+the\s+scenes))\b/i;
+const WG_NON_MUSIC_COMPOUND_RE = /\b(?:rock\s+climbing|metal\s+(?:working|casting|detecting|fabrication)|house\s+(?:framing|plants?|renovation|cleaning|building)|soul\s+food|folk\s+(?:art|medicine)|trap\s+shooting|country\s+(?:living|roads?))\b/i;
 function isMusicDiscoveryTopic(topic) {
     const t = String(topic || "").trim().toLowerCase();
     if (!t || WG_NON_MUSIC_COMPOUND_RE.test(t)) return false;
-    return ((/\bmusic\s+videos?\b/.test(t) || WG_MUSIC_GENRE_RE.test(t)) && !WG_NON_MUSIC_PREFIX_RE.test(t)) || (getMusicSeeds().genres || []).includes(t);
+    return ((/\bmusic\s+videos?(?:\s+(?:from\s+(?:the\s+)?(?:\d{2}s|(?:19|20)\d{2}s?)|of\s+(?:the\s+)?(?:\d{2}s|(?:19|20)\d{2}s?)|\d{2}s|(?:19|20)\d{2}s?|4k|hd|hq|remastered|playlist|mix|compilation|hits|archive|collection))*\s*$/.test(t) || WG_MUSIC_GENRE_RE.test(t)) && !WG_NON_MUSIC_PREFIX_RE.test(t)) || (getMusicSeeds().genres || []).includes(t);
 }
 
 /**

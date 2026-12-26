@@ -323,12 +323,13 @@ console.log("Running Video Filter Tests...\n");
     mk("rcGood", { title: "Rock climbing multipitch guide", discoveryTopic: rockClimb, duration: 600, viewCount: 25000, published: now - 5 * day }),
   ], rockClimb, get("getTopicPolicy")(rockClimb)).map(v => v.id);
   assert.deepStrictEqual(rockKept, ["rcGood"], "rock climbing is not a music topic so micro-clip drops");
-  const mve = "music video editing";
-  const mveKept = gate([
-    mk("mveMicro", { title: "Music video editing cut trick", discoveryTopic: mve, duration: 30, viewCount: 25000, published: now - 5 * day }),
-    mk("mveGood", { title: "Music video editing workflow", discoveryTopic: mve, duration: 600, viewCount: 25000, published: now - 5 * day }),
-  ], mve, get("getTopicPolicy")(mve)).map(v => v.id);
-  assert.deepStrictEqual(mveKept, ["mveGood"], "music video editing gets the quality floor");
+  for (const mve of ["music video editing", "music video camera settings", "music video lighting setups"]) {
+    const mveKept = gate([
+      mk("mveMicro_" + mve, { title: mve + " quick trick", discoveryTopic: mve, duration: 30, viewCount: 25000, published: now - 5 * day }),
+      mk("mveGood_" + mve, { title: mve + " workflow", discoveryTopic: mve, duration: 600, viewCount: 25000, published: now - 5 * day }),
+    ], mve, get("getTopicPolicy")(mve)).map(v => v.id);
+    assert.deepStrictEqual(mveKept, ["mveGood_" + mve], `${mve} gets the quality floor`);
+  }
 
   // Liked-channel supply and liked channels are exempt.
   const likedSupply = gate([
@@ -453,8 +454,10 @@ console.log("Running Video Filter Tests...\n");
       }
       const hRc = c.get("hydrateFastFanTopic")({ "rock climbing": { at: now, videos: [{ id: "fRc", title: "Rock climbing clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, "rock climbing", new Set(), new Set());
       assert.deepStrictEqual(hRc.videos.map(v => v.id), [], "rock climbing micro-clip dropped in fast-fan cache");
-      const hMve = c.get("hydrateFastFanTopic")({ "music video editing": { at: now, videos: [{ id: "fMve", title: "Music video editing clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, "music video editing", new Set(), new Set());
-      assert.deepStrictEqual(hMve.videos.map(v => v.id), [], "music video editing micro-clip dropped in fast-fan cache");
+      for (const mve of ["music video editing", "music video camera settings", "music video lighting setups"]) {
+        const hMve = c.get("hydrateFastFanTopic")({ [mve]: { at: now, videos: [{ id: "fMve", title: mve + " clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, mve, new Set(), new Set());
+        assert.deepStrictEqual(hMve.videos.map(v => v.id), [], `${mve} micro-clip dropped in fast-fan cache`);
+      }
     }
 
     // Second-strike burn in fetchVideosForTopic: first strike calls gateAndRankDiscoveryVideos
@@ -514,7 +517,7 @@ console.log("Running Video Filter Tests...\n");
       "pixar vs dreamworks", "rust vs. go", "rust-vs-go", "rust vs.go", "c++ vs rust", "日本 vs 韓国",
       "beatles queen mashup", "beatles queen mash-up", "seinfeld pilot clip", "seinfeld pilot clip hd",
       "seinfeld clip (hd)", "seinfeld pilot (clip)", "seinfeld [clip] hd", "seinfeld (clip) [hd]",
-      "seinfeld best clips", "seinfeld pilot clips", "twitch streamer clips",
+      "seinfeld best clips", "seinfeld pilot clips", "seinfeld finale clips", "seinfeld pilot (clips)", "twitch streamer clips",
       "seinfeld part #2", "seinfeld episode #12", "seinfeld ep 12",
       "one piece s01e100", "short form", "solo track", "jazz standard",
       "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",
