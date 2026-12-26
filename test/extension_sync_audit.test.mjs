@@ -566,7 +566,7 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   partCard.appendChild(dynMenu);
   obsCb([{ type: "childList", target: partCard, addedNodes: [dynMenu] }]); // (a) menu mounts later via observer
   assert.strictEqual(dynMenu.children.find(c => c.className === "wg-inline-save")?.textContent, "🌿");
-  // (d) recycle with retained buttons -> tooltip + save glyph update (🌿 -> ＋)
+  // (d) recycle with retained buttons -> tooltip + save glyph update (saved -> unsaved)
   const inPartCard = (s) => s.includes("yt-lockup-view-model") ? partCard : null;
   dynVid = "unsavedVid2"; dynChan = "NewChan";
   obsCb([{ type: "attributes", target: makeFakeEl("a", { closest: inPartCard }), addedNodes: [] }]);
