@@ -268,9 +268,9 @@ const byPhrase = (list) => Object.fromEntries(list.map(x => [x.phrase, x.reason]
   const key = get("getProfileKey");
   const n = state.topics.length;
   get("purgeUnearnedTopics")();
-  assert.strictEqual(Number(JSON.parse(store.get(key("topic_purge_version")))), 4);
+  assert.strictEqual(Number(JSON.parse(store.get(key("topic_purge_version")))), 5);
   const log = JSON.parse(store.get(key("topic_purge_log")));
-  assert.strictEqual(log.version, 4);
+  assert.strictEqual(log.version, 5);
   assert.ok(Array.isArray(log.retiredBroad), "log records retiredBroad");
   assert.ok(log.retiredBroad.map(x => (typeof x === "string" ? x : x.phrase)).includes("pottery making"));
   assert.strictEqual(state.topics.length, n, "v4 migration keeps every topic");
@@ -448,7 +448,7 @@ const gen = (phrase, over = {}) => ({ phrase, weight: 6, origin: "brainstorm", r
   assert.deepStrictEqual(retiredNow(), ["music video 10", "music video 11"],
     "ceil(0.10 * 20) = 2 labels retire, the most-shown first");
   earned.forEach(p => assert.ok(!state.topics.find(t => t.phrase === p).retiredAt, `${p} is earned and spared`));
-  assert.strictEqual(Number(JSON.parse(store.get(key("topic_purge_version")))), 4, "the purge version is stamped");
+  assert.strictEqual(Number(JSON.parse(store.get(key("topic_purge_version")))), 5, "the purge version is stamped");
   const log = JSON.parse(store.get(key("topic_purge_log")));
   assert.strictEqual(log.deferred, 10, "the log records the deferred labels");
 

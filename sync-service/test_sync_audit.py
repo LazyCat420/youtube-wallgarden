@@ -14,6 +14,8 @@ from brain_graph import (
     extract_discriminating_facets,
     extract_music_likes_feed,
     ground_topics_algorithmically,
+    is_broad_or_noisy_topic,
+    rank_brain_topics,
 )
 from main import _merge_channel_profiles, _merge_fields, _syncable_fields
 from signal_merge import _as_epoch_ms, _merge_max_dict
@@ -408,6 +410,161 @@ def test_extract_discriminating_facets_excludes_burned_from_extra_positive():
     )
     assert res["protectedAnchors"] == ["bbq"]
     assert "vegan" in res["rejectedFacets"]
+
+
+def test_bridge_stop_tokens_block_false_niche_bridges():
+    now_ms = 1_700_000_000_000
+    doc = {
+        "ratings": {
+            "v1": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze live", "channelId": "UCceramics"},
+            },
+        },
+        "topicSignals": {
+            "skateboard tricks live": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+        },
+    }
+    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
+    frontier = {r["topic"] for r in ranking["exploreFrontier"]}
+    assert by_topic["wood ash glaze"]["ppr"] > 0
+    assert "wood ash glaze" in frontier
+    assert by_topic["skateboard tricks live"]["ppr"] == 0.0
+    assert "skateboard tricks live" not in frontier
+
+
+def test_channel_cooccurrence_edges_bridge_topics_from_same_channel():
+    now_ms = 1_700_000_000_000
+    doc = {
+        "ratings": {
+            "v1": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "raku firing", "channelId": "UCmaker"},
+            },
+            "v2": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "sourdough hydration", "channelId": "UCmaker"},
+            },
+        },
+        "topicSignals": {
+            "sourdough starter": {"t": now_ms, "c": {"cA": {"imp": 0}}, "f": {}},
+        },
+    }
+    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
+    assert by_topic["raku firing"]["ppr"] > 0
+    assert by_topic["sourdough hydration"]["ppr"] > 0
+
+    # Verify channel co-occurrence propagates PPR from a liked topic to an unliked
+    # co-channel topic via a 2-video channel (fallback to channelName).
+    doc_name_fallback = {
+        "ratings": {
+            "v1": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "blacksmith forging", "channelName": "Craft House"},
+            },
+            "v2": {
+                "r": 5,
+                "t": now_ms - 90 * 86400 * 1000,
+                "v": {"discoveryTopic": "leather stitching", "channelName": "Craft House"},
+            },
+        },
+        "topicSignals": {
+            "saddle stitching": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+        },
+    }
+    r_fb = rank_brain_topics(doc_name_fallback, n=10, now_ms=now_ms, deterministic=True)
+    fb_by = {r["topic"]: r for r in r_fb["recommendations"]}
+    assert fb_by["saddle stitching"]["ppr"] > 0, "channelName fallback bridges blacksmith -> leather -> saddle stitching"
+
+
+def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
+    for bad in (
+        "pop music",
+        "trap music",
+        "electronic dance music",
+        "comedy performance",
+        "gardening",
+        "software engineering",
+        "music video",
+        "hip hop",
+        "video games",
+        "official audio",
+        "prince official video",
+        "solo track",
+        "jazz standard",
+        "90s anthem",
+        "seinfeld bloopers",
+        "alternate takes",
+        "streamer clips",
+    ):
+        assert is_broad_or_noisy_topic(bad) is True, bad
+    for good in (
+        "ceramic glaze chemistry",
+        "raku kiln reduction",
+        "ambient techno",
+        "70s music videos",
+        "lo-fi hip hop",
+    ):
+        assert is_broad_or_noisy_topic(good) is False, good
+
+    now_ms = 1_700_000_000_000
+    doc = {
+        "ratings": {
+            "v1": {
+                "r": 5,
+                "t": now_ms,
+                "v": {
+                    "discoveryTopic": "ceramic glaze chemistry",
+                    "matchedTopics": ["ceramic glaze chemistry", "pop music", "prince official audio"],
+                },
+            },
+        },
+        "topicSignals": {
+            "trap music": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "streamer clips": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+        },
+    }
+    ranking = rank_brain_topics(doc, n=20, now_ms=now_ms, deterministic=True)
+    rec_topics = {r["topic"] for r in ranking["recommendations"]}
+    frontier_topics = {r["topic"] for r in ranking["exploreFrontier"]}
+    for bad in ("pop music", "prince official audio", "trap music", "streamer clips"):
+        assert bad not in rec_topics
+        assert bad not in frontier_topics
+    assert "ceramic glaze chemistry" in rec_topics
+    assert "wood ash glaze" in frontier_topics
+
+
+def test_single_video_unengaged_spike_dampened_below_engaged_or_multi_like():
+    now_ms = 1_700_000_000_000
+    doc = {
+        "ratings": {
+            "v_spike": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "random fidget clip"},
+            },
+            "v_engaged": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze chemistry"},
+            },
+        },
+        "topicSignals": {
+            "ceramic glaze chemistry": {"t": now_ms, "c": {"cA": {"imp": 2, "play": 1, "open": 0}}, "f": {}},
+        },
+    }
+    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
+    assert by_topic["ceramic glaze chemistry"]["ppr"] > by_topic["random fidget clip"]["ppr"]
+    assert by_topic["ceramic glaze chemistry"]["score"] > by_topic["random fidget clip"]["score"]
 
 
 if __name__ == "__main__":

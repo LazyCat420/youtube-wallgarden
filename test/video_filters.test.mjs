@@ -259,4 +259,156 @@ console.log("Running Video Filter Tests...\n");
   console.log("✅ relevance gate: zero overlap rejected (topic-mismatch); shared token, single-token topic, liked supply/channel kept; ranking unchanged");
 }
 
+// Discovery quality floor: micro-clips (< 45s) and stale ultra-low-view uploads
+// (< 500 views && > 30d old) drop on non-music discovery topics, while music
+// topics, liked-channel uploads, fresh uploads, and unknown metadata stay exempt.
+{
+  const { get, state } = boot();
+  state.settings.muteShorts = false;
+  const gate = get("gateAndRankDiscoveryVideos");
+  const ledger = () => get("window").wgFeedCandidates();
+  const now = Date.now();
+  const day = 86400e3;
+  const topic = "cast iron skillet restoration";
+  const policy = get("getTopicPolicy")(topic);
+  const mk = (id, overrides = {}) => ({
+    id,
+    title: "Cast iron skillet restoration walkthrough",
+    channelName: "Workshop Bench",
+    channelId: "UC" + id,
+    viewCount: 15000,
+    duration: 600,
+    published: now - 60 * day,
+    isDiscover: true,
+    discoveryTopic: topic,
+    _form: "broad",
+    _fetchRank: 0,
+    ...overrides,
+  });
+
+  const micro = mk("micro1", { duration: 30, viewCount: 25000 });
+  const staleLow = mk("stale1", { duration: 600, viewCount: 250, published: now - 45 * day });
+  const freshLow = mk("fresh1", { duration: 600, viewCount: 250, published: now - 5 * day });
+  const unknownAge = mk("unkAge1", { duration: 600, viewCount: 250, published: null });
+  const unknownViews = mk("unkViews1", { duration: 600, viewCount: null, published: now - 90 * day });
+  const good = mk("good1", { duration: 600, viewCount: 5000, published: now - 90 * day });
+
+  const kept = gate([micro, staleLow, freshLow, unknownAge, unknownViews, good], topic, policy).map(v => v.id);
+  assert.ok(!kept.includes("micro1"), "30s micro-clip dropped on non-music topic");
+  assert.ok(!kept.includes("stale1"), "45-day-old 250-view upload dropped");
+  assert.ok(kept.includes("fresh1"), "5-day-old 250-view upload kept");
+  assert.ok(kept.includes("unkAge1"), "unknown-age low-view upload kept");
+  assert.ok(kept.includes("unkViews1"), "unknown-view stale upload kept");
+  assert.ok(kept.includes("good1"), "healthy upload kept");
+
+  const rows = Object.fromEntries(ledger().map(r => [r.video_id, r]));
+  assert.strictEqual(rows.micro1.rejected, "micro-clip");
+  assert.strictEqual(rows.stale1.rejected, "low-view-stale");
+
+  // Music discovery topics are exempt from both micro-clip and low-view-stale.
+  const musicTopic = "ambient techno";
+  const musicPolicy = get("getTopicPolicy")(musicTopic);
+  const musicKept = gate([
+    mk("mMicro", { title: "Ambient techno live snippet", discoveryTopic: musicTopic, duration: 30, viewCount: 250, published: now - 90 * day }),
+  ], musicTopic, musicPolicy).map(v => v.id);
+  assert.deepStrictEqual(musicKept, ["mMicro"], "music topic exempt from quality floor");
+
+  // Liked-channel supply and liked channels are exempt.
+  const likedSupply = gate([
+    mk("ls1", { duration: 30, viewCount: 200, published: now - 90 * day, _form: "liked-channel" }),
+  ], topic, policy, { likedChannelSupply: true }).map(v => v.id);
+  assert.deepStrictEqual(likedSupply, ["ls1"], "liked-channel supply exempt from quality floor");
+
+  state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "fav", channelName: "Workshop Bench", channelId: "UCw" } } };
+  get("invalidateLikedChannelCache")();
+  const likedChan = gate([
+    mk("lc1", { duration: 30, viewCount: 200, published: now - 90 * day }),
+  ], topic, policy).map(v => v.id);
+  assert.deepStrictEqual(likedChan, ["lc1"], "liked channel exempt from quality floor");
+  // ── 11. existingTopics mining, supply self-check, and v5 noisy-topic cleanup ──
+  {
+    const h = boot();
+    const now = Date.now();
+    h.state.topics = [
+      { phrase: "pop music", weight: 50, addedAt: now },
+      { phrase: "prince official audio", weight: 40, addedAt: now },
+      { phrase: "burned topic", weight: -10, addedAt: now },
+      { phrase: "ceramic glaze chemistry", weight: 12, addedAt: now },
+      { phrase: "raku kiln reduction", weight: 20, addedAt: now },
+    ];
+    assert.deepStrictEqual(
+      [...h.get("existingTopicsForMining")(50)],
+      ["raku kiln reduction", "ceramic glaze chemistry"],
+      "existingTopicsForMining sorts by weight desc and excludes broad, noisy, and negative topics",
+    );
+
+    h.state.topics = [
+      { phrase: "prince eye hate u", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "dead niche query", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "hand added niche", weight: 10, origin: "hand", addedAt: now },
+    ];
+    h.state.groundingVerdicts = {};
+    const dupVideos = [
+      { id: "d1", title: "Prince - Eye Hate U (Official Video)", viewCount: 50000 },
+      { id: "d2", title: "Prince - Eye Hate U [4K]", viewCount: 40000 },
+      { id: "d3", title: "Prince - Eye Hate U (Official Audio)", viewCount: 30000 },
+      { id: "d4", title: "Different Song Title", viewCount: 20000 },
+    ];
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("prince eye hate u", dupVideos), "SLOP");
+    assert.strictEqual(h.state.groundingVerdicts["prince eye hate u"].verdict, "SLOP");
+    assert.strictEqual(h.state.topics.find(t => t.phrase === "prince eye hate u").weight, 0.5);
+    const lowViewVideos = [
+      { id: "l1", title: "Alpha test video", viewCount: 120 },
+      { id: "l2", title: "Beta test video", viewCount: 300 },
+      { id: "l3", title: "Gamma test video", viewCount: 450 },
+      { id: "l4", title: "Delta test video", viewCount: 800 },
+    ];
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("dead niche query", lowViewVideos), "DEAD");
+    assert.strictEqual(h.state.groundingVerdicts["dead niche query"].verdict, "DEAD");
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("hand added niche", dupVideos), null);
+    assert.strictEqual(h.get("checkTopicSupplyQuality")("dead niche query", dupVideos.slice(0, 3)), null);
+
+    const isNoisy = h.get("isNoisyArtifactTopic");
+    for (const noisy of [
+      "prince official audio", "official video", "solo track", "jazz standard",
+      "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",
+      "streamer clips", "comedy podcast analysis", "gardening management",
+    ]) {
+      assert.strictEqual(isNoisy(noisy), true, `expected noisy: ${noisy}`);
+    }
+    for (const okPhrase of [
+      "finite element analysis", "technical analysis", "game development",
+      "web development", "software development", "music theory",
+      "color theory", "state management", "film analysis", "raku kiln reduction",
+    ]) {
+      assert.strictEqual(isNoisy(okPhrase), false, `expected allowed: ${okPhrase}`);
+    }
+
+    const p = boot();
+    p.state.topics = [
+      { phrase: "prince official audio", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "seinfeld bloopers", weight: 8, origin: "brainstorm", addedAt: now },
+      { phrase: "comedy podcast analysis", weight: 8, origin: "like-mined", addedAt: now },
+      { phrase: "official video", weight: 10, origin: "hand", addedAt: now },
+      { phrase: "streamer clips", weight: -10, addedAt: now },
+      { phrase: "music theory", weight: 10, origin: "like-mined", addedAt: now },
+      { phrase: "raku kiln reduction", weight: 12, origin: "like-mined", addedAt: now },
+    ];
+    p.state.likedVideos = [{ id: "lk1", title: "Keep Me" }];
+    p.state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "Keep Me" } } };
+    p.get("purgeUnearnedTopics")();
+    const surviving = p.state.topics.map(t => t.phrase);
+    assert.ok(!surviving.includes("prince official audio"));
+    assert.ok(!surviving.includes("seinfeld bloopers"));
+    assert.ok(!surviving.includes("comedy podcast analysis"));
+    assert.ok(surviving.includes("official video"));
+    assert.ok(surviving.includes("streamer clips"));
+    assert.ok(surviving.includes("music theory"));
+    assert.ok(surviving.includes("raku kiln reduction"));
+    assert.strictEqual(p.state.likedVideos.length, 1);
+    assert.ok(p.state.ratingStates.lk1);
+    console.log("✅ existingTopics mining, supply self-check, and v5 noisy-topic cleanup");
+  }
+}
+
 console.log("\nAll Video Filter tests passed!");
