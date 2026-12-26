@@ -63,6 +63,7 @@ assert.deepStrictEqual(
     assert.ok(g.nodes[makeNodeId("soil")]);
     assert.ok(g.nodes[makeNodeId("UC123")]);
     assert.strictEqual(g.nodes[makeNodeId("UC123")].label, "garden lab");
+    assert.strictEqual(g.nodes[makeNodeId("UC123")].channelId, "UC123");
     assert.ok(g.nodes[makeNodeId("all-caps")]);
     // 4 unique involved nodes -> 6 pairwise edges, no self-loops or duplicates
     assert.strictEqual(Object.keys(g.edges).length, 6);
@@ -288,6 +289,26 @@ assert.deepStrictEqual(
     assert.strictEqual(g.edges[edgeId].weight, 3, "incident edges remapped and merged");
     assert.deepStrictEqual(Array.from(g.clusters.cl1), [cppId, jpId]);
     assert.strictEqual(graphMigrateNodeIds(g), false, "migration is idempotent");
+
+    // Hyphenated legacy channel ID migrates via knownChannelIds and remaps incident edges
+    const gCh = blankGraph();
+    gCh.nodes["node_ucabcd"] = { id: "node_ucabcd", label: "hyphen channel", type: "Channel", weight: 4, hitCount: 2, createdAt: 10, lastSeen: 20 };
+    gCh.nodes["node_optics"] = { id: "node_optics", label: "optics", type: "Topic", weight: 2, hitCount: 1, createdAt: 10, lastSeen: 20 };
+    gCh.edges["edge_node_optics__node_ucabcd"] = {
+        id: "edge_node_optics__node_ucabcd", source: "node_optics", target: "node_ucabcd",
+        type: "CO_LIKED", weight: 2, createdAt: 10, lastUpdated: 20
+    };
+    gCh.clusters = { cCh: ["node_ucabcd", "node_optics"] };
+    assert.strictEqual(graphMigrateNodeIds(gCh, new Set(["UCab-cd"])), true);
+    const chV3Id = makeNodeId("UCab-cd");
+    assert.strictEqual(gCh.nodes["node_ucabcd"], undefined);
+    assert.ok(gCh.nodes[chV3Id], "legacy hyphenated channel rekeyed to makeNodeId('UCab-cd')");
+    assert.strictEqual(gCh.nodes[chV3Id].channelId, "UCab-cd", "migrated channel preserves raw channelId");
+    assert.strictEqual(gCh.nodes[chV3Id].label, "hyphen channel");
+    const chEdgeId = makeEdgeId("node_optics", chV3Id);
+    assert.strictEqual(gCh.edges[chEdgeId].weight, 2, "incident channel edge remapped");
+    assert.deepStrictEqual(Array.from(gCh.clusters.cCh), [chV3Id, "node_optics"]);
+    assert.strictEqual(graphMigrateNodeIds(gCh, new Set(["UCab-cd"])), false, "channel migration is idempotent");
 }
 
 // 9. graphRevertRating reverses likes and dislikes without negative propagation

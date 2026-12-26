@@ -211,58 +211,57 @@ function normalizeGraphEdges(graph) {
     });
 }
 
-function targetNodeIdForMigration(key, node) {
-    if (!node || typeof node !== "object") return key;
+function buildLegacyChannelMap(knownChannelIds) {
+    const legacyMap = new Map();
+    if (!knownChannelIds) return legacyMap;
+    for (const raw of knownChannelIds) {
+        if (typeof raw !== "string") continue;
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const legacyKey = "node_" + trimmed.toLowerCase().replace(/\s+/g, "_").replace(/[^a-z0-9_]/g, "");
+        if (!legacyMap.has(legacyKey)) legacyMap.set(legacyKey, trimmed);
+    }
+    return legacyMap;
+}
+
+function targetNodeIdForMigration(key, node, legacyChannelMap) {
+    if (!node || typeof node !== "object") return { targetId: key, rawChannelId: null };
     if (node.type === "Channel") {
-        if (node.channelId) return makeNodeId(node.channelId);
+        const rawChannelId = node.channelId || legacyChannelMap.get(key) || null;
+        if (rawChannelId) return { targetId: makeNodeId(rawChannelId), rawChannelId };
         if (key.startsWith("node_")) {
             const raw = key.slice(5);
             const canonical = makeNodeId(raw);
-            return canonical === key ? key : canonical;
+            return { targetId: canonical === key ? key : canonical, rawChannelId: null };
         }
-        return key;
+        return { targetId: key, rawChannelId: null };
     }
     if (node.label != null && String(node.label).trim() !== "") {
-        return makeNodeId(node.label);
+        return { targetId: makeNodeId(node.label), rawChannelId: null };
     }
-    return key;
+    return { targetId: key, rawChannelId: null };
 }
 
-// Rekeys legacy nodes whose canonical v3 node ID differs from their stored key,
-// merges collisions, and rewrites incident edges & cluster references.
-function graphMigrateNodeIds(graph) {
-    if (!graph || !graph.nodes || typeof graph.nodes !== "object") return false;
-    const idRemap = {};
-    const nextNodes = {};
-    let modified = false;
+function mergeMigratedNode(nextNodes, targetId, node, rawChannelId) {
+    if (!nextNodes[targetId]) {
+        nextNodes[targetId] = { ...node, id: targetId };
+        if (rawChannelId) nextNodes[targetId].channelId = rawChannelId;
+        return false;
+    }
+    const dest = nextNodes[targetId];
+    dest.weight = (dest.weight || 0) + (node.weight || 0);
+    dest.hitCount = (dest.hitCount || 0) + (node.hitCount || 0);
+    if (rawChannelId && !dest.channelId) dest.channelId = rawChannelId;
+    const cA = typeof dest.createdAt === "number" ? dest.createdAt : Infinity;
+    const cB = typeof node.createdAt === "number" ? node.createdAt : Infinity;
+    dest.createdAt = isFinite(Math.min(cA, cB)) ? Math.min(cA, cB) : Date.now();
+    dest.lastSeen = Math.max(dest.lastSeen || 0, node.lastSeen || 0);
+    return true;
+}
 
-    Object.entries(graph.nodes).forEach(([key, node]) => {
-        if (!node || typeof node !== "object") return;
-        const targetId = targetNodeIdForMigration(key, node);
-        idRemap[key] = targetId;
-        if (node.id && node.id !== key) idRemap[node.id] = targetId;
-        if (targetId !== key || node.id !== targetId) modified = true;
-
-        if (!nextNodes[targetId]) {
-            nextNodes[targetId] = { ...node, id: targetId };
-        } else {
-            const dest = nextNodes[targetId];
-            dest.weight = (dest.weight || 0) + (node.weight || 0);
-            dest.hitCount = (dest.hitCount || 0) + (node.hitCount || 0);
-            const cA = typeof dest.createdAt === "number" ? dest.createdAt : Infinity;
-            const cB = typeof node.createdAt === "number" ? node.createdAt : Infinity;
-            dest.createdAt = isFinite(Math.min(cA, cB)) ? Math.min(cA, cB) : Date.now();
-            dest.lastSeen = Math.max(dest.lastSeen || 0, node.lastSeen || 0);
-            modified = true;
-        }
-    });
-
-    if (!modified) return false;
-    graph.nodes = nextNodes;
-
+function remapMigratedEdgesAndClusters(graph, idRemap) {
     if (graph.edges && typeof graph.edges === "object") {
-        Object.keys(graph.edges).forEach(edgeKey => {
-            const edge = graph.edges[edgeKey];
+        Object.values(graph.edges).forEach(edge => {
             if (!edge) return;
             edge.source = idRemap[edge.source] || edge.source;
             edge.target = idRemap[edge.target] || edge.target;
@@ -272,10 +271,38 @@ function graphMigrateNodeIds(graph) {
     if (graph.clusters && typeof graph.clusters === "object") {
         Object.keys(graph.clusters).forEach(clusterId => {
             const members = graph.clusters[clusterId];
-            if (!Array.isArray(members)) return;
-            graph.clusters[clusterId] = [...new Set(members.map(id => idRemap[id] || id))];
+            if (Array.isArray(members)) {
+                graph.clusters[clusterId] = [...new Set(members.map(id => idRemap[id] || id))];
+            }
         });
     }
+}
+
+// Rekeys legacy nodes whose canonical v3 node ID differs from their stored key,
+// merges collisions, and rewrites incident edges & cluster references.
+function graphMigrateNodeIds(graph, knownChannelIds) {
+    if (!graph || !graph.nodes || typeof graph.nodes !== "object") return false;
+    const legacyChannelMap = buildLegacyChannelMap(knownChannelIds);
+    const idRemap = {};
+    const nextNodes = {};
+    let modified = false;
+
+    Object.entries(graph.nodes).forEach(([key, node]) => {
+        if (!node || typeof node !== "object") return;
+        const { targetId, rawChannelId } = targetNodeIdForMigration(key, node, legacyChannelMap);
+        idRemap[key] = targetId;
+        if (node.id && node.id !== key) idRemap[node.id] = targetId;
+        if (targetId !== key || node.id !== targetId || (rawChannelId && node.channelId !== rawChannelId)) {
+            modified = true;
+        }
+        if (mergeMigratedNode(nextNodes, targetId, node, rawChannelId)) {
+            modified = true;
+        }
+    });
+
+    if (!modified) return false;
+    graph.nodes = nextNodes;
+    remapMigratedEdgesAndClusters(graph, idRemap);
     return true;
 }
 
@@ -319,9 +346,11 @@ function upsertVideoNodes(graph, video, weightDelta) {
         nodeIds.add(graphUpsertNode(graph, label, "Topic", weightDelta));
     });
     if (video.channelId) {
-        const channelNodeId = graphUpsertNode(graph, video.channelId, "Channel", weightDelta);
+        const rawChannelId = String(video.channelId).trim();
+        const channelNodeId = graphUpsertNode(graph, rawChannelId, "Channel", weightDelta);
         if (graph.nodes[channelNodeId]) {
-            graph.nodes[channelNodeId].label = String(video.channelName || video.channelId).toLowerCase();
+            graph.nodes[channelNodeId].channelId = rawChannelId;
+            graph.nodes[channelNodeId].label = String(video.channelName || rawChannelId).toLowerCase();
         }
         nodeIds.add(channelNodeId);
     }

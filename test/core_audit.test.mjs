@@ -582,4 +582,161 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (l) Round 1 codex review fixes (profile shadows/delete, ontology transitions/v3, XSS, grounding 500/topicRole, stale preload)");
 }
 
+// (m) Round 2 codex review fixes: R1-F9 channelId migration, R2-codex-1 reset releases
+// loading flags, R2-codex-2 liked-channel profile staleness, R2-codex-3 WALLGARDEN_SAVE
+// profile staleness, R2-codex-4 _wgSlim preserves matchedTopics + remote tombstone revert,
+// R2-codex-5 zero-result Google search caches [], R2-codex-7 end-of-results label +
+// renderer-level XSS checks for queue/playlists/modal.
+{
+  const fs = await import("node:fs");
+  const vm = await import("node:vm");
+  const ontSrc = fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8");
+
+  // 1. R1-F9: loadState passes knownChannelIds to graphMigrateNodeIds for hyphenated UCab-cd
+  {
+    const h = boot();
+    vm.runInContext(ontSrc, h.ctx, { filename: "ontology.js" });
+    const legacyGraph = {
+      nodes: {
+        node_ucabcd: { id: "node_ucabcd", label: "Hyphen Channel", type: "Channel", weight: 4, hitCount: 1 },
+        rust: { id: "rust", label: "rust", type: "Topic", weight: 3, hitCount: 1 },
+      },
+      edges: { "node_ucabcd--rust": { id: "node_ucabcd--rust", source: "node_ucabcd", target: "rust", type: "CO_LIKED", weight: 2 } },
+      clusters: {},
+    };
+    h.store.set("wallgarden_default_channels", JSON.stringify([{ id: "UCab-cd", name: "Hyphen Channel" }]));
+    h.store.set("wallgarden_default_topics", "[]");
+    h.store.set("wallgarden_default_blocked_channels", "[]");
+    h.store.set("wallgarden_default_ontology_graph", JSON.stringify(legacyGraph));
+    h.store.set("wallgarden_default_ontology_v2_migrated", "1");
+    h.ctx.hydrateBootSettingsUI = () => {};
+    h.get("loadState")();
+    const migratedId = h.get("makeNodeId")("UCab-cd");
+    assert.ok(h.state.ontologyGraph.nodes[migratedId], "loadState must migrate legacy node_ucabcd via state.channels");
+    assert.strictEqual(h.state.ontologyGraph.nodes[migratedId].channelId, "UCab-cd");
+  }
+
+  // 2. R2-codex-1: resetDiscoveryFeed releases in-flight preload & fallback loading flags
+  {
+    const h = boot();
+    h.state.smartFeedPreloadLoading = true;
+    h.state.smartFeedLoading = true;
+    h.get("resetDiscoveryFeed")({ keepLikes: true });
+    assert.strictEqual(h.state.smartFeedPreloadLoading, false, "resetDiscoveryFeed must clear smartFeedPreloadLoading");
+    assert.strictEqual(h.state.smartFeedLoading, false, "resetDiscoveryFeed must clear smartFeedLoading");
+  }
+
+  // 3. R2-codex-2: delayed liked-channel upload response discarded after profile switch
+  {
+    let resolveSupply;
+    const h = boot({
+      fetch: () => new Promise(res => { resolveSupply = res; }),
+    });
+    h.state.currentProfile = "default";
+    h.state.ratingStates = {
+      l1: { r: 5, t: Date.now(), v: { id: "l1", title: "T1", channelName: "Ch", channelId: "UCch1" } },
+      l2: { r: 5, t: Date.now(), v: { id: "l2", title: "T2", channelName: "Ch", channelId: "UCch1" } },
+    };
+    const p = h.get("fetchLikedChannelUploads")();
+    await new Promise(r => setTimeout(r, 5));
+    h.state.currentProfile = "work";
+    h.get("endPreloadGeneration")();
+    resolveSupply({ ok: true, json: async () => ({ items: [{ video_id: "staleUp1", title: "Stale", channel: "Ch", channel_id: "UCch1", duration_secs: 300 }] }) });
+    const res = await p;
+    assert.strictEqual(res.length, 0, "stale liked-channel supply after profile switch must return []");
+    assert.strictEqual(h.state.smartFeedSuggestionPool.length, 0, "stale liked-channel supply must not pollute incoming pool");
+  }
+
+  // 4. R2-codex-3: WALLGARDEN_SAVE unknown-playlist retry bails if profile changed during pull
+  {
+    let resolvePull;
+    const h = boot();
+    h.ctx.pullRemoteState = () => new Promise(res => { resolvePull = res; });
+    h.state.currentProfile = "default";
+    h.state.playlists = {};
+    const p = h.get("EXTENSION_SYNC_HANDLERS").WALLGARDEN_SAVE({
+      action: "WALLGARDEN_SAVE", videoId: "vidCross", title: "Cross", playlistId: "plX", playlistName: "PLX"
+    });
+    h.state.currentProfile = "work";
+    h.get("endPreloadGeneration")();
+    h.state.playlists = { plX: { id: "plX", name: "Work PLX", createdAt: 1, videos: [] } };
+    resolvePull();
+    await p;
+    assert.strictEqual(h.state.playlists.plX.videos.length, 0,
+      "WALLGARDEN_SAVE retry must not write into incoming profile's playlist after profile switch");
+  }
+
+  // 5. R2-codex-4: _wgSlim preserves matchedTopics so remote tombstone reverts ontology weight to 0
+  {
+    const h = boot();
+    vm.runInContext(ontSrc, h.ctx, { filename: "ontology.js" });
+    h.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+    const vid = { id: "slimV1", title: "Optics", channelName: "Lab", channelId: "UClab", matchedTopics: ["optics", "all-caps"] };
+    h.state.smartFeedVideos = [vid];
+    h.get("applyVideoRating")(vid, 5);
+    assert.deepStrictEqual(plain(h.state.ratingStates.slimV1.v.matchedTopics), ["optics"],
+      "_wgSlim must preserve filtered matchedTopics in ratingStates");
+    const topicId = h.get("makeNodeId")("optics");
+    assert.ok(h.state.ontologyGraph.nodes[topicId].weight > 0);
+    // Remote tombstone carries no topics — must revert using prevRec.v.matchedTopics
+    h.get("_wgApplyRemoteRatings")({ slimV1: { r: 0, t: Date.now() + 1000, v: { id: "slimV1" } } });
+    assert.strictEqual(h.state.ontologyGraph.nodes[topicId].weight, 0,
+      "remote tombstone without topics must revert ontology weight using prior rating's matchedTopics");
+  }
+
+  // 6. R2-codex-5: zero-result Google API search caches [] so renderSearchView does not re-fetch
+  {
+    let googleCalls = 0;
+    const h = boot({
+      fetch: async () => { googleCalls++; return { ok: true, status: 200, json: async () => ({ items: [] }) }; },
+    });
+    h.ctx.updateStatusText = () => {};
+    h.state.currentView = "search_zeroquery";
+    h.state.settings.useGoogleApiSearch = true;
+    await h.get("searchDiscoveryViaGoogleApi")("zeroquery", "zeroquery", 0);
+    assert.strictEqual(googleCalls, 1);
+    assert.ok(Array.isArray(h.get("sessionTopicSearchCache").zeroquery),
+      "zero-result Google API search must initialize sessionTopicSearchCache[cacheKey] = []");
+    assert.strictEqual(h.get("sessionTopicSearchCache").zeroquery.length, 0);
+  }
+
+  // 7. R2-codex-7: renderer-level XSS checks on renderQueueUI, renderPlaylistsView, showPlaylistModal
+  {
+    const { FakeDOMElement } = await import("./_dom.mjs");
+    const h = boot();
+    const makeNode = (tag = "div") => new FakeDOMElement(tag);
+    const badVid = { id: 'bad"id\'<img src=x onerror=alert(1)>', title: "<b>Bad</b>", channelName: "Ch" };
+    h.state.queue = [badVid];
+    h.state.playlists = { p1: { id: "p1", name: "PL", createdAt: 1, videos: [badVid, badVid] } };
+
+    const qList = makeNode("div");
+    const pGrid = makeNode("div");
+    const pHdr = makeNode("div");
+    const pVGrid = makeNode("div");
+    const pTitle = makeNode("h2");
+    const modal = makeNode("div");
+    const modalList = makeNode("div");
+    const modalInput = makeNode("input");
+    const modalCreate = makeNode("button");
+    const modalClose = makeNode("button");
+    const idMap = {
+      "playlists-grid": pGrid, "playlist-videos-header": pHdr, "playlist-videos-grid": pVGrid,
+      "current-playlist-title": pTitle, "playlist-modal": modal, "playlist-modal-list": modalList,
+      "input-new-playlist": modalInput, "btn-submit-new-playlist": modalCreate, "btn-close-playlist-modal": modalClose,
+    };
+    h.ctx.document.getElementById = (id) => idMap[id] || null;
+    h.ctx.document.querySelector = (sel) => (sel === ".sidebar-queue-list" ? qList : null);
+    h.ctx.document.querySelectorAll = () => [];
+    h.ctx.document.createElement = (tag) => makeNode(tag);
+
+    h.get("renderQueueUI")();
+    assert.ok(!qList.innerHTML.includes("onerror=alert"), "renderQueueUI must not inject malformed ID into HTML");
+    h.get("renderPlaylistsView")();
+    assert.ok(!pGrid.innerHTML.includes("onerror=alert"), "renderPlaylistsView must not inject malformed ID into HTML/style");
+    h.get("showPlaylistModal")(badVid);
+    assert.ok(!modalList.innerHTML.includes("onerror=alert"), "showPlaylistModal must not inject malformed ID into HTML");
+  }
+  console.log("✅ (m) Round 2 codex review fixes (channelId v3, reset/liked-channel/save staleness, slim topics revert, zero Google cache, renderer XSS)");
+}
+
 console.log("\ncore_audit: all invariant checks passed");

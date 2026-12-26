@@ -227,7 +227,9 @@ console.log("Running Slate Composition Tests...\n");
   const draw = batch.indexOf("takeSlate(");
   assert.ok(gate > -1 && draw > -1 && gate < draw, "batch entry must gate on distinct topics before takeSlate");
   const absorb = src.slice(src.indexOf("const absorb ="), src.indexOf("await Promise.all(fetchPromises"));
-  assert.ok(/distinctTopicCount\(state\.smartFeedSuggestionPool\) >= 2/.test(absorb), "first render waits for two topics");
+  const paintHelper = src.slice(src.indexOf("function maybePaintAfterPreloadAbsorb"), src.indexOf("function resumeSmartFeedAfterPreload"));
+  assert.ok(/maybePaintAfterPreloadAbsorb\(mixerOn\)/.test(absorb), "absorb must delegate first-render gate to maybePaintAfterPreloadAbsorb");
+  assert.ok(/distinctTopicCount\(state\.smartFeedSuggestionPool\) >= 2/.test(paintHelper), "first render waits for two topics");
   assert.ok(/smartFeedVideos\.length === 0/.test(src.slice(src.indexOf("} finally {", src.indexOf("state.smartFeedPreloadLoading = false")))), "finally re-triggers the gated first render");
   console.log("✅ cold-start diversity gate wired");
 }
