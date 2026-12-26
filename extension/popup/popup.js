@@ -69,8 +69,17 @@ document.addEventListener('DOMContentLoaded', () => {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
             const tab = tabs && tabs[0];
             const url = tab && tab.url ? tab.url : '';
-            const onLikedPlaylist = /^https?:\/\/(www\.)?youtube\.com\/playlist\?/.test(url) &&
-                url.includes('list=LL');
+            let onLikedPlaylist = false;
+            if (url) {
+                try {
+                    const parsed = new URL(url);
+                    onLikedPlaylist = (parsed.hostname === 'www.youtube.com' || parsed.hostname === 'youtube.com') &&
+                        parsed.pathname === '/playlist' &&
+                        parsed.searchParams.get('list') === 'LL';
+                } catch {
+                    onLikedPlaylist = false;
+                }
+            }
 
             if (onLikedPlaylist && tab.id !== undefined) {
                 chrome.tabs.sendMessage(tab.id, { type: 'WG_SCRAPE_LIKED_PLAYLIST' }, (scrapeReply) => {
