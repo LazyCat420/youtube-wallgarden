@@ -590,7 +590,31 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   h.eval("processVideos")([card]);
   assert.strictEqual(card.style.display, "", "recycled card must restore visibility for new videoId");
 
-  // processShelves waits until title text is non-empty and checks nested rich-shelf
+  // Unblocking a channel via storage.onChanged restores hidden cards
+  let mountedCards = [];
+  let mountedShelves = [];
+  const unblockH = bootContent({
+    querySelectorAllImpl: (sel) => {
+      if (sel.includes("yt-lockup-view-model")) return mountedCards;
+      if (sel.includes("ytd-rich-section-renderer")) return mountedShelves;
+      return [];
+    }
+  });
+  const blockedCard = makeFakeEl("yt-lockup-view-model", {
+    querySelector: (sel) => {
+      if (sel.includes("watch?v=")) return { getAttribute: () => "/watch?v=unblkVid001" };
+      if (sel.includes("h3 a")) return { textContent: "Unblock Title", getAttribute: () => "Unblock Title" };
+      if (sel.includes("metadata-text")) return { textContent: "BlockedChan", getAttribute: () => "" };
+      return null;
+    }
+  });
+  mountedCards = [blockedCard];
+  unblockH.getStorageChanged()({ blocklist: { newValue: { channels: ["blockedchan"], keywords: {}, rejectionLog: [] } } }, "local");
+  assert.strictEqual(blockedCard.style.display, "none", "blocked channel card should hide");
+  unblockH.getStorageChanged()({ blocklist: { newValue: { channels: [], keywords: {}, rejectionLog: [] } } }, "local");
+  assert.strictEqual(blockedCard.style.display, "", "unblocking channel must restore previously hidden card");
+
+  // processShelves waits until title text is non-empty, hides nested rich-shelf, and unhides when setting toggles off
   let shelfTitle = "";
   const nestedShelf = makeFakeEl("ytd-rich-shelf-renderer", {
     querySelector: (sel) => sel === "#title-text" ? { textContent: shelfTitle } : null
@@ -598,12 +622,17 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   const section = makeFakeEl("ytd-rich-section-renderer", {
     querySelector: (sel) => sel === "ytd-rich-shelf-renderer" ? nestedShelf : null
   });
-  h.eval("processShelves")([section]);
+  mountedShelves = [section];
+  unblockH.eval("processShelves")([section]);
   assert.strictEqual(section.style.display, undefined, "empty shelf title must not mark shelf evaluated");
   shelfTitle = "Breaking News";
-  h.eval("processShelves")([section]);
+  unblockH.eval("processShelves")([section]);
   assert.strictEqual(section.style.display, "none", "hydrated nested shelf title must hide section");
-  console.log("✅ WeakMap Polymer recycling, non-destructive badge, and hydrated shelf filtering verified");
+  assert.strictEqual(section.dataset.wgHiddenShelf, "1");
+  unblockH.getStorageChanged()({ blockBreakingNews: { newValue: false } }, "local");
+  assert.strictEqual(section.style.display, "", "disabling blockBreakingNews must unhide previously hidden shelf");
+  assert.strictEqual(section.dataset.wgHiddenShelf, undefined);
+  console.log("✅ WeakMap Polymer recycling, unblock/unhide restoration, non-destructive badge, and hydrated shelf filtering verified");
 }
 
 // 10. Bug 7 & 8: wg_probed_likes decoupled from appState; cold-load list=LL scrape; exact list=LL in popup.

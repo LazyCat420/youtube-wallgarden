@@ -319,45 +319,49 @@ function isNetworkOrAbortError(err) {
 }
 
 async function runFlushLoop() {
-    do {
-        _flushAgain = false;
-        const stored = await chrome.storage.local.get([PENDING_KEY]);
-        const pending = stored[PENDING_KEY] || [];
-        if (pending.length === 0) continue;
+    try {
+        do {
+            _flushAgain = false;
+            const stored = await chrome.storage.local.get([PENDING_KEY]);
+            const pending = stored[PENDING_KEY] || [];
+            if (pending.length === 0) continue;
 
-        const delivered = new Set();
-        let failed = 0;
-        for (const ev of pending) {
-            try {
-                await postEventToServer(ev);
-                delivered.add(JSON.stringify(ev));
-            } catch (e) {
-                failed++;
-                if (isNetworkOrAbortError(e)) break;
+            const delivered = new Set();
+            let failed = 0;
+            for (const ev of pending) {
+                try {
+                    await postEventToServer(ev);
+                    delivered.add(JSON.stringify(ev));
+                } catch (e) {
+                    failed++;
+                    if (isNetworkOrAbortError(e)) break;
+                }
             }
-        }
 
-        // Re-read under the queue lock before writing: new events may have
-        // been queued while the network calls were in flight. Drop only the
-        // entries we actually delivered this pass.
-        const remaining = await withPendingLock(async () => {
-            const latest = (await chrome.storage.local.get([PENDING_KEY]))[PENDING_KEY] || [];
-            const keep = latest.filter(ev => !delivered.has(JSON.stringify(ev)));
-            await chrome.storage.local.set({ [PENDING_KEY]: keep });
-            return keep;
-        });
-        updateBadge();
-        const synced = delivered.size;
-        if (synced > 0) {
-            console.log(`[Background] Synced ${synced} event(s) to server`);
-        }
-        if (failed > 0) {
-            console.warn(`[Background] ${remaining.length} event(s) still queued — will retry`);
-            break;  // server is down; wait for the alarm rather than spinning
-        }
-        // If a concurrent queue write left fresh events behind, drain them.
-        if (remaining.length > 0) _flushAgain = true;
-    } while (_flushAgain);
+            // Re-read under the queue lock before writing: new events may have
+            // been queued while the network calls were in flight. Drop only the
+            // entries we actually delivered this pass.
+            const remaining = await withPendingLock(async () => {
+                const latest = (await chrome.storage.local.get([PENDING_KEY]))[PENDING_KEY] || [];
+                const keep = latest.filter(ev => !delivered.has(JSON.stringify(ev)));
+                await chrome.storage.local.set({ [PENDING_KEY]: keep });
+                return keep;
+            });
+            updateBadge();
+            const synced = delivered.size;
+            if (synced > 0) {
+                console.log(`[Background] Synced ${synced} event(s) to server`);
+            }
+            if (failed > 0) {
+                console.warn(`[Background] ${remaining.length} event(s) still queued — will retry`);
+                break;  // server is down; wait for the alarm rather than spinning
+            }
+            // If a concurrent queue write left fresh events behind, drain them.
+            if (remaining.length > 0) _flushAgain = true;
+        } while (_flushAgain);
+    } finally {
+        _flushPromise = null;
+    }
 }
 
 /** Send everything queued, dropping each event only once the server has it. */
@@ -369,9 +373,7 @@ function flushPendingToServer() {
         _flushAgain = true;
         return _flushPromise;
     }
-    _flushPromise = runFlushLoop().finally(() => {
-        _flushPromise = null;
-    });
+    _flushPromise = runFlushLoop();
     return _flushPromise;
 }
 

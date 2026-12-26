@@ -1732,32 +1732,28 @@ function processShelves(shelfElements) {
         if (!text) return;
         evaluatedShelves.add(shelf);
 
-        // JS fallback for Shorts shelves (CSS :has-text is not valid browser CSS)
+        let hideReason = '';
         if (settings.blockShorts && text.includes('shorts')) {
-            shelf.style.display = 'none';
-            console.log('[Wallgarden] Hid shelf: "Shorts"');
-            return; // No need to check further
+            hideReason = 'Shorts';
+        } else if (settings.blockPeopleAlsoWatched && text.includes('people also watched')) {
+            hideReason = 'People also watched';
+        } else if (settings.blockShortsRemix && text.includes('shorts remixing')) {
+            hideReason = 'Shorts remixing this video';
+        } else if (settings.blockBreakingNews && text.includes('breaking news')) {
+            hideReason = 'Breaking News';
+        } else if (settings.blockTrending && text.includes('trending')) {
+            hideReason = 'Trending';
+        } else if (settings.blockMoviesShows && (text.includes('movies') || text.includes('shows'))) {
+            hideReason = 'Movies & Shows';
         }
 
-        if (settings.blockPeopleAlsoWatched && text.includes('people also watched')) {
+        if (hideReason) {
             shelf.style.display = 'none';
-            console.log('[Wallgarden] Hid shelf: "People also watched"');
-        }
-        if (settings.blockShortsRemix && text.includes('shorts remixing')) {
-            shelf.style.display = 'none';
-            console.log('[Wallgarden] Hid shelf: "Shorts remixing this video"');
-        }
-        if (settings.blockBreakingNews && text.includes('breaking news')) {
-            shelf.style.display = 'none';
-            console.log('[Wallgarden] Hid shelf: "Breaking News"');
-        }
-        if (settings.blockTrending && text.includes('trending')) {
-            shelf.style.display = 'none';
-            console.log('[Wallgarden] Hid shelf: "Trending"');
-        }
-        if (settings.blockMoviesShows && (text.includes('movies') || text.includes('shows'))) {
-            shelf.style.display = 'none';
-            console.log('[Wallgarden] Hid shelf: "Movies & Shows"');
+            if (shelf.dataset) shelf.dataset.wgHiddenShelf = '1';
+            console.log(`[Wallgarden] Hid shelf: "${hideReason}"`);
+        } else if (shelf.dataset && shelf.dataset.wgHiddenShelf) {
+            shelf.style.display = '';
+            delete shelf.dataset.wgHiddenShelf;
         }
     });
 }
@@ -1800,7 +1796,12 @@ function processVideos(videoElements) {
 
         const evalKey = currentId || `${channelText.toLowerCase()}::${titleText}`;
         if (hadPrevious && evaluatedVideos.get(videoEl) === evalKey) return;
-        if (hadPrevious) restoreRecycledCard(videoEl);
+        const wasHiddenByWg = !!(
+            hadPrevious ||
+            (videoEl.dataset && videoEl.dataset.wgHidden) ||
+            (videoEl.querySelector && videoEl.querySelector(':scope > .wg-blocked-badge'))
+        );
+        if (wasHiddenByWg) restoreRecycledCard(videoEl);
         if (videoEl.style && videoEl.style.display === 'none') return;
 
         evaluatedVideos.set(videoEl, evalKey);
