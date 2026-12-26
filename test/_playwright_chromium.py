@@ -12,7 +12,7 @@ import re
 
 _REV_RE = re.compile(r"chromium(?:_headless_shell)?-(\d+)(?:[/\\]|$)")
 _CACHE_PATTERNS = (
-    "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+    "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell",
     "chromium_headless_shell-*/chrome-linux/headless_shell",
     "chromium-*/chrome-linux*/chrome",
 )
@@ -24,11 +24,14 @@ def _revision_key(path):
 
 
 def find_cached_chromium(cache_root=None):
-    root = pathlib.Path(
-        cache_root
-        or os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
-        or (pathlib.Path.home() / ".cache" / "ms-playwright")
-    )
+    if cache_root:
+        root = pathlib.Path(cache_root)
+    elif os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        root = pathlib.Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base_cache = pathlib.Path(xdg) if xdg else (pathlib.Path.home() / ".cache")
+        root = base_cache / "ms-playwright"
     for pattern in _CACHE_PATTERNS:
         matches = sorted(glob.glob(str(root / pattern)), key=_revision_key)
         if matches:

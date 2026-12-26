@@ -62,3 +62,19 @@ def test_launch_reraises_non_missing_executable_errors(monkeypatch):
     p.chromium.launch.side_effect = RuntimeError("sandbox permission denied")
     with pytest.raises(RuntimeError, match="sandbox permission denied"):
         launcher.launch_chromium(p)
+
+
+def test_find_cached_chromium_honors_xdg_cache_home(tmp_path, monkeypatch):
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    full_bin = tmp_path / "ms-playwright/chromium-1248/chrome-linux64/chrome"
+    full_bin.parent.mkdir(parents=True, exist_ok=True)
+    full_bin.write_text("")
+    assert launcher.find_cached_chromium() == str(full_bin)
+
+
+def test_find_cached_chromium_supports_linux_arm64_headless_shell(tmp_path):
+    arm_shell = tmp_path / "chromium_headless_shell-1248/chrome-headless-shell-linux-arm64/chrome-headless-shell"
+    arm_shell.parent.mkdir(parents=True, exist_ok=True)
+    arm_shell.write_text("")
+    assert launcher.find_cached_chromium(str(tmp_path)) == str(arm_shell)
