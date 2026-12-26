@@ -426,10 +426,22 @@ def test_bridge_stop_tokens_block_false_niche_bridges():
                 "t": now_ms,
                 "v": {"discoveryTopic": "ceramic glaze shorts", "channelId": "UCceramics"},
             },
+            "v3": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze live-stream", "channelId": "UCceramics"},
+            },
+            "v4": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "raku firing 1080p", "channelId": "UCceramics"},
+            },
         },
         "topicSignals": {
             "skateboard tricks live": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "skateboard tricks shorts": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard live-stream": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard 1080p": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
         },
     }
@@ -438,10 +450,9 @@ def test_bridge_stop_tokens_block_false_niche_bridges():
     frontier = {r["topic"] for r in ranking["exploreFrontier"]}
     assert by_topic["wood ash glaze"]["ppr"] > 0
     assert "wood ash glaze" in frontier
-    assert by_topic["skateboard tricks live"]["ppr"] == 0.0
-    assert by_topic["skateboard tricks shorts"]["ppr"] == 0.0
-    assert "skateboard tricks live" not in frontier
-    assert "skateboard tricks shorts" not in frontier
+    for bad in ("skateboard tricks live", "skateboard tricks shorts", "skateboard live-stream", "skateboard 1080p"):
+        assert by_topic[bad]["ppr"] == 0.0, bad
+        assert bad not in frontier, bad
 
 
 def test_channel_cooccurrence_edges_bridge_topics_from_same_channel():
@@ -476,6 +487,13 @@ def test_channel_cooccurrence_edges_bridge_topics_from_same_channel():
     cross_ns = _run({"channelId": "studio"}, {"channelName": "studio"})
     assert cross_ns["sourdough hydration"]["ppr"] == diff_id["sourdough hydration"]["ppr"]
 
+    # Synthetic placeholder channel names do not create false co-occurrence edges.
+    no_ch = _run({}, {})
+    for placeholder in ("YouTube Curation", "Unknown Channel"):
+        ph = _run({"channelName": placeholder}, {"channelName": placeholder})
+        assert ph["sourdough hydration"]["ppr"] == no_ch["sourdough hydration"]["ppr"]
+        assert ph["sourdough starter"]["ppr"] == no_ch["sourdough starter"]["ppr"]
+
 
 def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
     for bad in (
@@ -494,13 +512,17 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "lyric video",
         "adele hello lyrics",
         "adele hello (lyrics)",
+        "adele hello (music video)",
+        "adele hello (audio)",
         "adele hello lyrics hd",
         "prince purple rain music video",
+        "prince purple rain music video hd",
         "pixar vs dreamworks",
         "rust vs. go",
         "beatles queen mashup",
         "beatles queen mash-up",
         "seinfeld pilot clip",
+        "seinfeld best clips",
         "seinfeld part #2",
         "seinfeld episode #12",
         "seinfeld ep 12",

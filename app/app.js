@@ -1269,7 +1269,7 @@ function initSmartFeed() {
         // Capped at 2: graph injection bypasses pool hygiene, so it is charged
         // against the explore budget rather than added on top of it.
         const graphSuggestions = graphGetRelatedForDiscovery(state.ontologyGraph, recentLiked, 2)
-            .filter(t => !isBurned(t));
+            .filter(t => !isBurned(t) && !isPurgeableNoisyTopic(t, findStateTopic(normalizeTopic(t))));
         graphSuggestions.forEach((topic, i) => {
             if (!state.smartFeedTopicsQueue.includes(topic)) {
                 const insertPos = Math.min(i * 3, state.smartFeedTopicsQueue.length);
@@ -3029,7 +3029,7 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
 const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
-const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*lyrics?\s*[\)\]]|\blyrics?(?:\s+(?:hd|4k|hq|audio|video))?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bclip\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video$)/i;
+const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:music\s+video|audio|lyrics?)\s*[\)\]]|\blyrics?(?:\s+(?:hd|4k|hq|audio|video))?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bclips?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s+(?:hd|4k|hq))?\s*$)/i;
 const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
 function isNoisyArtifactTopic(phrase) {
     const norm = normalizeTopic(phrase);
@@ -3040,13 +3040,10 @@ function isSkippedMinedPhrase(phrase, prior) { return !phrase || isBurned(phrase
 function copyRetiredFields(rec2, prev) {
     if (!prev || !isTopicRetired(prev)) return;
     rec2.retiredAt = prev.retiredAt; rec2.retiredBy = prev.retiredBy; rec2.role = "adjacent"; rec2.bornRole = "adjacent";
-    if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil;
-    if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt;
-    if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
+    if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil; if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt; if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
 }
-function existingTopicsForMining(limit = 50) {
-    return (state.topics || []).filter(t => t && t.phrase && t.weight > 0 && !isTooBroadTopic(t.phrase) && !isNoisyArtifactTopic(t.phrase)).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, limit).map(t => t.phrase);
-}
+function isEligibleMiningTopic(phrase) { const norm = normalizeTopic(phrase); if (!norm || isNoisyArtifactTopic(norm)) return false; const rule = broadTopicRule(norm); return rule === "" || NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a)) || (rule === "single-token" && norm.length > 1 && !/^\d+$/.test(norm) && !BROAD_ERA_TOKEN_RE.test(norm) && !BROAD_FORMAT_TOKEN_RE.test(norm) && !BROAD_FORMAT_WORDS.has(norm) && !BROAD_GENERIC_MODS.has(norm) && !BROAD_UMBRELLA_FAMILY.has(norm)); }
+function existingTopicsForMining(limit = 50) { return (state.topics || []).filter(t => t && t.phrase && t.weight > 0 && isEligibleMiningTopic(t.phrase)).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, limit).map(t => t.phrase); }
 
 function looksLikeVideoTitle(phrase) {
     // Real topics are 1-4 words by prompt contract; video titles are longer and
@@ -3090,6 +3087,7 @@ function purgeUnearnedTopics() {
             const ns = new Set(droppedNoisy.map(normalizeTopic));
             if (Array.isArray(state.smartFeedTopicsQueue)) state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(q => !ns.has(normalizeTopic(q)));
             if (Array.isArray(state.likedTopics)) { state.likedTopics = state.likedTopics.filter(lt => !ns.has(normalizeTopic(lt))); saveLikedTopics(); }
+            if (Array.isArray(state.agentQueue)) { state.agentQueue = state.agentQueue.filter(j => !(j && j.type === "expand_topic" && ns.has(normalizeTopic(j.key || (j.payload && (j.payload.topic || j.payload.seed)))))); saveAgentQueue(); }
         }
     }
     // Retire (demote, never delete) broad topics with no earned evidence.
@@ -3198,8 +3196,8 @@ function resetDiscoveryFeed(opts) {
             phrase: prev ? prev.phrase : k,
             weight,
             addedAt: (prev && prev.addedAt) || now,
-            origin: (likes > 0 || (prev && prev.origin === "like-mined")) ? "like-mined"
-                : (prev && prev.origin === "hand") ? "hand" : "engaged",
+            origin: (prev && prev.origin === "hand") ? "hand"
+                : (likes > 0 || (prev && prev.origin === "like-mined")) ? "like-mined" : "engaged",
             role,
             bornRole
         };
@@ -10167,11 +10165,11 @@ function revokeChannelNegative(channelName, channelId) {
 }
 
 /** Music topic: a genre phrase (not a how-to/podcast/review shape) or a seeded music genre. */
+const WG_NON_MUSIC_COMPOUND_RE = /\b(?:rock\s+climbing|metal\s+(?:working|casting|detecting|fabrication)|house\s+(?:framing|plants?|renovation|cleaning|building)|soul\s+food|folk\s+(?:art|medicine)|trap\s+shooting|country\s+(?:living|roads?))\b/i;
 function isMusicDiscoveryTopic(topic) {
     const t = String(topic || "").trim().toLowerCase();
-    if (!t) return false;
-    if (WG_MUSIC_GENRE_RE.test(t) && !WG_NON_MUSIC_PREFIX_RE.test(t)) return true;
-    return (getMusicSeeds().genres || []).includes(t);
+    if (!t || WG_NON_MUSIC_COMPOUND_RE.test(t)) return false;
+    return ((/\bmusic\s+videos?\b/.test(t) || WG_MUSIC_GENRE_RE.test(t)) && !WG_NON_MUSIC_PREFIX_RE.test(t)) || (getMusicSeeds().genres || []).includes(t);
 }
 
 /**
@@ -11869,7 +11867,7 @@ async function generateBrainstormTopics(append, numRequests = 1) {
  * weight-2 topic before it had earned anything.
  */
 async function generateTopicsForSeeds(seeds, budget, strongestReason) {
-    const cleanSeeds = (seeds || []).map(normalizeTopic).filter(Boolean);
+    const cleanSeeds = (seeds || []).map(normalizeTopic).filter(s => s && !isPurgeableNoisyTopic(s, findStateTopic(s)));
     // Expansions of something the user PLAYED or OPENED are adjacent; ones
     // that only accumulated impressions are the weaker evidence — explore.
     const bornRole = strongestReason === "imp" ? "explore" : "adjacent";
@@ -13384,16 +13382,11 @@ async function fetchVideosForTopic(topic, opts) {
         }
     }
     
-    if (videos.length > 0) { if (state.currentProfile === startProfile && _preloadGeneration === startGen) checkTopicSupplyQuality(topic, videos); return gateAndRankDiscoveryVideos(videos, topic, policy); }
+    if (videos.length > 0) { if (state.currentProfile === startProfile && _preloadGeneration === startGen) { checkTopicSupplyQuality(topic, videos); if (isBurned(topic)) return []; } return gateAndRankDiscoveryVideos(videos, topic, policy); }
     return [];
 }
 
-function isProtectedCoreTopic(topic) {
-    const norm = normalizeTopic(topic);
-    if (!norm) return true;
-    const entry = findStateTopic(norm);
-    return (entry && entry.origin === "hand") || !!getLikedChannelAffinity().has(norm);
-}
+function isProtectedCoreTopic(topic) { const norm = normalizeTopic(topic); if (!norm) return true; const entry = findStateTopic(norm); return (entry && entry.origin === "hand") || !!getLikedChannelAffinity().has(norm); }
 
 function checkTopicSupplyQuality(topic, videos) {
     const norm = normalizeTopic(topic);

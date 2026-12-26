@@ -38,7 +38,8 @@ STOPWORDS = frozenset("the a an of and for in on to with at by from into over un
 _BROAD_FORMAT_WORDS = frozenset("video videos music audio song songs track tracks album albums mix mixes playlist playlists beat beats remix remixes official visualizer live full hd 4k clip clips short shorts reel reels highlight highlights compilation compilations content media channel youtube podcast podcasts interview interviews vlog vlogs stream streamer streaming commentary reaction reactions review reviews tutorial tutorials guide guides tips tricks hacks ideas basics 101 overview intro introduction explained documentary documentaries film films movie movies show shows series television tv episode episodes special specials routine performance performances release roundup coverage story stories news update updates challenge viral trending exclusive anthem exposed minute minutes hour hours second seconds duration length extended long form feature part parts solo discography record records soundtrack soundtracks theme cover session sessions recording recordings demo".split())
 BRIDGE_STOP_TOKENS = _BROAD_FORMAT_WORDS | frozenset("guide review live music game code show clip clips part alternate takes method methods analysis techniques beginner intro tutorial explained comparison vs standard anthem single singles remix track 2000s 90s 80s 2014".split())
 CHANNEL_COOCCURRENCE_CAP = 20
-_NOISY_ARTIFACT_TOPIC_RE = re.compile(r"(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*lyrics?\s*[\)\]]|\blyrics?(?:\s+(?:hd|4k|hq|audio|video))?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bclip\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video$)", re.IGNORECASE)
+_NOISY_ARTIFACT_TOPIC_RE = re.compile(r"(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:music\s+video|audio|lyrics?)\s*[\)\]]|\blyrics?(?:\s+(?:hd|4k|hq|audio|video))?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bclips?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s+(?:hd|4k|hq))?\s*$)", re.IGNORECASE)
+_PLACEHOLDER_CHANNEL_NAMES = frozenset({"youtube curation", "unknown channel"})
 _NOISY_ACADEMIC_SUFFIX_RE = re.compile(r"\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$", re.IGNORECASE)
 _NOISY_ARTIFACT_ALLOWLIST = ("finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis")
 _BROAD_ERA_MEDIA_WORDS = frozenset("music video videos film films movie movies tv television song songs album albums audio mix soundtrack mixes soundtracks beat beats track tracks".split())
@@ -132,10 +133,9 @@ def is_broad_or_noisy_topic(phrase: str) -> bool:
 def _channel_key(video_meta: dict) -> str:
     for prefix, field in (("id:", "channelId"), ("name:", "channelName")):
         raw = video_meta.get(field)
-        if isinstance(raw, str) and raw.strip():
-            key = normalize_phrase(raw)
-            if key:
-                return prefix + key
+        key = normalize_phrase(raw) if isinstance(raw, str) and raw.strip() else ""
+        if key and not (field == "channelName" and key in _PLACEHOLDER_CHANNEL_NAMES):
+            return prefix + key
     return ""
 
 
@@ -156,8 +156,9 @@ def _add_token_overlap_edges(adj: dict[str, dict[str, float]], all_topics: set[s
     by_token: dict[str, list[str]] = defaultdict(list)
     for topic in all_topics:
         for tok in tokenize_topic(topic):
-            if tok not in BRIDGE_STOP_TOKENS:
-                by_token[tok].append(topic)
+            if tok in BRIDGE_STOP_TOKENS or _BROAD_FORMAT_TOKEN_RE.match(tok) or ("-" in tok and all(p in BRIDGE_STOP_TOKENS or p in STOPWORDS for p in tok.split("-") if p)):
+                continue
+            by_token[tok].append(topic)
     for members in by_token.values():
         if 2 <= len(members) <= 25:
             ew = 0.35 / math.sqrt(len(members))
