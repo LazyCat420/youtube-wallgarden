@@ -14,6 +14,8 @@ from brain_graph import (
     extract_discriminating_facets,
     extract_music_likes_feed,
     ground_topics_algorithmically,
+    is_broad_or_noisy_topic,
+    rank_brain_topics,
 )
 from main import _merge_channel_profiles, _merge_fields, _syncable_fields
 from signal_merge import _as_epoch_ms, _merge_max_dict
@@ -408,6 +410,250 @@ def test_extract_discriminating_facets_excludes_burned_from_extra_positive():
     )
     assert res["protectedAnchors"] == ["bbq"]
     assert "vegan" in res["rejectedFacets"]
+
+
+def test_bridge_stop_tokens_block_false_niche_bridges():
+    now_ms = 1_700_000_000_000
+    doc = {
+        "ratings": {
+            "v1": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze live", "channelId": "UCceramics"},
+            },
+            "v2": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze shorts", "channelId": "UCceramics"},
+            },
+            "v3": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze live-stream", "channelId": "UCceramics"},
+            },
+            "v4": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "raku firing 1080p", "channelId": "UCceramics"},
+            },
+            "v5": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze 4k-60fps", "channelId": "UCceramics"},
+            },
+        },
+        "topicSignals": {
+            "skateboard tricks live": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard tricks shorts": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard live-stream": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard 1080p": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard 4k-60fps": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+        },
+    }
+    ranking = rank_brain_topics(doc, n=20, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in ranking["recommendations"]}
+    frontier = {r["topic"] for r in ranking["exploreFrontier"]}
+    assert by_topic["wood ash glaze"]["ppr"] > 0
+    assert "wood ash glaze" in frontier
+    for bad in ("skateboard tricks live", "skateboard tricks shorts", "skateboard live-stream", "skateboard 1080p", "skateboard 4k-60fps"):
+        assert by_topic[bad]["ppr"] == 0.0, bad
+        assert bad not in frontier, bad
+
+
+def test_channel_cooccurrence_edges_bridge_topics_from_same_channel():
+    now_ms = 1_700_000_000_000
+    day = 86400 * 1000
+
+    def _run(v1_meta, v2_meta):
+        doc = {
+            "ratings": {
+                "v1": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "raku firing", **v1_meta}},
+                "v2": {"r": 5, "t": now_ms - 180 * day, "v": {"discoveryTopic": "sourdough hydration", **v2_meta}},
+            },
+            "topicSignals": {
+                "sourdough starter": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            },
+        }
+        return {r["topic"]: r for r in rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)["recommendations"]}
+
+    # Same channelId propagates PPR from fresh like -> stale co-channel topic -> frontier neighbor.
+    same_id = _run({"channelId": "UCmaker"}, {"channelId": "UCmaker"})
+    diff_id = _run({"channelId": "UCmaker"}, {"channelId": "UCother"})
+    assert same_id["sourdough hydration"]["ppr"] > diff_id["sourdough hydration"]["ppr"]
+    assert same_id["sourdough starter"]["ppr"] > diff_id["sourdough starter"]["ppr"]
+
+    # Same channelName fallback (no channelId) also propagates PPR vs different channelName.
+    same_name = _run({"channelName": "Craft House"}, {"channelName": "Craft House"})
+    diff_name = _run({"channelName": "Craft House"}, {"channelName": "Other House"})
+    assert same_name["sourdough hydration"]["ppr"] > diff_name["sourdough hydration"]["ppr"]
+    assert same_name["sourdough starter"]["ppr"] > diff_name["sourdough starter"]["ppr"]
+
+    # Prefixing prevents a channelId from colliding with an identically-named channelName.
+    cross_ns = _run({"channelId": "studio"}, {"channelName": "studio"})
+    assert cross_ns["sourdough hydration"]["ppr"] == diff_id["sourdough hydration"]["ppr"]
+
+    # Synthetic placeholder channel names do not create false co-occurrence edges.
+    no_ch = _run({}, {})
+    for placeholder in ("YouTube Curation", "Unknown Channel"):
+        ph = _run({"channelName": placeholder}, {"channelName": placeholder})
+        assert ph["sourdough hydration"]["ppr"] == no_ch["sourdough hydration"]["ppr"]
+        assert ph["sourdough starter"]["ppr"] == no_ch["sourdough starter"]["ppr"]
+
+
+def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
+    for bad in (
+        "pop music",
+        "trap music",
+        "electronic dance music",
+        "comedy performance",
+        "gardening",
+        "software engineering",
+        "music video",
+        "hip hop",
+        "video games",
+        "official audio",
+        "prince official video",
+        "official lyrics video",
+        "lyric video",
+        "adele hello lyrics",
+        "adele hello (lyrics)",
+        "adele hello (music video)",
+        "hello (music video hd)",
+        "adele hello (audio)",
+        "hello (visualizer)",
+        "adele hello [video]",
+        "adele hello lyrics hd",
+        "prince purple rain music video",
+        "prince purple rain music video hd",
+        "pixar vs dreamworks",
+        "rust vs. go",
+        "rust-vs-go",
+        "rust vs.go",
+        "c++ vs rust",
+        "日本 vs 韓国",
+        "beatles queen mashup",
+        "beatles queen mash-up",
+        "seinfeld pilot clip",
+        "seinfeld pilot clip hd",
+        "seinfeld clip (hd)",
+        "seinfeld pilot (clip)",
+        "seinfeld [clip] hd",
+        "seinfeld (clip) [hd]",
+        "seinfeld best clips",
+        "twitch streamer clips",
+        "seinfeld part #2",
+        "seinfeld episode #12",
+        "seinfeld ep 12",
+        "one piece s01e100",
+        "short form",
+        "video game commentary",
+        "large language model development",
+        "solo track",
+        "jazz standard",
+        "90s anthem",
+        "seinfeld bloopers",
+        "alternate takes",
+        "streamer clips",
+        "coffee",
+        "stocks",
+    ):
+        assert is_broad_or_noisy_topic(bad) is True, bad
+    for good in (
+        "ceramic glaze chemistry",
+        "raku kiln reduction",
+        "ambient techno",
+        "70s music videos",
+        "90s music videos",
+        "music video editing",
+        "vs code extensions",
+        "vintage hair clips",
+        "90s skate clips",
+        "90s horror movie clips",
+        "70s kung-fu movie clips",
+        "lo-fi hip hop",
+        "music theory",
+        "rust game development",
+        "aquascaping",
+        "fermentation",
+        "high performance computing",
+        "керамическая глазурь",
+    ):
+        assert is_broad_or_noisy_topic(good) is False, good
+
+    now_ms = 1_700_000_000_000
+    doc = {
+        "ratings": {
+            "v1": {
+                "r": 5,
+                "t": now_ms,
+                "v": {
+                    "discoveryTopic": "ceramic glaze chemistry",
+                    "matchedTopics": ["ceramic glaze chemistry", "pop music", "prince official audio", "pixar vs dreamworks"],
+                },
+            },
+        },
+        "topicSignals": {
+            "trap music": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "streamer clips": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+        },
+    }
+    ranking = rank_brain_topics(doc, n=20, now_ms=now_ms, deterministic=True)
+    rec_topics = {r["topic"] for r in ranking["recommendations"]}
+    frontier_topics = {r["topic"] for r in ranking["exploreFrontier"]}
+    for bad in ("pop music", "prince official audio", "pixar vs dreamworks", "trap music", "streamer clips"):
+        assert bad not in rec_topics
+        assert bad not in frontier_topics
+    assert "ceramic glaze chemistry" in rec_topics
+    assert "wood ash glaze" in frontier_topics
+
+
+def test_single_video_unengaged_spike_dampened_below_engaged_or_multi_like():
+    now_ms = 1_700_000_000_000
+    day = 86400 * 1000
+    # Branch 1: engaged (plays > 0) outranks 1-video unengaged spike.
+    doc_engaged = {
+        "ratings": {
+            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "fidget spinner tricks"}},
+            "v_engaged": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "ceramic glaze chemistry"}},
+        },
+        "topicSignals": {
+            "ceramic glaze chemistry": {"t": now_ms, "c": {"cA": {"imp": 2, "play": 1, "open": 0}}, "f": {}},
+        },
+    }
+    by_eng = {r["topic"]: r for r in rank_brain_topics(doc_engaged, n=10, now_ms=now_ms, deterministic=True)["recommendations"]}
+    assert by_eng["ceramic glaze chemistry"]["ppr"] > by_eng["fidget spinner tricks"]["ppr"]
+    assert by_eng["ceramic glaze chemistry"]["score"] > by_eng["fidget spinner tricks"]["score"]
+
+    # Branch 2: >=2 likes with 0 plays/opens (2x 30d-decayed = 1.0 total weight) outranks
+    # 1 fresh unengaged like of identical total weight (1.0) because 2.0x > 1.1x seed multiplier.
+    # Include enough background topics so PPR stays below the 1/15 saturation cap.
+    doc_multi = {
+        "ratings": {
+            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "fidget spinner tricks"}},
+            "v_m1": {"r": 5, "t": now_ms - 30 * day, "v": {"discoveryTopic": "raku kiln reduction"}},
+            "v_m2": {"r": 5, "t": now_ms - 30 * day, "v": {"discoveryTopic": "raku kiln reduction"}},
+            **{f"v_bg{i}": {"r": 5, "t": now_ms, "v": {"discoveryTopic": f"orchard pruning topic {i}"}} for i in range(25)},
+        },
+    }
+    by_multi = {r["topic"]: r for r in rank_brain_topics(doc_multi, n=30, now_ms=now_ms, deterministic=True)["recommendations"]}
+    assert by_multi["raku kiln reduction"]["ppr"] > by_multi["fidget spinner tricks"]["ppr"]
+    assert by_multi["raku kiln reduction"]["score"] > by_multi["fidget spinner tricks"]["score"]
+
+
+def test_plural_show_clips_rejected():
+    for bad in ("seinfeld pilot clips", "sitcom scene clips", "standup clips", "late night monologue clips"):
+        assert is_broad_or_noisy_topic(bad) is True, bad
+    for good in ("vintage hair clips", "90s skate clips", "90s horror movie clips", "70s kung-fu movie clips"):
+        assert is_broad_or_noisy_topic(good) is False, good
+
+
+def test_finale_and_bracketed_plural_clips_rejected():
+    for bad in ("seinfeld finale clips", "seinfeld pilot (clips)", "sitcom outtakes clips", "season deleted clips"):
+        assert is_broad_or_noisy_topic(bad) is True, bad
+    for good in ("vintage hair clips", "90s skate clips", "90s horror movie clips", "70s kung-fu movie clips"):
+        assert is_broad_or_noisy_topic(good) is False, good
 
 
 if __name__ == "__main__":

@@ -1269,7 +1269,7 @@ function initSmartFeed() {
         // Capped at 2: graph injection bypasses pool hygiene, so it is charged
         // against the explore budget rather than added on top of it.
         const graphSuggestions = graphGetRelatedForDiscovery(state.ontologyGraph, recentLiked, 2)
-            .filter(t => !isBurned(t));
+            .filter(t => !isBurned(t) && !isPurgeableNoisyTopic(t, findStateTopic(normalizeTopic(t))));
         graphSuggestions.forEach((topic, i) => {
             if (!state.smartFeedTopicsQueue.includes(topic)) {
                 const insertPos = Math.min(i * 3, state.smartFeedTopicsQueue.length);
@@ -2491,13 +2491,13 @@ function sweepExpiredCachesOnBoot(rawChannels, rawTopics, rawBlocked) {
     // Discard expired cached suggestions older than 3 days or belonging to ignored topics.
     (state.smartFeedSuggestionPool || []).forEach(v => { delete v._score; delete v._matchedTopics; });
     const threeDaysAgo = now - (3 * 24 * 60 * 60 * 1000);
-    const poolLikeCounts = buildTopicLikeCounts();
+    const poolLikeCounts = buildTopicLikeCounts(), poolLikedChans = new Set(getLikedChannelAffinity().keys());
     const initialPoolSize = state.smartFeedSuggestionPool.length;
     state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(v => {
         if (!v.crawledAt || v.crawledAt <= threeDaysAgo) return false;
         const vt = normalizeTopic(v._topic || v.discoveryTopic || "");
         if (vt && isIgnoredTopic(vt, poolLikeCounts)) return false;
-        return true;
+        return !discoveryQualityFloorReason(v, { gossipMusicTopic: isMusicDiscoveryTopic(vt), likedChannelSupply: false }, poolLikedChans.has((v.channelName || "").toLowerCase()));
     });
     if (state.smartFeedSuggestionPool.length !== initialPoolSize) {
         debug(`[Smart Feed] Discarded ${initialPoolSize - state.smartFeedSuggestionPool.length} expired/ignored suggestions.`);
@@ -2835,7 +2835,7 @@ function saveChannels() {
 // earned is kept: mined-from-a-like (10/6), hand-added, tier-A brainstormed (8),
 // and every negative weight (a burn is a decision too).
 // v4 retires (demotes to adjacent, keeps the record) instead of deleting.
-const TOPIC_PURGE_VERSION = 4;
+const TOPIC_PURGE_VERSION = 5;
 const TOPIC_RETIRE = { minImpressions: 8, likeFloor: 0.25, weight: 6, retireTtlMs: 30 * 86400e3, probeEvery: 4, maxRetireShare: 0.10, probeCooldownMs: 7 * 86400e3 };
 
 /** Retired and not yet expired: a retirement lapses after retireTtlMs. */
@@ -2884,22 +2884,7 @@ function markTopicRetired(t) {
 const BROAD_FORMAT_WORDS = new Set("video videos music audio song songs track tracks album albums mix mixes playlist playlists beat beats remix remixes official visualizer live full hd 4k clip clips short shorts reel reels highlight highlights compilation compilations content media channel youtube podcast podcasts interview interviews vlog vlogs stream streamer streaming commentary reaction reactions review reviews tutorial tutorials guide guides tips tricks hacks ideas basics 101 overview intro introduction explained documentary documentaries film films movie movies show shows series television tv episode episodes special specials routine performance performances release roundup coverage story stories news update updates challenge viral trending exclusive anthem exposed minute minutes hour hours second seconds duration length extended long form feature part parts solo discography record records soundtrack soundtracks theme cover session sessions recording recordings demo".split(" "));
 const BROAD_ERA_MEDIA_WORDS = new Set("music video videos film films movie movies tv television song songs album albums audio mix soundtrack mixes soundtracks beat beats track tracks".split(" "));
 const BROAD_GENERIC_MODS = new Set("the a an of in for with and or to on at by from best top new old good great big small high low modern classic real true local global world general basic advanced simple easy quick fast slow deep how why what diy home daily weekly popular famous experimental instrumental indie alternative mainstream digital online social public free open personal pro techniques technique methods method skills skill style styles design designs making make build building creation development engineering science theory history culture art arts craft industry market business analysis research study studies management systems system principles fundamentals essentials optimization optimizing processing maintenance solutions solution strategy strategies patterns profile profiles lifestyle living aesthetic vibes mood focus relaxing chill funny weird crazy celebrity star random misc stuff things level stage experience truth impact ratio comparison mishap accident varieties variety types kinds way ways future past early sustainable eco friendly minimalist outdoor indoor natural fine fun thing topic anything something whatever ten ever some days one first".split(" "));
-const BROAD_UMBRELLA_FAMILY = new Map([
-    ["pop", "pop"], ["rock", "rock"], ["rap", "hiphop"], ["hip", "hiphop"], ["hop", "hiphop"], ["jazz", "jazz"], ["blues", "blues"], ["metal", "metal"], ["punk", "punk"], ["folk", "folk"],
-    ["country", "country"], ["soul", "soul"], ["funk", "funk"], ["disco", "disco"], ["techno", "techno"], ["house", "house"], ["trance", "trance"], ["ambient", "ambient"], ["trap", "trap"], ["electronic", "electronic"],
-    ["edm", "electronic"], ["dance", "electronic"], ["classical", "classical"], ["reggae", "reggae"], ["club", "club"], ["comedy", "comedy"], ["standup", "comedy"], ["stand", "comedy"], ["up", "comedy"], ["skit", "comedy"],
-    ["humor", "comedy"], ["satire", "comedy"], ["drama", "drama"], ["horror", "horror"], ["action", "action"], ["fantasy", "fantasy"], ["anime", "anime"], ["animation", "animation"], ["cartoon", "animation"], ["gaming", "gaming"],
-    ["game", "gaming"], ["games", "gaming"], ["esports", "gaming"], ["hero", "gaming"], ["tech", "tech"], ["technology", "tech"], ["software", "software"], ["hardware", "hardware"], ["computer", "tech"], ["computers", "tech"],
-    ["computing", "tech"], ["programming", "software"], ["coding", "software"], ["code", "software"], ["developer", "software"], ["ai", "ai"], ["web", "web"], ["app", "software"], ["data", "data"], ["gardening", "gardening"],
-    ["garden", "gardening"], ["plants", "plants"], ["plant", "plants"], ["cooking", "cooking"], ["cook", "cooking"], ["food", "food"], ["baking", "baking"], ["dining", "food"], ["snack", "food"], ["snacks", "food"],
-    ["drink", "drink"], ["drinks", "drink"], ["coffee", "coffee"], ["tea", "tea"], ["kitchen", "cooking"], ["recipe", "cooking"], ["recipes", "cooking"], ["fitness", "fitness"], ["workout", "fitness"], ["health", "health"],
-    ["wellness", "health"], ["sports", "sports"], ["sport", "sports"], ["fishing", "fishing"], ["hunting", "hunting"], ["camping", "camping"], ["travel", "travel"], ["fashion", "fashion"], ["beauty", "beauty"], ["makeup", "beauty"],
-    ["shopping", "shopping"], ["cars", "cars"], ["car", "cars"], ["auto", "cars"], ["automotive", "cars"], ["finance", "finance"], ["investing", "finance"], ["money", "finance"], ["economy", "finance"], ["stocks", "finance"],
-    ["stock", "finance"], ["crypto", "crypto"], ["consumer", "finance"], ["politics", "politics"], ["political", "politics"], ["law", "law"], ["crime", "crime"], ["police", "police"], ["military", "military"], ["war", "war"],
-    ["education", "education"], ["learning", "education"], ["math", "math"], ["physics", "physics"], ["chemistry", "chemistry"], ["biology", "biology"], ["nature", "nature"], ["animals", "animals"], ["space", "space"], ["photography", "photography"],
-    ["writing", "writing"], ["reading", "reading"], ["books", "books"], ["painting", "painting"], ["drawing", "drawing"], ["pottery", "pottery"], ["woodworking", "woodworking"], ["electronics", "electronics"], ["mechanics", "mechanics"], ["architecture", "architecture"],
-    ["aerospace", "aerospace"], ["farm", "farm"], ["equipment", "equipment"], ["entertainment", "entertainment"], ["scam", "scam"], ["vinyl", "vinyl"], ["grilling", "cooking"], ["bread", "bread"], ["meat", "meat"], ["spice", "spice"]
-]);
+const BROAD_UMBRELLA_FAMILY = new Map("pop:pop rock:rock rap:hiphop hip:hiphop hop:hiphop jazz:jazz blues:blues metal:metal punk:punk folk:folk country:country soul:soul funk:funk disco:disco techno:techno house:house trance:trance ambient:ambient trap:trap electronic:electronic edm:electronic dance:electronic classical:classical reggae:reggae club:club comedy:comedy standup:comedy stand:comedy up:comedy skit:comedy humor:comedy satire:comedy drama:drama horror:horror action:action fantasy:fantasy anime:anime animation:animation cartoon:animation gaming:gaming game:gaming games:gaming esports:gaming hero:gaming tech:tech technology:tech software:software hardware:hardware computer:tech computers:tech computing:tech programming:software coding:software code:software developer:software ai:ai web:web app:software data:data gardening:gardening garden:gardening plants:plants plant:plants cooking:cooking cook:cooking food:food baking:baking dining:food snack:food snacks:food drink:drink drinks:drink coffee:coffee tea:tea kitchen:cooking recipe:cooking recipes:cooking fitness:fitness workout:fitness health:health wellness:health sports:sports sport:sports fishing:fishing hunting:hunting camping:camping travel:travel fashion:fashion beauty:beauty makeup:beauty shopping:shopping cars:cars car:cars auto:cars automotive:cars finance:finance investing:finance money:finance economy:finance stocks:finance stock:finance crypto:crypto consumer:finance politics:politics political:politics law:law crime:crime police:police military:military war:war education:education learning:education math:math physics:physics chemistry:chemistry biology:biology nature:nature animals:animals space:space photography:photography writing:writing reading:reading books:books painting:painting drawing:drawing pottery:pottery woodworking:woodworking electronics:electronics mechanics:mechanics architecture:architecture aerospace:aerospace farm:farm equipment:equipment entertainment:entertainment scam:scam vinyl:vinyl grilling:cooking bread:bread meat:meat spice:spice".split(" ").map(p => p.split(":")));
 const BROAD_ERA_FAMILIES = new Set("pop rock hiphop jazz blues metal punk folk country soul funk disco techno house trance ambient trap electronic classical reggae club comedy drama horror action fantasy anime animation gaming fashion cars".split(" "));
 const BROAD_EXEMPT_COMPOUNDS = [/\bhigh[-\s]performance\s+computing\b/];
 const BROAD_ERA_TOKEN_RE = /^(\d{2}s|(19|20)\d{2}s?)$/;
@@ -3043,6 +3028,23 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
+const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
+const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:official\s+)?(?:audio|video|music\s+video|lyrics?\s+video|visualizer|lyrics?)(?:\s+(?:hd|4k|hq))?\s*[\)\]]|\blyrics?(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|(?:\b(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|pilot|episode|scene|scenes|sitcom|interview|monologue|standup|moment|moments|finale|premiere|season|outtake|outtakes|deleted)\s+clips)|[\(\[]\s*clips?(?:\s+(?:hd|4k|hq))?\s*[\)\]])(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)/i;
+const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
+function isNoisyArtifactTopic(phrase) {
+    const norm = normalizeTopic(phrase);
+    return !!norm && (NOISY_ARTIFACT_RE.test(norm) || (NOISY_ACADEMIC_SUFFIX_RE.test(norm) && !NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a))));
+}
+function isPurgeableNoisyTopic(phrase, rec) { return !(rec && rec.origin === "hand") && isNoisyArtifactTopic(phrase); }
+function isSkippedMinedPhrase(phrase, prior) { return !phrase || isBurned(phrase) || isPurgeableNoisyTopic(phrase, prior); }
+function copyRetiredFields(rec2, prev) {
+    if (!prev || !isTopicRetired(prev)) return;
+    rec2.retiredAt = prev.retiredAt; rec2.retiredBy = prev.retiredBy; rec2.role = "adjacent"; rec2.bornRole = "adjacent";
+    if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil; if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt; if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
+}
+function isEligibleMiningTopic(phrase) { const norm = normalizeTopic(phrase); if (!norm || isNoisyArtifactTopic(norm)) return false; const rule = broadTopicRule(norm); return rule === "" || NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a)) || (rule === "single-token" && norm.length > 1 && !/^\d+$/.test(norm) && !BROAD_ERA_TOKEN_RE.test(norm) && !BROAD_FORMAT_TOKEN_RE.test(norm) && !BROAD_FORMAT_WORDS.has(norm) && !BROAD_GENERIC_MODS.has(norm) && !BROAD_UMBRELLA_FAMILY.has(norm)); }
+function existingTopicsForMining(limit = 50) { return (state.topics || []).filter(t => t && t.phrase && t.weight > 0 && isEligibleMiningTopic(t.phrase)).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, limit).map(t => t.phrase); }
+
 function looksLikeVideoTitle(phrase) {
     // Real topics are 1-4 words by prompt contract; video titles are longer and
     // carry title-case punctuation the topic vocabulary never uses.
@@ -3074,7 +3076,21 @@ function purgeUnearnedTopics() {
             return true;                                          // tier-A/B
         });
     }
-    // v4: retire (demote, never delete) broad topics with no earned evidence.
+    const droppedNoisy = [];
+    if (done < 5) {
+        state.topics = (state.topics || []).filter(t => {
+            if (!t || !t.phrase) return false;
+            if (t.weight < 0 || t.origin === "hand" || !isNoisyArtifactTopic(t.phrase)) return true;
+            droppedNoisy.push(t.phrase); return false;
+        });
+        if (droppedNoisy.length) {
+            const ns = new Set(droppedNoisy.map(normalizeTopic));
+            if (Array.isArray(state.smartFeedTopicsQueue)) state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(q => !ns.has(normalizeTopic(q)));
+            if (Array.isArray(state.likedTopics)) { state.likedTopics = state.likedTopics.filter(lt => !ns.has(normalizeTopic(lt))); saveLikedTopics(); }
+            if (Array.isArray(state.agentQueue)) { state.agentQueue = state.agentQueue.filter(j => !(j && j.type === "expand_topic" && ns.has(normalizeTopic(j.key || (j.payload && (j.payload.topic || j.payload.seed)))))); saveAgentQueue(); }
+        }
+    }
+    // Retire (demote, never delete) broad topics with no earned evidence.
     // The sweep never refuses: over budget it retires the most-shown share and
     // defers the rest, so stamping the version here cannot freeze a refusal.
     const broadRes = retireBroadTopics({ dryRun: false });
@@ -3086,10 +3102,10 @@ function purgeUnearnedTopics() {
     // exactly what went, rather than take "cleaned up" on faith.
     persistField("topic_purge_log", {
         at: Date.now(), version: TOPIC_PURGE_VERSION, before, after: state.topics.length,
-        dropped, retiredBroad, deferred: deferredBroad
+        dropped, droppedNoisy, retiredBroad, deferred: deferredBroad
     });
     saveTopics();
-    console.log(`[Topics] Purged ${dropped.length} unearned topics, retired ${retiredBroad.length} broad, deferred ${deferredBroad} (${before} -> ${state.topics.length}). ` +
+    console.log(`[Topics] Purged ${dropped.length} unearned + ${droppedNoisy.length} noisy topics, retired ${retiredBroad.length} broad, deferred ${deferredBroad} (${before} -> ${state.topics.length}). ` +
                 `Inspect with JSON.parse(localStorage.getItem("${getProfileKey("topic_purge_log")}")).`);
 }
 
@@ -3157,6 +3173,7 @@ function resetDiscoveryFeed(opts) {
     earned.forEach(k => {
         if (negativeKeys.has(k)) return;
         const prev = previous.get(k);
+        if (isPurgeableNoisyTopic(k, prev)) return;
         const likes = likeCounts[k] || 0;
         const rec = (state.topicSignals || {})[k];
         const playProven = rec && rec.lastPlayAt && (now - rec.lastPlayAt) <= PROVEN_PLAY_TTL_MS;
@@ -3179,8 +3196,8 @@ function resetDiscoveryFeed(opts) {
             phrase: prev ? prev.phrase : k,
             weight,
             addedAt: (prev && prev.addedAt) || now,
-            origin: (likes > 0 || (prev && prev.origin === "like-mined")) ? "like-mined"
-                : (prev && prev.origin === "hand") ? "hand" : "engaged",
+            origin: (prev && prev.origin === "hand") ? "hand"
+                : (likes > 0 || (prev && prev.origin === "like-mined")) ? "like-mined" : "engaged",
             role,
             bornRole
         };
@@ -3190,15 +3207,7 @@ function resetDiscoveryFeed(opts) {
         if (prev && prev.graduatedAt) rec2.graduatedAt = prev.graduatedAt;
         if (prev && prev.earnedAt) rec2.earnedAt = prev.earnedAt;
         else if (plays > 0) rec2.earnedAt = now;
-        if (prev && isTopicRetired(prev)) {
-            rec2.retiredAt = prev.retiredAt;
-            if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil;
-            rec2.retiredBy = prev.retiredBy;
-            if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt;
-            if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
-            rec2.role = "adjacent";
-            rec2.bornRole = "adjacent";
-        }
+        copyRetiredFields(rec2, prev);
         kept.push(rec2);
     });
 
@@ -5311,7 +5320,7 @@ function switchProfile(profileName) {
 
     // Load new profile and immediately seed LWW shadows so deletions before
     // the first sync pull are tombstoned accurately.
-    loadState();
+    loadState(); purgeUnearnedTopics();
     seedSyncShadows();
 
     // Reload Discover view's profile-scoped categories/topics/boosts AFTER
@@ -10156,11 +10165,11 @@ function revokeChannelNegative(channelName, channelId) {
 }
 
 /** Music topic: a genre phrase (not a how-to/podcast/review shape) or a seeded music genre. */
+const WG_NON_MUSIC_COMPOUND_RE = /\b(?:rock\s+climbing|metal\s+(?:working|casting|detecting|fabrication)|house\s+(?:framing|plants?|renovation|cleaning|building)|soul\s+food|folk\s+(?:art|medicine)|trap\s+shooting|country\s+(?:living|roads?))\b/i;
 function isMusicDiscoveryTopic(topic) {
     const t = String(topic || "").trim().toLowerCase();
-    if (!t) return false;
-    if (WG_MUSIC_GENRE_RE.test(t) && !WG_NON_MUSIC_PREFIX_RE.test(t)) return true;
-    return (getMusicSeeds().genres || []).includes(t);
+    if (!t || WG_NON_MUSIC_COMPOUND_RE.test(t)) return false;
+    return ((/\bmusic\s+videos?(?:\s+(?:from\s+(?:the\s+)?(?:\d{2}s|(?:19|20)\d{2}s?)|of\s+(?:the\s+)?(?:\d{2}s|(?:19|20)\d{2}s?)|\d{2}s|(?:19|20)\d{2}s?|4k|hd|hq|remastered|playlist|mix|compilation|hits|archive|collection))*\s*$/.test(t) || WG_MUSIC_GENRE_RE.test(t)) && !WG_NON_MUSIC_PREFIX_RE.test(t)) || (getMusicSeeds().genres || []).includes(t);
 }
 
 /**
@@ -11394,13 +11403,8 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
     ratedTopics.forEach(rt => {
         const raw = (typeof rt === "string") ? { topic: rt } : (rt || {});
         const phrase = normalizeTopic(raw.topic);
-        if (!phrase || isBurned(phrase)) return;
-        const existingHand = state.topics.find(t => normalizeTopic(t.phrase) === phrase && t.origin === "hand");
-        // Earned evidence outranks the specificity verdict. isBroadTopicEarned
-        // is the definition the queue and the sweep use (plays, likes, stamps);
-        // intake adds the two signals only it can see — an open, and this like
-        // being the phrase's second liked video.
-        const prior = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
+        const prior = findStateTopic(phrase), existingHand = prior && prior.origin === "hand";
+        if (isSkippedMinedPhrase(phrase, prior)) return;
         const earnedNow = isBroadTopicEarned(phrase, likeCounts, prior) ||
             topicSignalTotal(phrase, "open") > 0 ||
             (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2;
@@ -11576,7 +11580,7 @@ async function mineLikedVideosIntoTopics() {
             const resp = await countedFetch("/api/wallgarden/extract-topics", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ videos: payload }),
+                body: JSON.stringify({ videos: payload, existingTopics: existingTopicsForMining(50) }),
                 signal: AbortSignal.timeout(120000)
             });
             if (!resp.ok) {
@@ -11775,8 +11779,8 @@ async function generateBrainstormTopics(append, numRequests = 1) {
             const phrase = normalizeTopic(rawPhrase);
             if (!phrase) return;
 
-            if (isBurned(phrase)) {
-                debug(`[Smart Feed] Skipping burned query "${phrase}" from LLM results.`);
+            if (isSkippedMinedPhrase(phrase, findStateTopic(phrase))) {
+                debug(`[Smart Feed] Skipping burned/noisy query "${phrase}" from LLM results.`);
                 return;
             }
             if (isTooBroadTopic(phrase)) {
@@ -11863,7 +11867,7 @@ async function generateBrainstormTopics(append, numRequests = 1) {
  * weight-2 topic before it had earned anything.
  */
 async function generateTopicsForSeeds(seeds, budget, strongestReason) {
-    const cleanSeeds = (seeds || []).map(normalizeTopic).filter(Boolean);
+    const cleanSeeds = (seeds || []).map(normalizeTopic).filter(s => s && !isPurgeableNoisyTopic(s, findStateTopic(s)));
     // Expansions of something the user PLAYED or OPENED are adjacent; ones
     // that only accumulated impressions are the weaker evidence — explore.
     const bornRole = strongestReason === "imp" ? "explore" : "adjacent";
@@ -11931,8 +11935,8 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
             }
             // isBurned(), not burnedQueries.includes() — the old path used a raw
             // substring test, so a burn never generalised on this route.
-            if (isBurned(phrase)) {
-                debug(`[Topics] Skipping burned "${phrase}" from seed expansion.`);
+            if (isSkippedMinedPhrase(phrase, findStateTopic(phrase))) {
+                debug(`[Topics] Skipping burned/noisy "${phrase}" from seed expansion.`);
                 return;
             }
             if (isTooBroadTopic(phrase)) {
@@ -13200,8 +13204,7 @@ async function fetchVideosForTopic(topic, opts) {
     let videos = [];
     let success = false;
     const fetchCountPerRequest = 10;
-    const policy = getTopicPolicy(topic);
-    const fast = !!(opts && opts.fast === true);
+    const policy = getTopicPolicy(topic), fast = !!(opts && opts.fast === true), startProfile = state.currentProfile, startGen = _preloadGeneration;
     
     if (state.settings.useYtdlp) {
         try {
@@ -13379,11 +13382,28 @@ async function fetchVideosForTopic(topic, opts) {
         }
     }
     
-    if (videos.length > 0) {
-        return gateAndRankDiscoveryVideos(videos, topic, policy);
-    }
-
+    if (videos.length > 0) { if (state.currentProfile === startProfile && _preloadGeneration === startGen) { checkTopicSupplyQuality(topic, videos); if (isBurned(topic)) return []; } return gateAndRankDiscoveryVideos(videos, topic, policy); }
     return [];
+}
+
+function isProtectedCoreTopic(topic) { const norm = normalizeTopic(topic); if (!norm) return true; const entry = findStateTopic(norm); return (entry && entry.origin === "hand") || !!getLikedChannelAffinity().has(norm); }
+
+function checkTopicSupplyQuality(topic, videos) {
+    const norm = normalizeTopic(topic);
+    if (!Array.isArray(videos) || videos.length < 3 || isProtectedCoreTopic(topic) || isGroundingVerdictFresh(norm, Date.now()) || videos.every(v => v && (v._form === "liked-channel" || v._form === "liked-channel-finance"))) return null;
+    const sigCounts = new Map(), finiteViews = [];
+    let maxSig = 0;
+    for (let i = 0; i < videos.length; i++) {
+        const v = videos[i]; if (!v) continue;
+        const sig = videoTitleSignature(v.title);
+        if (sig) { const c = (sigCounts.get(sig) || 0) + 1; sigCounts.set(sig, c); if (c > maxSig) maxSig = c; }
+        const vc = Number(v.viewCount);
+        if (Number.isFinite(vc) && vc > 0) finiteViews.push(vc);
+    }
+    let verdict = (maxSig >= 2 && maxSig / videos.length >= 0.6) ? "SLOP" : null;
+    if (!verdict && finiteViews.length >= 4 && medianOf(finiteViews) < 1000) verdict = "DEAD";
+    if (verdict) { applyGroundingVerdict(topic, verdict); saveGroundingVerdicts(); saveTopics(); }
+    return verdict;
 }
 
 /**
@@ -13413,42 +13433,19 @@ function createDiscoveryGateContext(videos, topic, policy, opts) {
     const topicSubjectSet = new Set(topicSubject);
     const relevanceGate = !(opts && opts.likedChannelSupply) && !gossipMusicTopic && topicSubjectSet.size >= 2;
     const rowByVideo = new Map();
-    const rowFor = (v) => {
-        let row = rowByVideo.get(v);
-        if (!row) {
-            row = feedCandidateRow(v, topic, trustMap);
-            rowByVideo.set(v, row);
-        }
-        return row;
-    };
+    const rowFor = (v) => { let row = rowByVideo.get(v); if (!row) { row = feedCandidateRow(v, topic, trustMap); rowByVideo.set(v, row); } return row; };
     const rejectCandidate = (v, reason, verdict) => {
         const row = rowFor(v);
         row.rejected = reason;
         if (reason === "finance-scam") row.scam_pattern = reason;
-        if (reason.startsWith("channel-gossip")) {
-            row.channel_gate = reason;
-            row.channel_score = verdict && typeof verdict.score === "number" ? verdict.score : null;
-            row.channel_evidence = (verdict && verdict.evidence) || null;
-        }
+        if (reason.startsWith("channel-gossip")) { row.channel_gate = reason; row.channel_score = verdict && typeof verdict.score === "number" ? verdict.score : null; row.channel_evidence = (verdict && verdict.evidence) || null; }
     };
     return {
-        topic,
-        policy,
-        spamLikedChannels,
-        spamDropped: {},
-        gateLog: {},
-        channelQuality: buildChannelQuality(),
-        channelPoolStats: buildChannelPoolStats(),
-        channelProfiles,
-        gossipMusicTopic,
-        gossipMusicArtists,
-        gossipVerdicts: new Map(),
-        topicSubjectSet,
-        relevanceGate,
-        topicMismatchDropped: 0,
-        rowByVideo,
-        rowFor,
-        rejectCandidate
+        topic, policy, spamLikedChannels, spamDropped: {}, gateLog: {},
+        channelQuality: buildChannelQuality(), channelPoolStats: buildChannelPoolStats(),
+        channelProfiles, gossipMusicTopic, likedChannelSupply: !!(opts && opts.likedChannelSupply),
+        gossipMusicArtists, gossipVerdicts: new Map(), topicSubjectSet, relevanceGate,
+        topicMismatchDropped: 0, rowByVideo, rowFor, rejectCandidate
     };
 }
 
@@ -13460,21 +13457,10 @@ function checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedCh
     const profile = ctx.channelProfiles[channelProfileKey(v)];
     if (!profile || likedExempt || blockedChannel) return true;
     let verdict = ctx.gossipVerdicts.get(profile);
-    if (!verdict) {
-        verdict = shouldDropGossipChannel(profile, ctx.topic, { likedExempt, musicTopic: ctx.gossipMusicTopic, musicArtists: ctx.gossipMusicArtists });
-        ctx.gossipVerdicts.set(profile, verdict);
-    }
+    if (!verdict) { verdict = shouldDropGossipChannel(profile, ctx.topic, { likedExempt, musicTopic: ctx.gossipMusicTopic, musicArtists: ctx.gossipMusicArtists }); ctx.gossipVerdicts.set(profile, verdict); }
     const gossipScope = ctx.gossipMusicTopic || verdict.evidence.brandHit === 1;
-    if (verdict.drop && gossipScope) {
-        ctx.spamDropped["channel-gossip"] = (ctx.spamDropped["channel-gossip"] || 0) + 1;
-        ctx.rejectCandidate(v, "channel-gossip", verdict);
-        return false;
-    }
-    if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) {
-        ctx.spamDropped["channel-gossip-similar"] = (ctx.spamDropped["channel-gossip-similar"] || 0) + 1;
-        ctx.rejectCandidate(v, "channel-gossip-similar", verdict);
-        return false;
-    }
+    if (verdict.drop && gossipScope) { ctx.spamDropped["channel-gossip"] = (ctx.spamDropped["channel-gossip"] || 0) + 1; ctx.rejectCandidate(v, "channel-gossip", verdict); return false; }
+    if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) { ctx.spamDropped["channel-gossip-similar"] = (ctx.spamDropped["channel-gossip-similar"] || 0) + 1; ctx.rejectCandidate(v, "channel-gossip-similar", verdict); return false; }
     return true;
 }
 
@@ -13503,15 +13489,22 @@ function checkDiscoveryContentGates(v, ctx, likedExempt, blockedChannel) {
     return true;
 }
 
+function discoveryQualityFloorReason(v, ctx, likedExempt) {
+    if (!v || likedExempt || ctx.gossipMusicTopic || ctx.likedChannelSupply || v._form === "liked-channel" || v._form === "liked-channel-finance") return null;
+    const dur = Number(v.duration);
+    if (Number.isFinite(dur) && dur > 0 && dur < 45) return "micro-clip";
+    const views = Number(v.viewCount), pub = normalizeTimestamp(Number(v.published));
+    if (Number.isFinite(views) && views > 0 && views < 500 && Number.isFinite(pub) && pub > 0 && (Date.now() - pub) / 86400e3 > 30) return "low-view-stale";
+    return null;
+}
+
 function evaluateDiscoveryVideoGate(v, ctx) {
     const spamReason = isSpamShapedVideo(v, ctx.spamLikedChannels);
-    if (spamReason) {
-        ctx.spamDropped[spamReason] = (ctx.spamDropped[spamReason] || 0) + 1;
-        ctx.rejectCandidate(v, spamReason);
-        return false;
-    }
+    if (spamReason) { ctx.spamDropped[spamReason] = (ctx.spamDropped[spamReason] || 0) + 1; ctx.rejectCandidate(v, spamReason); return false; }
     const chanName = (v.channelName || "").toLowerCase();
     const likedExempt = ctx.spamLikedChannels.has(chanName);
+    const floorReason = discoveryQualityFloorReason(v, ctx, likedExempt);
+    if (floorReason) { ctx.spamDropped[floorReason] = (ctx.spamDropped[floorReason] || 0) + 1; ctx.rejectCandidate(v, floorReason); return false; }
     const cq = (v.channelId && ctx.channelQuality.get(v.channelId)) || (chanName && ctx.channelQuality.get(chanName)) || null;
     const blockedChannel = isChannelBlocked(v.channelId, v.channelName);
     if (!checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedChannel)) return false;
@@ -14323,14 +14316,12 @@ function isRejectedVerdict(c) { return c === "NOVELTY" || c === "OFF_TOPIC"; }
 function hydrateFastFanTopic(cache, topic, likedChannels, recentShownIds) {
     const rec = cache && cache[normalizeTopic(topic)];
     if (!rec || isRejectedByFacet(topic)) return null;
-    const shownIds = recentShownIds || buildRecentShownVideoIds(Date.now()).ids;
+    const shownIds = recentShownIds || buildRecentShownVideoIds(Date.now()).ids, floorCtx = { gossipMusicTopic: isMusicDiscoveryTopic(topic), likedChannelSupply: false };
     const videos = rec.videos.filter(v => {
         if (!v || typeof v.id !== "string" || !v.id) return false;
         if (shownIds && shownIds.has(v.id)) return false;
-        if (isChannelBlocked(v.channelId, v.channelName)) return false;
-        if (state.watchedHistory && state.watchedHistory[v.id]) return false;
-        if (state.videoRatings && state.videoRatings[v.id] < 0) return false;
-        if (isRejectedByFacet(v.title || "") || isSpamShapedVideo(v, likedChannels)) return false;
+        if (isChannelBlocked(v.channelId, v.channelName) || (state.watchedHistory && state.watchedHistory[v.id]) || (state.videoRatings && state.videoRatings[v.id] < 0)) return false;
+        if (isRejectedByFacet(v.title || "") || isSpamShapedVideo(v, likedChannels) || discoveryQualityFloorReason(v, floorCtx, !!(likedChannels && likedChannels.has((v.channelName || "").toLowerCase())))) return false;
         const verdict = cachedClassificationFor(v.id, topic);
         return !isRejectedVerdict(v._classification) && !(verdict && isRejectedVerdict(verdict.classification));
     });

@@ -32,12 +32,25 @@ EXPLORE_FRONTIER_LIMIT = 15
 PPR_RESTART_ALPHA = 0.25
 PPR_ITERATIONS = 15
 
-STOPWORDS = {
-    "the", "a", "an", "of", "and", "for", "in", "on", "to", "with", "at", "by",
-    "from", "into", "over", "under", "long", "term", "new", "best", "top",
-    "how", "diy", "advanced", "basic", "modern", "high", "low", "big", "small",
-    "good", "great", "guide", "tutorial", "video", "videos", "full", "process",
-}
+STOPWORDS = frozenset("the a an of and for in on to with at by from into over under long term new best top how diy advanced basic modern high low big small good great guide tutorial video videos full process".split())
+
+# Generic YouTube/format tokens that must never bridge unrelated niches via token-overlap edges.
+_BROAD_FORMAT_WORDS = frozenset("video videos music audio song songs track tracks album albums mix mixes playlist playlists beat beats remix remixes official visualizer live full hd 4k clip clips short shorts reel reels highlight highlights compilation compilations content media channel youtube podcast podcasts interview interviews vlog vlogs stream streamer streaming commentary reaction reactions review reviews tutorial tutorials guide guides tips tricks hacks ideas basics 101 overview intro introduction explained documentary documentaries film films movie movies show shows series television tv episode episodes special specials routine performance performances release roundup coverage story stories news update updates challenge viral trending exclusive anthem exposed minute minutes hour hours second seconds duration length extended long form feature part parts solo discography record records soundtrack soundtracks theme cover session sessions recording recordings demo".split())
+BRIDGE_STOP_TOKENS = _BROAD_FORMAT_WORDS | frozenset("guide review live music game code show clip clips part alternate takes method methods analysis techniques beginner intro tutorial explained comparison vs standard anthem single singles remix track 2000s 90s 80s 2014".split())
+CHANNEL_COOCCURRENCE_CAP = 20
+_NOISY_ARTIFACT_TOPIC_RE = re.compile(r"(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*(?:official\s+)?(?:audio|video|music\s+video|lyrics?\s+video|visualizer|lyrics?)(?:\s+(?:hd|4k|hq))?\s*[\)\]]|\blyrics?(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|(?:\b(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|pilot|episode|scene|scenes|sitcom|interview|monologue|standup|moment|moments|finale|premiere|season|outtake|outtakes|deleted)\s+clips)|[\(\[]\s*clips?(?:\s+(?:hd|4k|hq))?\s*[\)\]])(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)", re.IGNORECASE)
+_PLACEHOLDER_CHANNEL_NAMES = frozenset({"youtube curation", "unknown channel"})
+_NOISY_ACADEMIC_SUFFIX_RE = re.compile(r"\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$", re.IGNORECASE)
+_NOISY_ARTIFACT_ALLOWLIST = ("finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis")
+_BROAD_ERA_MEDIA_WORDS = frozenset("music video videos film films movie movies tv television song songs album albums audio mix soundtrack mixes soundtracks beat beats track tracks".split())
+_BROAD_GENERIC_MODS = frozenset("the a an of in for with and or to on at by from best top new old good great big small high low modern classic real true local global world general basic advanced simple easy quick fast slow deep how why what diy home daily weekly popular famous experimental instrumental indie alternative mainstream digital online social public free open personal pro techniques technique methods method skills skill style styles design designs making make build building creation development engineering science theory history culture art arts craft industry market business analysis research study studies management systems system principles fundamentals essentials optimization optimizing processing maintenance solutions solution strategy strategies patterns profile profiles lifestyle living aesthetic vibes mood focus relaxing chill funny weird crazy celebrity star random misc stuff things level stage experience truth impact ratio comparison mishap accident varieties variety types kinds way ways future past early sustainable eco friendly minimalist outdoor indoor natural fine fun thing topic anything something whatever ten ever some days one first".split())
+_BROAD_UMBRELLA_FAMILY: dict[str, str] = {k: v for pair in "pop:pop rock:rock rap:hiphop hip:hiphop hop:hiphop jazz:jazz blues:blues metal:metal punk:punk folk:folk country:country soul:soul funk:funk disco:disco techno:techno house:house trance:trance ambient:ambient trap:trap electronic:electronic edm:electronic dance:electronic classical:classical reggae:reggae club:club comedy:comedy standup:comedy stand:comedy up:comedy skit:comedy humor:comedy satire:comedy drama:drama horror:horror action:action fantasy:fantasy anime:anime animation:animation cartoon:animation gaming:gaming game:gaming games:gaming esports:gaming hero:gaming tech:tech technology:tech software:software hardware:hardware computer:tech computers:tech computing:tech programming:software coding:software code:software developer:software ai:ai web:web app:software data:data gardening:gardening garden:gardening plants:plants plant:plants cooking:cooking cook:cooking food:food baking:baking dining:food snack:food snacks:food drink:drink drinks:drink coffee:coffee tea:tea kitchen:cooking recipe:cooking recipes:cooking fitness:fitness workout:fitness health:health wellness:health sports:sports sport:sports fishing:fishing hunting:hunting camping:camping travel:travel fashion:fashion beauty:beauty makeup:beauty shopping:shopping cars:cars car:cars auto:cars automotive:cars finance:finance investing:finance money:finance economy:finance stocks:finance stock:finance crypto:crypto consumer:finance politics:politics political:politics law:law crime:crime police:police military:military war:war education:education learning:education math:math physics:physics chemistry:chemistry biology:biology nature:nature animals:animals space:space photography:photography writing:writing reading:reading books:books painting:painting drawing:drawing pottery:pottery woodworking:woodworking electronics:electronics mechanics:mechanics architecture:architecture aerospace:aerospace farm:farm equipment:equipment entertainment:entertainment scam:scam vinyl:vinyl grilling:cooking bread:bread meat:meat spice:spice".split() for k, v in [pair.split(":")]}
+_BROAD_ERA_FAMILIES = frozenset("pop rock hiphop jazz blues metal punk folk country soul funk disco techno house trance ambient trap electronic classical reggae club comedy drama horror action fantasy anime animation gaming fashion cars".split())
+_BROAD_ERA_TOKEN_RE = re.compile(r"^(\d{2}s|(19|20)\d{2}s?)$")
+_BROAD_DECADE_RE = re.compile(r"^(\d0s|(19|20)\d0s)$")
+_BROAD_HIST_YEAR_RE = re.compile(r"^(19\d{2}|20[0-2]\d)$")
+_BROAD_FORMAT_TOKEN_RE = re.compile(r"^\d+(k|p|fps|hz)$")
+_BROAD_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 # Curated association clusters for polarizing modifiers. When a user burns a
 # topic containing one of these modifiers (and the modifier is not itself in
@@ -86,21 +99,144 @@ def tokenize_topic(phrase: str) -> list[str]:
     return tokens
 
 
+def is_broad_or_noisy_topic(phrase: str) -> bool:
+    """True when `phrase` is a bare umbrella/format label or single-song/clip/academic artifact."""
+    norm = re.sub(r"(\d{2})['\u2019]s\b", r"\1s", normalize_phrase(phrase))
+    if not norm or _NOISY_ARTIFACT_TOPIC_RE.search(norm):
+        return True
+    if any(norm == a or norm.endswith(" " + a) for a in _NOISY_ARTIFACT_ALLOWLIST) or re.search(r"\bhigh[-\s]performance\s+computing\b", norm):
+        return False
+    if _NOISY_ACADEMIC_SUFFIX_RE.search(norm):
+        return True
+    if _BROAD_CJK_RE.search(norm) and len(re.sub(r"\s+", "", norm)) >= 2:
+        return False
+    raw_tokens = re.findall(r"[^\W_]+", norm, re.UNICODE)
+    if not raw_tokens:
+        return True
+    has_era = any(_BROAD_DECADE_RE.match(t) or _BROAD_HIST_YEAR_RE.match(t) for t in raw_tokens)
+    has_era_media = any(t in _BROAD_ERA_MEDIA_WORDS for t in raw_tokens)
+    families: set[str] = set()
+    specific = 0
+    for tok in raw_tokens:
+        if tok.isdigit() or _BROAD_ERA_TOKEN_RE.match(tok) or tok in _BROAD_FORMAT_WORDS or tok in _BROAD_GENERIC_MODS or _BROAD_FORMAT_TOKEN_RE.match(tok):
+            continue
+        fam = _BROAD_UMBRELLA_FAMILY.get(tok)
+        if fam:
+            families.add(fam)
+        elif len(tok) > 1:
+            specific += 1
+    if specific >= 1 or (has_era and (has_era_media or any(f in _BROAD_ERA_FAMILIES for f in families))):
+        return False
+    return len(families) < 2
+
+
+def _channel_key(video_meta: dict) -> str:
+    for prefix, field in (("id:", "channelId"), ("name:", "channelName")):
+        raw = video_meta.get(field)
+        key = normalize_phrase(raw) if isinstance(raw, str) and raw.strip() else ""
+        if key and not (field == "channelName" and key in _PLACEHOLDER_CHANNEL_NAMES):
+            return prefix + key
+    return ""
+
+
+def _add_channel_cooccurrence_edges(adj: dict[str, dict[str, float]], counts: dict[str, int], weights: dict[str, dict[str, float]]) -> None:
+    for ch_key, tw in weights.items():
+        if counts.get(ch_key, 0) < 2 or len(tw) < 2:
+            continue
+        capped = sorted(tw.items(), key=lambda kv: (-kv[1], kv[0]))[:CHANNEL_COOCCURRENCE_CAP]
+        for i, (a, wa) in enumerate(capped):
+            for b, wb in capped[i + 1:]:
+                ew = 0.6 * min(wa, wb)
+                if ew > 0:
+                    adj[a][b] += ew
+                    adj[b][a] += ew
+
+
+def _add_token_overlap_edges(adj: dict[str, dict[str, float]], all_topics: set[str]) -> None:
+    by_token: dict[str, list[str]] = defaultdict(list)
+    for topic in all_topics:
+        for tok in tokenize_topic(topic):
+            if tok in BRIDGE_STOP_TOKENS or _BROAD_FORMAT_TOKEN_RE.match(tok) or ("-" in tok and all(p in BRIDGE_STOP_TOKENS or p in STOPWORDS or _BROAD_FORMAT_TOKEN_RE.match(p) for p in tok.split("-") if p)):
+                continue
+            by_token[tok].append(topic)
+    for members in by_token.values():
+        if 2 <= len(members) <= 25:
+            ew = 0.35 / math.sqrt(len(members))
+            for i, a in enumerate(members):
+                for b in members[i + 1:]:
+                    adj[a][b] += ew
+                    adj[b][a] += ew
+
+
+def _build_rating_graph(ratings: dict, mined: dict, signals: dict, rejected_facets: dict, now: float):
+    adj: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    topic_likes: dict[str, float] = defaultdict(float)
+    topic_like_count: dict[str, int] = defaultdict(int)
+    topic_dislikes: dict[str, float] = defaultdict(float)
+    ch_counts: dict[str, int] = defaultdict(int)
+    ch_weights: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for vid, rec in ratings.items():
+        if not isinstance(rec, dict) or rec.get("r", 0) not in (5, -5):
+            continue
+        topics = _video_topic_labels(rec, mined.get(vid), rejected_facets)
+        if not topics:
+            continue
+        if rec["r"] == 5:
+            w = _decayed_like_weight(rec.get("t"), now)
+            ch_key = _channel_key(_video_meta(rec))
+            if ch_key:
+                ch_counts[ch_key] += 1
+            for t in topics:
+                topic_likes[t] += w
+                topic_like_count[t] += 1
+                if ch_key:
+                    ch_weights[ch_key][t] += w
+            for i, a in enumerate(topics):
+                for b in topics[i + 1:]:
+                    adj[a][b] += w
+                    adj[b][a] += w
+        else:
+            for t in topics:
+                topic_dislikes[t] += 1.0
+    # Dampen 1-video unengaged spikes (1.1x vs 2.0x for multi-like or engaged topics).
+    seed_weights = {
+        t: tw * (1.1 if topic_like_count[t] <= 1 and sum(_signal_counts(signals.get(t) or {})[1:]) == 0 else 2.0)
+        for t, tw in topic_likes.items()
+    }
+    _add_channel_cooccurrence_edges(adj, ch_counts, ch_weights)
+    return adj, seed_weights, topic_likes, topic_dislikes
+
+
+def _run_ppr(all_topics: set[str], adj: dict[str, dict[str, float]], seed_weights: dict[str, float]) -> dict[str, float]:
+    total_seed = sum(max(0.0, seed_weights.get(t, 0.0)) for t in all_topics)
+    if total_seed <= 0 and all_topics:
+        p0 = {t: 1.0 / len(all_topics) for t in all_topics}
+    else:
+        p0 = {t: max(0.0, seed_weights.get(t, 0.0)) / max(1e-9, total_seed) for t in all_topics}
+    ppr = dict(p0)
+    for _ in range(PPR_ITERATIONS):
+        nxt = {t: PPR_RESTART_ALPHA * p0.get(t, 0.0) for t in all_topics}
+        for u in all_topics:
+            nbrs = adj.get(u)
+            out_w = sum(w for nb, w in nbrs.items() if nb in all_topics and w > 0) if nbrs else 0
+            if out_w <= 0:
+                nxt[u] += (1.0 - PPR_RESTART_ALPHA) * ppr.get(u, 0.0)
+                continue
+            share = (1.0 - PPR_RESTART_ALPHA) * ppr.get(u, 0.0) / out_w
+            for nb, w in nbrs.items():
+                if nb in all_topics and w > 0:
+                    nxt[nb] = nxt.get(nb, 0.0) + share * w
+        ppr = nxt
+    return ppr
+
+
 def _video_meta(rec: dict) -> dict:
     """Return the video metadata dict `rec["v"]`, or `{}` when absent/malformed."""
     meta = rec.get("v")
     return meta if isinstance(meta, dict) else {}
 
 
-AUDIT_MATCH_MARKERS = frozenset({
-    "all-caps",
-    "punctuation",
-    "viral-spam",
-    "vintage",
-    "liked-channel",
-    "user-liked",
-    "user-disliked",
-})
+AUDIT_MATCH_MARKERS = frozenset({"all-caps", "punctuation", "viral-spam", "vintage", "liked-channel", "user-liked", "user-disliked"})
 
 
 def _video_topic_labels(
@@ -362,148 +498,50 @@ def is_rejected_by_facets(text: str, rejected_facets: dict | None) -> str | None
 
 
 def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deterministic: bool = False) -> dict:
-    """Build the co-like / signal association graph from `doc`, run Personalized
-    PageRank (PPR, restart alpha=0.25, 15 iterations), and combine with
-    Beta-Bernoulli Thompson sampling to rank candidate topics and surface an
-    exploration frontier. See the module docstring for the full pipeline."""
+    """Build the co-like / signal association graph, run PPR + Beta-Bernoulli Thompson sampling."""
     now = now_ms if now_ms is not None else time.time() * 1000.0
     doc = doc if isinstance(doc, dict) else {}
     ratings = doc.get("ratings") if isinstance(doc.get("ratings"), dict) else {}
     mined = doc.get("mined") if isinstance(doc.get("mined"), dict) else {}
-    rejected_facets = doc.get("rejectedFacets")
-    rejected_facets = rejected_facets if isinstance(rejected_facets, dict) else {}
-
-    # Signal topic keys are untrusted strings; normalize and merge colliding
-    # keys once so graph nodes and counter lookups agree with like labels.
+    rejected_facets = doc.get("rejectedFacets") if isinstance(doc.get("rejectedFacets"), dict) else {}
     signals = _merged_topic_signals(doc)
 
-    adj: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    seed_weights: dict[str, float] = defaultdict(float)
-    topic_likes: dict[str, float] = defaultdict(float)
-    topic_dislikes: dict[str, float] = defaultdict(float)
-
-    for vid, rec in ratings.items():
-        if not isinstance(rec, dict):
-            continue
-        rating = rec.get("r", 0)
-        if rating not in (5, -5):
-            continue
-        topics = _video_topic_labels(rec, mined.get(vid), rejected_facets)
-        if not topics:
-            continue
-
-        if rating == 5:
-            w = _decayed_like_weight(rec.get("t"), now)
-            for topic in topics:
-                topic_likes[topic] += w
-                seed_weights[topic] += w * 2.0
-            for i in range(len(topics)):
-                for j in range(i + 1, len(topics)):
-                    a, b = topics[i], topics[j]
-                    adj[a][b] += w
-                    adj[b][a] += w
-        elif rating == -5:
-            for topic in topics:
-                topic_dislikes[topic] += 1.0
-
-    all_topics = set(seed_weights) | set(signals) | set(adj)
+    adj, seed_weights, topic_likes, topic_dislikes = _build_rating_graph(ratings, mined, signals, rejected_facets, now)
     all_topics = {
         normalize_phrase(topic)
-        for topic in all_topics
-        if topic and not is_rejected_by_facets(topic, rejected_facets)
+        for topic in (set(seed_weights) | set(signals) | set(adj))
+        if topic and not is_rejected_by_facets(topic, rejected_facets) and not is_broad_or_noisy_topic(topic)
     }
     all_topics.discard("")
-
-    # Add token-overlap edges between topics sharing distinctive tokens so
-    # multi-hop Personalized PageRank bridges related niches.
-    by_token: dict[str, list[str]] = defaultdict(list)
-    for topic in all_topics:
-        for tok in tokenize_topic(topic):
-            by_token[tok].append(topic)
-    for members in by_token.values():
-        if 2 <= len(members) <= 25:
-            edge_w = 0.35 / math.sqrt(len(members))
-            for i in range(len(members)):
-                for j in range(i + 1, len(members)):
-                    a, b = members[i], members[j]
-                    adj[a][b] += edge_w
-                    adj[b][a] += edge_w
-
-    # Personalized PageRank: p0 seeds from decayed like weight, falling back
-    # to uniform when nothing is liked. Dangling nodes keep (1-alpha) mass.
-    total_seed = sum(max(0.0, seed_w) for seed_w in seed_weights.values())
-    if total_seed <= 0 and all_topics:
-        p0 = {topic: 1.0 / len(all_topics) for topic in all_topics}
-    else:
-        p0 = {topic: max(0.0, seed_weights.get(topic, 0.0)) / max(1e-9, total_seed) for topic in all_topics}
-
-    ppr = dict(p0)
-    for _ in range(PPR_ITERATIONS):
-        nxt = {topic: PPR_RESTART_ALPHA * p0.get(topic, 0.0) for topic in all_topics}
-        for u in all_topics:
-            nbrs = adj.get(u)
-            out_w = sum(w for nb, w in nbrs.items() if nb in all_topics and w > 0) if nbrs else 0
-            if out_w <= 0:
-                nxt[u] += (1.0 - PPR_RESTART_ALPHA) * ppr.get(u, 0.0)
-                continue
-            share = (1.0 - PPR_RESTART_ALPHA) * ppr.get(u, 0.0) / out_w
-            for nb, w in nbrs.items():
-                if nb in all_topics and w > 0:
-                    nxt[nb] = nxt.get(nb, 0.0) + share * w
-        ppr = nxt
+    _add_token_overlap_edges(adj, all_topics)
+    ppr = _run_ppr(all_topics, adj, seed_weights)
 
     rng = random.Random(42) if deterministic else random
-    ranked = []
-    explore_frontier = []
-
+    ranked, explore_frontier = [], []
     for topic in sorted(all_topics):
-        srec = signals.get(topic) or {}
-        imp, play, open_c = _signal_counts(srec)
-        likes = topic_likes.get(topic, 0.0)
-        dislikes = topic_dislikes.get(topic, 0.0)
-
-        # Hard-skip IGNORED topics: enough impressions, no engagement, weak likes.
-        if (
-            likes < 0.5
-            and imp >= FRONTIER_MAX_IMPRESSIONS
-            and play == 0
-            and open_c == 0
-        ):
+        imp, play, open_c = _signal_counts(signals.get(topic) or {})
+        likes, dislikes = topic_likes.get(topic, 0.0), topic_dislikes.get(topic, 0.0)
+        if likes < 0.5 and imp >= FRONTIER_MAX_IMPRESSIONS and play == 0 and open_c == 0:
             continue
-
         unengaged_imp = max(0, imp - play - open_c)
         alpha_post = 1.0 + 2.0 * likes + 1.2 * play + 0.5 * open_c
         beta_post = 1.0 + 0.15 * unengaged_imp + 3.0 * dislikes
         mean_post = alpha_post / (alpha_post + beta_post)
         ts_draw = mean_post if deterministic else rng.betavariate(alpha_post, beta_post)
         ppr_score = ppr.get(topic, 0.0)
-
         combined = 0.55 * ts_draw + 0.45 * min(1.0, ppr_score * 15.0)
-        role = "core" if (likes >= 0.5 or play >= 2) else ("explore" if imp == 0 else "adjacent")
         item = {
-            "topic": topic,
-            "score": round(combined, 4),
-            "ppr": round(ppr_score, 5),
-            "posteriorMean": round(mean_post, 4),
-            "likes": round(likes, 3),
-            "plays": int(play),
-            "impressions": int(imp),
-            "role": role,
+            "topic": topic, "score": round(combined, 4), "ppr": round(ppr_score, 5),
+            "posteriorMean": round(mean_post, 4), "likes": round(likes, 3),
+            "plays": int(play), "impressions": int(imp),
+            "role": "core" if (likes >= 0.5 or play >= 2) else ("explore" if imp == 0 else "adjacent"),
         }
         ranked.append(item)
-        # Frontier = "low impressions AND high PPR" (plan §4.5), not `imp == 0`:
-        # a topic shown a few times but never engaged is still unexplored. The
-        # hard-skip `continue` above (likes < 0.5, imp >= FRONTIER_MAX_IMPRESSIONS,
-        # 0 plays/opens) already ran, so dead topics can never reach the frontier.
         if imp < FRONTIER_MAX_IMPRESSIONS and ppr_score > 0 and likes < 0.5:
             explore_frontier.append(item)
 
     ranked.sort(key=lambda row: (-row["score"], row["topic"]))
-    # Highest PPR leads; ties break toward fewer impressions so a never-shown
-    # topic stays ahead of an equally-ranked topic that was already shown,
-    # then alphabetical for determinism.
     explore_frontier.sort(key=lambda row: (-row["ppr"], row["impressions"], row["topic"]))
-
     return {
         "recommendations": ranked[: max(1, n)],
         "exploreFrontier": explore_frontier[:EXPLORE_FRONTIER_LIMIT],
@@ -640,50 +678,11 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
 # so the server decides per video from the metadata the extension sends
 # (surface, topic channels, title shape, credits) plus mined topics.
 
-WG_MUSIC_GENRE_RE = re.compile(
-    r"\b(hip hop|rap|boom bap|lo-fi|lofi|jazz|bebop|soul|funk|r&b|neo-soul|electronic|"
-    r"synthwave|house|techno|ambient|downtempo|drum and bass|jungle|breakbeat|idm|dubstep|"
-    r"garage|trance|disco|rock|indie|post-punk|shoegaze|metal|punk|grunge|math rock|"
-    r"midwest emo|folk|acoustic|bluegrass|country|americana|classical|piano|orchestral|"
-    r"cello|violin|soundtrack|ost|score|reggae|dub|ska|afrobeat|bossa nova|samba|salsa|"
-    r"cumbia|flamenco|city pop|k-pop|j-pop|vaporwave|chillwave|phonk|beats|instrumental|"
-    r"tiny desk|kexp|boiler room|colorsxstudios|mahogany session|audiotree)\b",
-    re.I,
-)
-
-WG_NON_MUSIC_PREFIX_RE = re.compile(
-    r"(?:^(?:how to|why |what |when |where |who |if you |review|unboxing|tutorial|lecture|course|"
-    r"podcast|interview|debate|explained|documentary|history of|building |making |fixing |"
-    r"restoring |testing |i tried|i built|i bought|my |day in the life|vlog|easy ))"
-    r"|(?:\b(?:recipe|cooking|baking|gardening|woodworking|welding|machining|3d print|arduino|"
-    r"raspberry pi|linux|programming|coding|python|rust|javascript|workout|exercise|"
-    r"stretching|yoga|meditation|news|politics|economy|stock market|stocks?\b|crypto|gameplay|"
-    r"walkthrough|speedrun|let's play|patch notes|tier list|diy\b|dupe\b|pottery|ceramic|"
-    r"brisket|sandwich|seitan|vegan|bbq|charcuterie|meat curing|server|supermicro|gpu|nvidia|"
-    r"mobilization|military|war analysis|standup|comedy|norm macdonald)\b)",
-    re.I,
-)
-
-WG_MUSIC_TITLE_HINT_RE = re.compile(
-    r"\b(official (music )?video|official audio|lyric video|visualizer|audio|full album|"
-    r"live at|live session|tiny desk|kexp|colors show|in the studio|boiler room|remix|"
-    r"bootleg|flip|edit|vip mix|prod\.?\s*by|feat\.?|ft\.?)\b",
-    re.I,
-)
-
-WG_DJ_MIX_RE = re.compile(
-    r"\b(full set|dj set|live set|mixtape|megamix|continuous mix|hour mix|1 hour|2 hours|"
-    r"3 hours|boiler room|hor berlin|hör berlin|cercle|lot radio|nts radio|rinse fm|"
-    r"essential mix|tracklist|compilation|best of|non-stop|24/7|radio stream|study beats|"
-    r"sleep music|relaxing music)\b",
-    re.I,
-)
-
-WG_TITLE_JUNK_RE = re.compile(
-    r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyrics?|"
-    r"audio|hd|hq|4k|remastered.*?|visualiser|explicit|clean|prod\.?.*?)[\)\]]",
-    re.I,
-)
+WG_MUSIC_GENRE_RE = re.compile(r"\b(hip hop|rap|boom bap|lo-fi|lofi|jazz|bebop|soul|funk|r&b|neo-soul|electronic|synthwave|house|techno|ambient|downtempo|drum and bass|jungle|breakbeat|idm|dubstep|garage|trance|disco|rock|indie|post-punk|shoegaze|metal|punk|grunge|math rock|midwest emo|folk|acoustic|bluegrass|country|americana|classical|piano|orchestral|cello|violin|soundtrack|ost|score|reggae|dub|ska|afrobeat|bossa nova|samba|salsa|cumbia|flamenco|city pop|k-pop|j-pop|vaporwave|chillwave|phonk|beats|instrumental|tiny desk|kexp|boiler room|colorsxstudios|mahogany session|audiotree)\b", re.I)
+WG_NON_MUSIC_PREFIX_RE = re.compile(r"(?:^(?:how to|why |what |when |where |who |if you |review|unboxing|tutorial|lecture|course|podcast|interview|debate|explained|documentary|history of|building |making |fixing |restoring |testing |i tried|i built|i bought|my |day in the life|vlog|easy ))|(?:\b(?:recipe|cooking|baking|gardening|woodworking|welding|machining|3d print|arduino|raspberry pi|linux|programming|coding|python|rust|javascript|workout|exercise|stretching|yoga|meditation|news|politics|economy|stock market|stocks?\b|crypto|gameplay|walkthrough|speedrun|let's play|patch notes|tier list|diy\b|dupe\b|pottery|ceramic|brisket|sandwich|seitan|vegan|bbq|charcuterie|meat curing|server|supermicro|gpu|nvidia|mobilization|military|war analysis|standup|comedy|norm macdonald)\b)", re.I)
+WG_MUSIC_TITLE_HINT_RE = re.compile(r"\b(official (music )?video|official audio|lyric video|visualizer|audio|full album|live at|live session|tiny desk|kexp|colors show|in the studio|boiler room|remix|bootleg|flip|edit|vip mix|prod\.?\s*by|feat\.?|ft\.?)\b", re.I)
+WG_DJ_MIX_RE = re.compile(r"\b(full set|dj set|live set|mixtape|megamix|continuous mix|hour mix|1 hour|2 hours|3 hours|boiler room|hor berlin|hör berlin|cercle|lot radio|nts radio|rinse fm|essential mix|tracklist|compilation|best of|non-stop|24/7|radio stream|study beats|sleep music|relaxing music)\b", re.I)
+WG_TITLE_JUNK_RE = re.compile(r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyrics?|audio|hd|hq|4k|remastered.*?|visualiser|explicit|clean|prod\.?.*?)[\)\]]", re.I)
 
 MUSIC_TITLE_MAX_ARTIST_DASH_LEN = 110
 MAX_SONG_DURATION_SECONDS = 840  # 14 minutes — longer is a mix / compilation
@@ -833,22 +832,14 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
         artist = clean_channel_artist(channel_name) or "Unknown Artist"
 
     return {
-        "videoId": video_id,
-        "rating": rating,
-        "ratedAt": rated_at,
-        "isMusic": is_music,
-        "isDjMix": is_dj_mix,
-        "artist": artist,
-        "artistKey": normalize_artist_key(artist),
-        "title": clean_title or raw_title,
-        "rawTitle": raw_title,
-        "channelName": channel_name,
-        "channelId": video_meta.get("channelId") or "",
-        "duration": duration,
+        "videoId": video_id, "rating": rating, "ratedAt": rated_at,
+        "isMusic": is_music, "isDjMix": is_dj_mix, "artist": artist,
+        "artistKey": normalize_artist_key(artist), "title": clean_title or raw_title,
+        "rawTitle": raw_title, "channelName": channel_name,
+        "channelId": video_meta.get("channelId") or "", "duration": duration,
         "isTopicChannel": is_topic_channel,
         "thumbnailUrl": video_meta.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-        "topics": string_topics,
-        "reason": reason,
+        "topics": string_topics, "reason": reason,
     }
 
 
@@ -879,13 +870,7 @@ def extract_music_likes_feed(doc: dict, since: int = 0, include_unliked: bool = 
         if changed_at <= since_ms:
             continue
         item = classify_music_video(vid, rec, mined_entry)
-        reclassified_out = (
-            include_unliked
-            and since_ms > 0
-            and mined_t > since_ms
-            and item["rating"] > 0
-            and not item["isMusic"]
-        )
+        reclassified_out = include_unliked and since_ms > 0 and mined_t > since_ms and item["rating"] > 0 and not item["isMusic"]
         if (item["isMusic"] and item["rating"] > 0) or (include_unliked and item["rating"] <= 0) or reclassified_out:
             items.append(item)
 
