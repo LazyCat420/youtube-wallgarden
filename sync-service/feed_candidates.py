@@ -28,52 +28,128 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
+
+from signal_merge import _as_epoch_ms, _as_int, _finite_float
 
 DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 COLLECTION = "feed_candidates"
 MAX_ROWS_PER_REQUEST = 500
 MAX_TICKERS = 8
+_INDEX_SPECS = (
+    ("video_topic_form_unique", [("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
+    ("t_desc", [("t", -1)], {}),
+)
 
 _client = None
+_client_lock = threading.Lock()
+_ensured_indexes: set[str] = set()
+_skipped_duplicate_indexes: set[str] = set()
 
 
 def _get_collection():
-    """Lazy Mongo handle: importing this module must not need a network."""
+    """Lazy read-only Mongo handle: importing or reading must not create indexes."""
     global _client
-    if _client is None:
-        from pymongo import MongoClient
+    with _client_lock:
+        if _client is None:
+            from pymongo import MongoClient
 
-        uri = os.environ.get("MONGO_URI")
-        if not uri:
-            raise RuntimeError("MONGO_URI is required to persist feed candidates")
-        _client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-    return _client[DB_NAME][COLLECTION]
-
-
-def _as_int(value, default: int = 0) -> int:
-    if isinstance(value, bool):
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
+            uri = os.environ.get("MONGO_URI")
+            if not uri:
+                raise RuntimeError("MONGO_URI is required to persist feed candidates")
+            _client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        return _client[DB_NAME][COLLECTION]
 
 
-def _finite_float(value) -> float | None:
-    """Parse `value` as a finite float; None for bools, non-numbers and inf/nan."""
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
+def _ensure_indexes(col, *, strict: bool = False) -> bool:
+    """Create feed_candidates indexes once on the write path.
+
+    In normal mode (`strict=False`), permanent duplicate-key errors are recorded
+    in `_skipped_duplicate_indexes` so writes continue, while transient errors
+    return False to block unindexed writes. In `strict=True` repair mode, every
+    index not in `_ensured_indexes` is retried and any failure returns False.
+    """
+    from pymongo.errors import DuplicateKeyError
+
+    with _client_lock:
+        for name, keys, kwargs in _INDEX_SPECS:
+            if not strict and (name in _ensured_indexes or name in _skipped_duplicate_indexes):
+                continue
+            try:
+                col.create_index(keys, **kwargs)
+                _ensured_indexes.add(name)
+                _skipped_duplicate_indexes.discard(name)
+            except Exception as exc:
+                is_dup = isinstance(exc, DuplicateKeyError) or getattr(exc, "code", None) == 11000
+                if is_dup and not strict:
+                    _skipped_duplicate_indexes.add(name)
+                    logging.getLogger(__name__).warning(
+                        "feed_candidates index %s creation skipped (duplicates): %s", keys, exc
+                    )
+                else:
+                    if is_dup:
+                        _skipped_duplicate_indexes.discard(name)
+                    logging.getLogger(__name__).warning(
+                        "feed_candidates index %s creation failed (will retry): %s", keys, exc
+                    )
+                    return False
+        return all(name in _ensured_indexes for name, _, _ in _INDEX_SPECS) if strict else True
+
+
+def _scan_duplicate_losers(target) -> list[tuple[object, object, object]]:
+    """Return `(doc_id, observed_t, observed_received_at)` tuples for older duplicate rows."""
+    winners: dict[tuple[str, str, str], tuple[int, str, object, object, object]] = {}
+    losers: list[tuple[object, object, object]] = []
+    for doc in target.find({}, {"video_id": 1, "topic": 1, "form": 1, "t": 1, "received_at": 1}):
+        key = (
+            _clean_str(doc.get("video_id"), 32),
+            _clean_str(doc.get("topic"), 120),
+            _clean_str(doc.get("form"), 40),
+        )
+        obs_t = doc.get("t")
+        obs_ra = doc.get("received_at")
+        entry = (_as_epoch_ms(obs_t), str(obs_ra or ""), doc.get("_id"), obs_t, obs_ra)
+        prev = winners.get(key)
+        if prev is None:
+            winners[key] = entry
+        elif entry[:2] >= prev[:2]:
+            losers.append((prev[2], prev[3], prev[4]))
+            winners[key] = entry
+        else:
+            losers.append((entry[2], entry[3], entry[4]))
+    return losers
+
+
+def deduplicate_candidates(col=None, max_passes: int = 3) -> dict:
+    """Conditionally delete older duplicate (video_id, topic, form) rows and strictly ensure indexes."""
+    target = col if col is not None else _get_collection()
+    total_deleted = 0
+    indexes_ready = False
+    missed_delete = False
+    for _ in range(max(1, max_passes)):
+        losers = _scan_duplicate_losers(target)
+        missed_delete = False
+        for doc_id, obs_t, obs_ra in losers:
+            res = target.delete_one({"_id": doc_id, "t": obs_t, "received_at": obs_ra})
+            deleted = getattr(res, "deleted_count", 0)
+            total_deleted += deleted
+            if deleted == 0:
+                missed_delete = True
+        if missed_delete:
+            continue
+        if _ensure_indexes(target, strict=True):
+            indexes_ready = True
+            break
+    if not indexes_ready and missed_delete:
+        indexes_ready = _ensure_indexes(target, strict=True)
+    return {"deleted": total_deleted, "indexes_ready": indexes_ready}
 
 
 def _as_unit_float(value, default: float = 0.0) -> float:
@@ -166,7 +242,7 @@ def normalize_row(row, received_at: datetime | None = None) -> dict | None:
         "channel_evidence": _clean_evidence(row.get("channel_evidence")),
         "tickers": _clean_tickers(row.get("tickers")),
         "drip_mode": _clean_str(row.get("drip_mode"), 20),
-        "t": _as_int(row.get("t")),
+        "t": _as_epoch_ms(row.get("t")),
         "received_at": received_at or datetime.now(timezone.utc),
     }
 
@@ -176,7 +252,8 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
 
     Returns {"received", "stored", "dropped"} — instrumentation must never
     break the feed, so malformed rows are dropped rather than raising. Rows
-    past `MAX_ROWS_PER_REQUEST` are also counted in `dropped`, keeping
+    past `MAX_ROWS_PER_REQUEST` and duplicate `(video_id, topic, form)` rows
+    superseded within the same batch are counted in `dropped`, keeping
     `stored + dropped == received`.
     """
     from pymongo import UpdateOne
@@ -184,17 +261,30 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
     if not isinstance(rows, list):
         rows = []
     received_at = now or datetime.now(timezone.utc)
-    ops: list[UpdateOne] = []
+    by_key: dict[tuple[str, str, str], dict] = {}
     dropped = max(0, len(rows) - MAX_ROWS_PER_REQUEST)
     for row in rows[:MAX_ROWS_PER_REQUEST]:
         clean_row = normalize_row(row, received_at=received_at)
         if clean_row is None:
             dropped += 1
             continue
-        upsert_key = {"video_id": clean_row["video_id"], "topic": clean_row["topic"], "form": clean_row["form"]}
-        ops.append(UpdateOne(upsert_key, {"$set": clean_row}, upsert=True))
+        dedup_key = (clean_row["video_id"], clean_row["topic"], clean_row["form"])
+        if dedup_key in by_key:
+            dropped += 1
+        by_key[dedup_key] = clean_row
+    ops = [
+        UpdateOne(
+            {"video_id": k[0], "topic": k[1], "form": k[2]},
+            {"$set": clean_row},
+            upsert=True,
+        )
+        for k, clean_row in by_key.items()
+    ]
     if ops:
-        _get_collection().bulk_write(ops, ordered=False)
+        col = _get_collection()
+        if not _ensure_indexes(col):
+            return {"received": len(rows), "stored": 0, "dropped": len(rows)}
+        col.bulk_write(ops, ordered=False)
     return {"received": len(rows), "stored": len(ops), "dropped": dropped}
 
 
@@ -253,10 +343,26 @@ def aggregate_feed(rows, days: int, now_ms: int | None = None) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Finance-feed yield from the Wallgarden discovery-candidate ledger (read-only)."
+        description=(
+            "Report finance-feed yield from the Wallgarden discovery-candidate ledger "
+            "(read-only by default; --dedup modifies the collection)."
+        )
     )
     parser.add_argument("--days", type=int, default=14, help="window in days (default 14)")
+    parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help="DESTRUCTIVE: permanently delete older duplicate documents and create indexes",
+    )
     args = parser.parse_args(argv)
+    if args.dedup:
+        try:
+            result = deduplicate_candidates()
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["indexes_ready"] else 1
     if args.days < 0:
         parser.error("--days must be >= 0")
     try:

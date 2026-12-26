@@ -1,75 +1,12 @@
-"""
-Smart Brain Graph & Algorithmic Facet Engine for YouTube Wallgarden
-===================================================================
+"""Smart Brain Graph & Algorithmic Facet Engine for YouTube Wallgarden.
 
-Runs on NAS CPU inside `sync-service` (< 10ms per call, zero LLM tokens) so the
-Jetson (`nemotron35`) is reserved strictly for creative topic generation and
-liked-video topic mining.
-
-Provides:
-1. Contrastive discriminating-facet extraction (`extract_discriminating_facets`):
-   Burning a compound topic like "vegan bbq" protects positive anchors ("bbq")
-   while permanently blocking the discriminating modifier ("vegan") and its
-   semantic association cluster ("plant-based", "meatless", "seitan", "tofu", ...).
-2. Personalized PageRank (PPR) + Beta-Bernoulli Thompson Sampling (`rank_brain_topics`):
-   Ranks topics from time-decayed likes (30-day half-life), plays, opens,
-   unengaged impressions, and negative signals.
-3. Algorithmic Grounding (`ground_topics_algorithmically`):
-   Replaces LLM `/wallgarden/judge-topics` with a deterministic < 5ms scorer over
-   scraped YouTube result titles, channel diversity, views, and spam markers.
-
-Topic representation and ranking pipeline
------------------------------------------
-* A **topic** is a normalized phrase: lowercase, whitespace collapsed
-  (`normalize_phrase`). Its matching tokens are alphanumeric/hyphenated words
-  longer than 2 chars minus `STOPWORDS` (`tokenize_topic`).
-* Topic labels come from three server-visible sources:
-  - liked/disliked video metadata on `ratings[vid].v`: `discoveryTopic`,
-    `matchedTopics` (entries prefixed `disliked:` are ignored);
-  - LLM mined labels in `mined[vid].topics`;
-  - per-browser counters in `topicSignals[topic] = {t, c:{clientId:{imp,open,play}},
-    f:{...}, lastPlayAt?, lastEngagedAt?, impSinceEngage?, view?, viewAt?}`.
-  `resetAt` (epoch ms) voids any topicSignals record with `t < resetAt`; likes
-  and mined topics survive resets.
-* **Positive corpus** (`collect_positive_corpus`): labels from fresh likes
-  (weight = 0.5^(age/LIKE_HALF_LIFE_MS)), legacy likes count as weight 1; plus
-  signal topics with plays > 0 or opens >= 2 weighted `plays + 0.35*opens`, plus
-  explicit `extra_positive_phrases` (weight >= 1). Tokens from likes younger
-  than 0.25 weight are protected anchors; older likes still add topic weight but
-  do not protect tokens.
-* **Facet rejection** (`extract_discriminating_facets`): burning a phrase splits
-  it into protected tokens present in the positive corpus and unprotected tokens.
-  Every unprotected token is rejected if there is a protected anchor or it has
-  a curated `FACET_ASSOCIATION_GRAPH` cluster; aliases containing protected
-  tokens are spared. `is_rejected_by_facets` matches facets/aliases on word
-  boundaries; deleted facets are ignored.
-* **Association graph** (`rank_brain_topics`): nodes are non-rejected normalized
-  topics (likes, dislikes, signals, graph endpoints). Edges are:
-  - co-occurrence on a like: weight = decayed like weight for every pair of
-    labels mined on that video;
-  - token overlap: `0.35 / sqrt(len(members))` between each pair of topics
-    sharing a non-stopword token, only for tokens appearing in 2..25 topics.
-* **PPR**: restart probability alpha = 0.25 for 15 power iterations. The
-  personalization vector is normalized like seed weight (a like contributes
-  `2 * decayed_weight` per topic); with no seed weight it falls back to a
-  uniform distribution over all topics. Dangling nodes (no positive edges)
-  retain `(1-alpha)` of their mass rather than teleporting it.
-* **Ranking**: each topic's Beta-Bernoulli posterior is
-  `alpha = 1 + 2*likes + 1.2*plays + 0.5*opens`,
-  `beta = 1 + 0.15*unengaged_imp + 3*dislikes` where
-  `unengaged_imp = max(0, imp - play - open)`. `deterministic=True` uses the
-  posterior mean; otherwise a Thompson sample is drawn. The combined score is
-  `0.55 * sample + 0.45 * min(1, ppr * 15)` (rounding: score 4dp, ppr 5dp).
-  Roles: `core` when likes >= 0.5 or plays >= 2, `explore` when imp == 0,
-  otherwise `adjacent`. Topics with likes < 0.5, impressions >=
-  `FRONTIER_MAX_IMPRESSIONS` and zero plays/opens are hard-skipped.
-* **Explore frontier**: among ranked (non-skipped) topics, those with
-  `imp < FRONTIER_MAX_IMPRESSIONS`, positive PPR and likes < 0.5; ordered by
-  `(-ppr, impressions, topic)` and capped at `EXPLORE_FRONTIER_LIMIT` (15).
-  Recommendations are ordered by `(-score, topic)` and truncated to `n`.
-* **Signals merge** lives in `signal_merge._merge_topic_signals`: per-client
-  counters high-water max, `f` max, engagement metadata monotonic/LWW, never
-  summed, so repeated 1.5 s pushes are idempotent.
+Runs on NAS CPU inside `sync-service` (< 10ms per call, zero LLM tokens):
+1. Contrastive discriminating-facet extraction (`extract_discriminating_facets`).
+2. Personalized PageRank (PPR, alpha=0.25, 15 iters) + Beta-Bernoulli Thompson
+   sampling (`rank_brain_topics`) over decayed likes (30d half-life), signals,
+   and `resetAt`-filtered impressions.
+3. Algorithmic grounding (`ground_topics_algorithmically`) and music-like feed
+   classification (`classify_music_video`, `extract_music_likes_feed`).
 """
 
 from __future__ import annotations
@@ -80,7 +17,7 @@ import re
 import time
 from collections import defaultdict
 
-from signal_merge import _merge_topic_signals
+from signal_merge import _as_int, _finite_float, _merge_topic_signals
 
 LIKE_HALF_LIFE_MS = 30 * 86400 * 1000
 
@@ -94,16 +31,6 @@ FRONTIER_MAX_IMPRESSIONS = 8
 EXPLORE_FRONTIER_LIMIT = 15
 PPR_RESTART_ALPHA = 0.25
 PPR_ITERATIONS = 15
-
-
-def _as_int(value, default: int = 0) -> int:
-    """Coerce browser/stored JSON to int, falling back to `default`."""
-    if isinstance(value, bool):
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 STOPWORDS = {
     "the", "a", "an", "of", "and", "for", "in", "on", "to", "with", "at", "by",
@@ -165,6 +92,17 @@ def _video_meta(rec: dict) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+AUDIT_MATCH_MARKERS = frozenset({
+    "all-caps",
+    "punctuation",
+    "viral-spam",
+    "vintage",
+    "liked-channel",
+    "user-liked",
+    "user-disliked",
+})
+
+
 def _video_topic_labels(
     rec: dict,
     mined_entry: dict | None,
@@ -174,9 +112,9 @@ def _video_topic_labels(
 
     Shared by corpus collection and ranking so both derive identical labels
     from `ratings[vid].v` (`discoveryTopic`, `matchedTopics`) and
-    `mined[vid].topics`. `disliked:` matchedTopics are negative feedback, not
-    positive topic labels, so they are dropped here. Rejected facets are
-    filtered only when `rejected_facets` is supplied.
+    `mined[vid].topics`. `disliked:` and audit-marker matchedTopics are
+    metadata flags rather than topic labels, so they are dropped here.
+    Rejected facets are filtered only when `rejected_facets` is supplied.
     """
     if not isinstance(rec, dict):
         return []
@@ -186,9 +124,13 @@ def _video_topic_labels(
         raw_labels.append(video_meta["discoveryTopic"])
     matched = video_meta.get("matchedTopics")
     if isinstance(matched, list):
-        raw_labels.extend(
-            mt for mt in matched if isinstance(mt, str) and not mt.startswith("disliked:")
-        )
+        for mt in matched:
+            if not isinstance(mt, str):
+                continue
+            norm_mt = normalize_phrase(mt)
+            if not norm_mt or norm_mt.startswith("disliked:") or norm_mt in AUDIT_MATCH_MARKERS:
+                continue
+            raw_labels.append(norm_mt)
     if isinstance(mined_entry, dict):
         mined_topics = mined_entry.get("topics")
         if isinstance(mined_topics, list):
@@ -282,10 +224,16 @@ def _signal_counts(record: dict) -> tuple[int, int, int]:
     return imp, play, opens
 
 
-def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None = None, now_ms: float | None = None) -> tuple[ dict[str, float], set[str] ]:
+def collect_positive_corpus(
+    doc: dict,
+    extra_positive_phrases: list[str] | None = None,
+    now_ms: float | None = None,
+    exclude_phrase: str | None = None,
+) -> tuple[dict[str, float], set[str]]:
     """Return (topic_weights, positive_token_set) from liked videos, mined topics,
     played topics, and explicit positive phrases."""
     now = now_ms if now_ms is not None else time.time() * 1000.0
+    excluded_norm = normalize_phrase(exclude_phrase) if exclude_phrase else ""
     topic_weights: dict[str, float] = defaultdict(float)
     pos_tokens: set[str] = set()
 
@@ -301,6 +249,8 @@ def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None 
         video_meta = _video_meta(rec)
         labels = _video_topic_labels(rec, mined.get(vid))
         for label in labels:
+            if excluded_norm and label == excluded_norm:
+                continue
             topic_weights[label] += w
             if w >= 0.25:
                 pos_tokens.update(tokenize_topic(label))
@@ -311,7 +261,7 @@ def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None 
         _, plays, opens = _signal_counts(srec)
         if plays > 0 or opens >= 2:
             norm_t = normalize_phrase(topic)
-            if norm_t:
+            if norm_t and (not excluded_norm or norm_t != excluded_norm):
                 topic_weights[norm_t] += plays * 1.0 + opens * 0.35
                 pos_tokens.update(tokenize_topic(norm_t))
 
@@ -321,7 +271,7 @@ def collect_positive_corpus(doc: dict, extra_positive_phrases: list[str] | None 
         extra_positive_phrases = []
     for p in extra_positive_phrases:
         norm_p = normalize_phrase(p)
-        if norm_p:
+        if norm_p and (not excluded_norm or norm_p != excluded_norm):
             topic_weights[norm_p] = max(topic_weights[norm_p], 1.0)
             pos_tokens.update(tokenize_topic(norm_p))
 
@@ -346,7 +296,9 @@ def extract_discriminating_facets(
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     norm = normalize_phrase(burned_phrase)
     tokens = tokenize_topic(norm)
-    _, pos_tokens = collect_positive_corpus(doc or {}, extra_positive_phrases, now)
+    _, pos_tokens = collect_positive_corpus(
+        doc or {}, extra_positive_phrases, now, exclude_phrase=norm
+    )
 
     protected = [w for w in tokens if w in pos_tokens]
     unprotected = [w for w in tokens if w not in pos_tokens]
@@ -587,6 +539,25 @@ def _grounding_title_result_pairs(item: dict) -> list[tuple[str, dict | None]]:
     ]
 
 
+def _collect_result_row_metrics(
+    result_row: dict,
+    channels: set[str],
+    views_list: list[float],
+    years_list: list[int],
+) -> None:
+    """Extract validated channel, finite views, and integer year from one result row."""
+    if result_row.get("channel"):
+        channels.add(str(result_row["channel"]).strip().lower())
+    views = result_row.get("views")
+    if isinstance(views, (int, float)):
+        finite_views = _finite_float(views)
+        if finite_views is not None:
+            views_list.append(finite_views)
+    year = result_row.get("year")
+    if isinstance(year, int) and not isinstance(year, bool):
+        years_list.append(year)
+
+
 def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | None = None) -> list[dict]:
     """Deterministic < 5ms grounding scorer replacing `/wallgarden/judge-topics`
     on the Jetson. Returns `{ topic, verdict, reason, metrics }` for each item.
@@ -613,35 +584,29 @@ def ground_topics_algorithmically(items: list[dict], rejected_facets: dict | Non
             continue
 
         topic_tokens = set(tokenize_topic(topic))
-        channels = set()
-        views_list = []
-        years_list = []
-        spam_hits = 0
+        channels: set[str] = set()
+        views_list: list[float] = []
+        years_list: list[int] = []
+        bad_hits = 0
         token_matches = 0
-        rejected_title_hits = 0
 
         for title, result_row in title_pairs:
-            if SPAM_TITLE_RE.search(title):
-                spam_hits += 1
-            if is_rejected_by_facets(title, rejected_facets):
-                rejected_title_hits += 1
+            if SPAM_TITLE_RE.search(title) or is_rejected_by_facets(title, rejected_facets):
+                bad_hits += 1
             title_tokens = set(tokenize_topic(title))
             if not topic_tokens or (topic_tokens & title_tokens):
                 token_matches += 1
             if isinstance(result_row, dict):
-                if result_row.get("channel"):
-                    channels.add(str(result_row["channel"]).strip().lower())
-                if isinstance(result_row.get("views"), (int, float)):
-                    views_list.append(float(result_row["views"]))
-                if isinstance(result_row.get("year"), int):
-                    years_list.append(result_row["year"])
+                _collect_result_row_metrics(result_row, channels, views_list, years_list)
 
-        for ch in item.get("channels") or []:
-            if ch:
-                channels.add(str(ch).strip().lower())
+        raw_channels = item.get("channels")
+        if isinstance(raw_channels, list):
+            for ch in raw_channels:
+                if ch:
+                    channels.add(str(ch).strip().lower())
 
         n_res = len(title_pairs)
-        spam_ratio = (spam_hits + rejected_title_hits) / n_res
+        spam_ratio = bad_hits / n_res
         match_ratio = token_matches / n_res
         median_views = sorted(views_list)[len(views_list) // 2] if views_list else 5000.0
         max_year = max(years_list) if years_list else current_year
@@ -773,19 +738,13 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
     rating = _as_int(rec.get("r"), 0)
     rated_at = _as_int(rec.get("t"), 0)
 
-    raw_title = (video_meta.get("title") or "").strip()
-    channel_name = (video_meta.get("channelName") or "").strip()
+    raw_title_val = video_meta.get("title")
+    raw_title = raw_title_val.strip() if isinstance(raw_title_val, str) else ""
+    channel_name_val = video_meta.get("channelName")
+    channel_name = channel_name_val.strip() if isinstance(channel_name_val, str) else ""
     duration = _as_int(video_meta.get("duration"), 0)
 
-    topics: list = []
-    if isinstance(video_meta.get("discoveryTopic"), str):
-        topics.append(video_meta["discoveryTopic"])
-    if isinstance(video_meta.get("matchedTopics"), list):
-        topics.extend(video_meta["matchedTopics"])
-    if isinstance(mined_entry.get("topics"), list):
-        topics.extend(mined_entry["topics"])
-
-    string_topics = [t for t in topics if isinstance(t, str)]
+    string_topics = _video_topic_labels(rec, mined_entry)
     is_topic_channel = (
         bool(video_meta.get("isTopicChannel"))
         or channel_name.lower().endswith(" - topic")
@@ -835,7 +794,7 @@ def classify_music_video(video_id: str, rec: dict, mined_entry: dict | None = No
         reason = "title_hint"
     elif (
         has_artist_dash_title
-        and (not topics or left_matches_channel)
+        and (not string_topics or left_matches_channel)
         and (duration == 0 or 60 <= duration <= MAX_SONG_DURATION_SECONDS)
     ):
         is_music = True
@@ -912,12 +871,22 @@ def extract_music_likes_feed(doc: dict, since: int = 0, include_unliked: bool = 
         if not isinstance(rec, dict):
             continue
         rated_at = _as_int(rec.get("t"), 0)
-        if rated_at > cursor:
-            cursor = rated_at
-        if rated_at <= since_ms:
+        mined_entry = mined.get(vid)
+        mined_t = _as_int(mined_entry.get("t"), 0) if isinstance(mined_entry, dict) else 0
+        changed_at = max(rated_at, mined_t)
+        if changed_at > cursor:
+            cursor = changed_at
+        if changed_at <= since_ms:
             continue
-        item = classify_music_video(vid, rec, mined.get(vid))
-        if item["isMusic"] or (include_unliked and item["rating"] <= 0):
+        item = classify_music_video(vid, rec, mined_entry)
+        reclassified_out = (
+            include_unliked
+            and since_ms > 0
+            and mined_t > since_ms
+            and item["rating"] > 0
+            and not item["isMusic"]
+        )
+        if (item["isMusic"] and item["rating"] > 0) or (include_unliked and item["rating"] <= 0) or reclassified_out:
             items.append(item)
 
     items.sort(key=lambda it: it["ratedAt"])

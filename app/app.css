@@ -12,6 +12,7 @@
     flex-shrink: 0;
     display: inline-block;
     vertical-align: middle;
+    pointer-events: none;
 }
 
 * {
@@ -4043,5 +4044,17 @@ body.miniplayer-mode #inline-player .player-bar-actions button {
 .discover-card-topic {
     color: var(--text-muted);
     font-size: 0.6875rem;
+}
+
+.discover-era-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.65rem;
+}
+
+#discover-era-status {
+    white-space: nowrap;
 }
 

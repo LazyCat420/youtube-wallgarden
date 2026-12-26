@@ -592,4 +592,30 @@ function bootRich({ fetchImpl } = {}) {
   console.log("✅ Round 1, Round 2 & Round 3 regression checks passed");
 }
 
+// 10. Playback state reset on switch/failure & unsafe stream URL rejection
+{
+  const h = bootRich({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/scraper/stream/")) {
+        return { ok: true, status: 200, json: async () => ({ url: "javascript:alert(1)" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+  });
+  h.state.settings.preferDirectStream = true;
+  h.state.isVideoPlaying = true;
+  let inactiveCalls = 0;
+  const origInactive = h.get("onPlaybackInactive");
+  h.ctx.onPlaybackInactive = () => { inactiveCalls++; return origInactive(); };
+  h.get("playVideo")({ id: "vidUNSAFE01", title: "Unsafe", channelName: "C", channelId: "UC1" });
+  assert.strictEqual(h.state.isVideoPlaying, false, "switching video resets isVideoPlaying to false");
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(h.doc.querySelector("video"), null, "javascript: stream URL must be rejected");
+  const scriptEl = h.doc.head.children.find(c => c.tagName === "SCRIPT");
+  if (scriptEl && typeof scriptEl.onerror === "function") scriptEl.onerror();
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(inactiveCalls >= 1, "terminal playback failure invokes onPlaybackInactive()");
+  console.log("✅ playVideo resets isVideoPlaying, rejects unsafe stream URLs, and calls onPlaybackInactive on failure");
+}
+
 console.log("\nAll Performance & Playback tests passed.");
