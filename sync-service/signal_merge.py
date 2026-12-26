@@ -9,20 +9,26 @@ with small helpers to stay low-complexity and omit absent keys on legacy rows.
 
 import math
 
+_BSON_INT64_MIN = -(2**63)
 _BSON_INT64_MAX = 2**63 - 1
 
 
-def _as_epoch_ms(value):
-    """Coerce a stored/pushed epoch to a non-negative int64; garbage or overflow reads as 0."""
+def _as_int(value, default: int = 0) -> int:
+    """Coerce browser/stored JSON to signed int64, falling back to `default`."""
     if isinstance(value, bool):
-        return 0
+        return default
     try:
-        parsed = int(value or 0)
+        parsed = int(value)
     except (TypeError, ValueError, OverflowError):
-        return 0
-    if parsed < 0 or parsed > _BSON_INT64_MAX:
-        return 0
+        return default
+    if parsed < _BSON_INT64_MIN or parsed > _BSON_INT64_MAX:
+        return default
     return parsed
+
+
+def _as_epoch_ms(value) -> int:
+    """Coerce a stored/pushed epoch to a non-negative int64; garbage or overflow reads as 0."""
+    return max(0, _as_int(value, 0))
 
 
 def _finite_float(value):

@@ -370,6 +370,36 @@ def test_extract_music_likes_feed_reclassification_both_directions():
     assert [it["videoId"] for it in inc_no_unliked["items"]] == ["v_to_music"]
 
 
+def test_extract_music_likes_feed_two_mining_passes_reclassify_untitled():
+    # Pass 1 mined "ambient jazz" (music) at t=200; pass 2 replaced it with "cooking recipe" at t=300.
+    doc = {
+        "ratings": {
+            "v_untitled": {"r": 5, "t": 100, "v": {"title": "Untitled", "channelName": "Uploader"}},
+        },
+        "mined": {
+            "v_untitled": {"t": 300, "topics": ["cooking recipe"]},
+        },
+    }
+    full = extract_music_likes_feed(doc, since=0, include_unliked=True)
+    assert full["items"] == []
+    inc = extract_music_likes_feed(doc, since=250, include_unliked=True)
+    assert len(inc["items"]) == 1
+    assert inc["items"][0]["videoId"] == "v_untitled"
+    assert inc["items"][0]["isMusic"] is False
+    assert inc["cursor"] == 300
+
+
+def test_shared_as_int_identical_across_modules():
+    import brain_graph
+    import feed_candidates
+    import signal_merge
+
+    samples = [True, None, "123", -1, 1e20, 2**63 - 1, 2**63]
+    expected = [0, 0, 123, -1, 0, 2**63 - 1, 0]
+    for mod in (signal_merge, feed_candidates, brain_graph):
+        assert [mod._as_int(v) for v in samples] == expected
+
+
 def test_extract_discriminating_facets_excludes_burned_from_extra_positive():
     res = extract_discriminating_facets(
         "vegan bbq",

@@ -17,7 +17,7 @@ import re
 import time
 from collections import defaultdict
 
-from signal_merge import _finite_float, _merge_topic_signals
+from signal_merge import _as_int, _finite_float, _merge_topic_signals
 
 LIKE_HALF_LIFE_MS = 30 * 86400 * 1000
 
@@ -31,16 +31,6 @@ FRONTIER_MAX_IMPRESSIONS = 8
 EXPLORE_FRONTIER_LIMIT = 15
 PPR_RESTART_ALPHA = 0.25
 PPR_ITERATIONS = 15
-
-
-def _as_int(value, default: int = 0) -> int:
-    """Coerce browser/stored JSON to int, falling back to `default`."""
-    if isinstance(value, bool):
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 STOPWORDS = {
     "the", "a", "an", "of", "and", "for", "in", "on", "to", "with", "at", "by",
@@ -895,7 +885,6 @@ def extract_music_likes_feed(doc: dict, since: int = 0, include_unliked: bool = 
             and mined_t > since_ms
             and item["rating"] > 0
             and not item["isMusic"]
-            and classify_music_video(vid, rec, None)["isMusic"]
         )
         if (item["isMusic"] and item["rating"] > 0) or (include_unliked and item["rating"] <= 0) or reclassified_out:
             items.append(item)

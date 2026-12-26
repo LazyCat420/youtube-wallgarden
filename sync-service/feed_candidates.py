@@ -37,15 +37,12 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
-from signal_merge import _finite_float
+from signal_merge import _as_epoch_ms, _as_int, _finite_float
 
 DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 COLLECTION = "feed_candidates"
 MAX_ROWS_PER_REQUEST = 500
 MAX_TICKERS = 8
-_BSON_INT64_MIN = -(2**63)
-_BSON_INT64_MAX = 2**63 - 1
-_INDEX_RETRY_BACKOFF_S = 30.0
 _INDEX_SPECS = (
     ("video_topic_form_unique", [("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
     ("t_desc", [("t", -1)], {}),
@@ -54,7 +51,6 @@ _INDEX_SPECS = (
 _client = None
 _client_lock = threading.Lock()
 _ensured_indexes: set[str] = set()
-_index_retry_after: dict[str, float] = {}
 
 
 def _get_collection():
@@ -71,19 +67,22 @@ def _get_collection():
         return _client[DB_NAME][COLLECTION]
 
 
-def _ensure_indexes(col) -> None:
-    """Create feed_candidates indexes once on the write path, retrying transient failures."""
+def _ensure_indexes(col) -> bool:
+    """Create feed_candidates indexes once on the write path.
+
+    Returns True when all indexes are ensured (or skipped permanently due to
+    legacy duplicates). Returns False on transient failures so callers do not
+    execute unindexed writes before Mongo recovers.
+    """
     from pymongo.errors import DuplicateKeyError
 
     with _client_lock:
-        now = time.monotonic()
         for name, keys, kwargs in _INDEX_SPECS:
-            if name in _ensured_indexes or now < _index_retry_after.get(name, 0.0):
+            if name in _ensured_indexes:
                 continue
             try:
                 col.create_index(keys, **kwargs)
                 _ensured_indexes.add(name)
-                _index_retry_after.pop(name, None)
             except Exception as exc:
                 if isinstance(exc, DuplicateKeyError) or getattr(exc, "code", None) == 11000:
                     _ensured_indexes.add(name)
@@ -91,22 +90,38 @@ def _ensure_indexes(col) -> None:
                         "feed_candidates index %s creation skipped (duplicates): %s", keys, exc
                     )
                 else:
-                    _index_retry_after[name] = now + _INDEX_RETRY_BACKOFF_S
                     logging.getLogger(__name__).warning(
                         "feed_candidates index %s creation failed (will retry): %s", keys, exc
                     )
+                    return False
+        return True
 
 
-def _as_int(value, default: int = 0) -> int:
-    if isinstance(value, bool):
-        return default
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    if parsed < _BSON_INT64_MIN or parsed > _BSON_INT64_MAX:
-        return default
-    return parsed
+def deduplicate_candidates(col=None) -> dict:
+    """Remove legacy duplicate (video_id, topic, form) rows keeping the latest and re-ensure indexes."""
+    target = col if col is not None else _get_collection()
+    winners: dict[tuple[str, str, str], tuple[int, str, object]] = {}
+    drop_ids = []
+    for doc in target.find({}, {"video_id": 1, "topic": 1, "form": 1, "t": 1, "received_at": 1}):
+        key = (
+            _clean_str(doc.get("video_id"), 32),
+            _clean_str(doc.get("topic"), 120),
+            _clean_str(doc.get("form"), 40),
+        )
+        rank = (_as_epoch_ms(doc.get("t")), str(doc.get("received_at") or ""), doc.get("_id"))
+        prev = winners.get(key)
+        if prev is None:
+            winners[key] = rank
+        elif rank[:2] >= prev[:2]:
+            drop_ids.append(prev[2])
+            winners[key] = rank
+        else:
+            drop_ids.append(rank[2])
+    if drop_ids:
+        target.delete_many({"_id": {"$in": drop_ids}})
+    with _client_lock:
+        _ensured_indexes.discard("video_topic_form_unique")
+    return {"deleted": len(drop_ids), "indexes_ready": _ensure_indexes(target)}
 
 
 def _as_unit_float(value, default: float = 0.0) -> float:
@@ -199,7 +214,7 @@ def normalize_row(row, received_at: datetime | None = None) -> dict | None:
         "channel_evidence": _clean_evidence(row.get("channel_evidence")),
         "tickers": _clean_tickers(row.get("tickers")),
         "drip_mode": _clean_str(row.get("drip_mode"), 20),
-        "t": max(0, _as_int(row.get("t"))),
+        "t": _as_epoch_ms(row.get("t")),
         "received_at": received_at or datetime.now(timezone.utc),
     }
 
@@ -239,7 +254,8 @@ def record_candidates(rows, now: datetime | None = None) -> dict:
     ]
     if ops:
         col = _get_collection()
-        _ensure_indexes(col)
+        if not _ensure_indexes(col):
+            return {"received": len(rows), "stored": 0, "dropped": len(rows)}
         col.bulk_write(ops, ordered=False)
     return {"received": len(rows), "stored": len(ops), "dropped": dropped}
 
@@ -302,7 +318,15 @@ def main(argv: list[str] | None = None) -> int:
         description="Finance-feed yield from the Wallgarden discovery-candidate ledger (read-only)."
     )
     parser.add_argument("--days", type=int, default=14, help="window in days (default 14)")
+    parser.add_argument("--dedup", action="store_true", help="reconcile legacy duplicate rows and re-ensure indexes")
     args = parser.parse_args(argv)
+    if args.dedup:
+        try:
+            print(json.dumps(deduplicate_candidates(), indent=2, sort_keys=True))
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if args.days < 0:
         parser.error("--days must be >= 0")
     try:

@@ -132,6 +132,9 @@ def test_record_candidates_counts_overflow_as_dropped():
         def __init__(self):
             self.ops = []
 
+        def create_index(self, keys, **kwargs):
+            pass
+
         def bulk_write(self, ops, ordered=False):
             self.ops.extend(ops)
 
@@ -242,6 +245,9 @@ def test_record_candidates_deduplicates_batch_keeping_latest():
         def __init__(self):
             self.ops = []
 
+        def create_index(self, keys, **kwargs):
+            pass
+
         def bulk_write(self, ops, ordered=False):
             self.ops.extend(ops)
 
@@ -269,11 +275,13 @@ def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
     from pymongo.errors import DuplicateKeyError
 
     class _FakeCol:
-        def __init__(self, fail_mode=None):
+        def __init__(self, fail_mode=None, docs=None):
             self.fail_mode = fail_mode
             self.indexes = []
             self.create_calls = 0
             self.ops = []
+            self.docs = list(docs or [])
+            self.deleted_ids = []
 
         def create_index(self, keys, **kwargs):
             self.create_calls += 1
@@ -283,8 +291,13 @@ def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
                 raise RuntimeError("transient network timeout")
             self.indexes.append((keys, kwargs))
 
-        def find(self, flt):
-            return []
+        def find(self, flt, proj=None):
+            return list(self.docs)
+
+        def delete_many(self, flt):
+            ids = set(flt.get("_id", {}).get("$in", []))
+            self.deleted_ids.extend(ids)
+            self.docs = [d for d in self.docs if d.get("_id") not in ids]
 
         def bulk_write(self, ops, ordered=False):
             self.ops.extend(ops)
@@ -298,13 +311,11 @@ def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
 
     orig_client = fc._client
     orig_ensured = set(fc._ensured_indexes)
-    orig_retry = dict(fc._index_retry_after)
     try:
         # Read-only load_candidates must issue 0 create_index calls.
         col = _FakeCol()
         fc._client = _FakeClient(col)
         fc._ensured_indexes.clear()
-        fc._index_retry_after.clear()
         assert fc.load_candidates(7, now_ms=NOW) == []
         assert col.create_calls == 0
 
@@ -321,37 +332,46 @@ def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
         dup_col = _FakeCol(fail_mode="dup_unique")
         fc._client = _FakeClient(dup_col)
         fc._ensured_indexes.clear()
-        fc._index_retry_after.clear()
         fc.record_candidates([{"video_id": "v1", "t": NOW}])
         fc.record_candidates([{"video_id": "v2", "t": NOW}])
         assert dup_col.indexes == [([("t", -1)], {})]
         assert dup_col.create_calls == 2
 
-        # Transient error backs off, then retries and succeeds after backoff expires.
+        # Transient error blocks unindexed bulk_write and retries cleanly on recovery.
         tr_col = _FakeCol(fail_mode="transient")
         fc._client = _FakeClient(tr_col)
         fc._ensured_indexes.clear()
-        fc._index_retry_after.clear()
-        fc._ensure_indexes(tr_col)
+        res_fail = fc.record_candidates([{"video_id": "v1", "t": NOW}])
+        assert res_fail == {"received": 1, "stored": 0, "dropped": 1}
+        assert tr_col.ops == []
         assert tr_col.indexes == []
-        assert tr_col.create_calls == 2
-        # Still inside backoff window -> no retry yet.
-        fc._ensure_indexes(tr_col)
-        assert tr_col.create_calls == 2
-        # Expire backoff and recover -> both indexes created.
-        fc._index_retry_after.clear()
         tr_col.fail_mode = None
-        fc._ensure_indexes(tr_col)
+        res_ok = fc.record_candidates([{"video_id": "v1", "t": NOW}])
+        assert res_ok == {"received": 1, "stored": 1, "dropped": 0}
+        assert len(tr_col.ops) == 1
         assert tr_col.indexes == [
             ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
             ([("t", -1)], {}),
         ]
+
+        # deduplicate_candidates removes older duplicate rows and re-creates unique index.
+        legacy_col = _FakeCol(
+            docs=[
+                {"_id": "old", "video_id": "v1", "topic": "eq", "form": "broad", "t": 100},
+                {"_id": "new", "video_id": "v1", "topic": "eq", "form": "broad", "t": 200},
+                {"_id": "solo", "video_id": "v2", "topic": "eq", "form": "broad", "t": 150},
+            ]
+        )
+        fc._ensured_indexes.add("video_topic_form_unique")
+        dedup_res = fc.deduplicate_candidates(legacy_col)
+        assert dedup_res == {"deleted": 1, "indexes_ready": True}
+        assert legacy_col.deleted_ids == ["old"]
+        assert {d["_id"] for d in legacy_col.docs} == {"new", "solo"}
+        assert any(kwargs.get("unique") for _, kwargs in legacy_col.indexes)
     finally:
         fc._client = orig_client
         fc._ensured_indexes.clear()
         fc._ensured_indexes.update(orig_ensured)
-        fc._index_retry_after.clear()
-        fc._index_retry_after.update(orig_retry)
 
 
 if __name__ == "__main__":
