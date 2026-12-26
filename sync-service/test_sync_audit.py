@@ -436,21 +436,27 @@ def test_bridge_stop_tokens_block_false_niche_bridges():
                 "t": now_ms,
                 "v": {"discoveryTopic": "raku firing 1080p", "channelId": "UCceramics"},
             },
+            "v5": {
+                "r": 5,
+                "t": now_ms,
+                "v": {"discoveryTopic": "ceramic glaze 4k-60fps", "channelId": "UCceramics"},
+            },
         },
         "topicSignals": {
             "skateboard tricks live": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "skateboard tricks shorts": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "skateboard live-stream": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "skateboard 1080p": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
+            "skateboard 4k-60fps": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
             "wood ash glaze": {"t": now_ms, "c": {"cA": {"imp": 1}}, "f": {}},
         },
     }
-    ranking = rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    ranking = rank_brain_topics(doc, n=20, now_ms=now_ms, deterministic=True)
     by_topic = {r["topic"]: r for r in ranking["recommendations"]}
     frontier = {r["topic"] for r in ranking["exploreFrontier"]}
     assert by_topic["wood ash glaze"]["ppr"] > 0
     assert "wood ash glaze" in frontier
-    for bad in ("skateboard tricks live", "skateboard tricks shorts", "skateboard live-stream", "skateboard 1080p"):
+    for bad in ("skateboard tricks live", "skateboard tricks shorts", "skateboard live-stream", "skateboard 1080p", "skateboard 4k-60fps"):
         assert by_topic[bad]["ppr"] == 0.0, bad
         assert bad not in frontier, bad
 

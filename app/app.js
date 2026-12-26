@@ -10169,7 +10169,7 @@ const WG_NON_MUSIC_COMPOUND_RE = /\b(?:rock\s+climbing|metal\s+(?:working|castin
 function isMusicDiscoveryTopic(topic) {
     const t = String(topic || "").trim().toLowerCase();
     if (!t || WG_NON_MUSIC_COMPOUND_RE.test(t)) return false;
-    return ((/\bmusic\s+videos?\b/.test(t) || WG_MUSIC_GENRE_RE.test(t)) && !WG_NON_MUSIC_PREFIX_RE.test(t)) || (getMusicSeeds().genres || []).includes(t);
+    return ((/\bmusic\s+videos?\s*$/.test(t) || WG_MUSIC_GENRE_RE.test(t)) && !WG_NON_MUSIC_PREFIX_RE.test(t)) || (getMusicSeeds().genres || []).includes(t);
 }
 
 /**
@@ -11779,8 +11779,8 @@ async function generateBrainstormTopics(append, numRequests = 1) {
             const phrase = normalizeTopic(rawPhrase);
             if (!phrase) return;
 
-            if (isBurned(phrase)) {
-                debug(`[Smart Feed] Skipping burned query "${phrase}" from LLM results.`);
+            if (isSkippedMinedPhrase(phrase, findStateTopic(phrase))) {
+                debug(`[Smart Feed] Skipping burned/noisy query "${phrase}" from LLM results.`);
                 return;
             }
             if (isTooBroadTopic(phrase)) {
@@ -11935,8 +11935,8 @@ async function generateTopicsForSeeds(seeds, budget, strongestReason) {
             }
             // isBurned(), not burnedQueries.includes() — the old path used a raw
             // substring test, so a burn never generalised on this route.
-            if (isBurned(phrase)) {
-                debug(`[Topics] Skipping burned "${phrase}" from seed expansion.`);
+            if (isSkippedMinedPhrase(phrase, findStateTopic(phrase))) {
+                debug(`[Topics] Skipping burned/noisy "${phrase}" from seed expansion.`);
                 return;
             }
             if (isTooBroadTopic(phrase)) {

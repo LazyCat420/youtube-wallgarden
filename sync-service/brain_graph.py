@@ -156,7 +156,7 @@ def _add_token_overlap_edges(adj: dict[str, dict[str, float]], all_topics: set[s
     by_token: dict[str, list[str]] = defaultdict(list)
     for topic in all_topics:
         for tok in tokenize_topic(topic):
-            if tok in BRIDGE_STOP_TOKENS or _BROAD_FORMAT_TOKEN_RE.match(tok) or ("-" in tok and all(p in BRIDGE_STOP_TOKENS or p in STOPWORDS for p in tok.split("-") if p)):
+            if tok in BRIDGE_STOP_TOKENS or _BROAD_FORMAT_TOKEN_RE.match(tok) or ("-" in tok and all(p in BRIDGE_STOP_TOKENS or p in STOPWORDS or _BROAD_FORMAT_TOKEN_RE.match(p) for p in tok.split("-") if p)):
                 continue
             by_token[tok].append(topic)
     for members in by_token.values():

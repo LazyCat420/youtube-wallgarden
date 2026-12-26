@@ -323,6 +323,12 @@ console.log("Running Video Filter Tests...\n");
     mk("rcGood", { title: "Rock climbing multipitch guide", discoveryTopic: rockClimb, duration: 600, viewCount: 25000, published: now - 5 * day }),
   ], rockClimb, get("getTopicPolicy")(rockClimb)).map(v => v.id);
   assert.deepStrictEqual(rockKept, ["rcGood"], "rock climbing is not a music topic so micro-clip drops");
+  const mve = "music video editing";
+  const mveKept = gate([
+    mk("mveMicro", { title: "Music video editing cut trick", discoveryTopic: mve, duration: 30, viewCount: 25000, published: now - 5 * day }),
+    mk("mveGood", { title: "Music video editing workflow", discoveryTopic: mve, duration: 600, viewCount: 25000, published: now - 5 * day }),
+  ], mve, get("getTopicPolicy")(mve)).map(v => v.id);
+  assert.deepStrictEqual(mveKept, ["mveGood"], "music video editing gets the quality floor");
 
   // Liked-channel supply and liked channels are exempt.
   const likedSupply = gate([
@@ -445,19 +451,32 @@ console.log("Running Video Filter Tests...\n");
       assert.deepStrictEqual(h90s.videos.map(v => v.id), ["f90s"], "90s music videos exempt in fast-fan cache");
       const hRc = c.get("hydrateFastFanTopic")({ "rock climbing": { at: now, videos: [{ id: "fRc", title: "Rock climbing clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, "rock climbing", new Set(), new Set());
       assert.deepStrictEqual(hRc.videos.map(v => v.id), [], "rock climbing micro-clip dropped in fast-fan cache");
+      const hMve = c.get("hydrateFastFanTopic")({ "music video editing": { at: now, videos: [{ id: "fMve", title: "Music video editing clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, "music video editing", new Set(), new Set());
+      assert.deepStrictEqual(hMve.videos.map(v => v.id), [], "music video editing micro-clip dropped in fast-fan cache");
     }
 
-    // Second-strike burn in fetchVideosForTopic returns [] instead of returning the burned batch.
+    // Second-strike burn in fetchVideosForTopic: first strike returns query-relevant videos,
+    // second strike (after cooldown) burns the topic and returns [].
     {
       const b2 = boot();
       b2.state.settings.useYtdlp = false;
-      b2.state.topics = [{ phrase: "repeat slop topic", weight: 10, origin: "like-mined", addedAt: now }];
-      b2.state.groundingVerdicts = { "repeat slop topic": { verdict: "SLOP", t: now - 10 * 86400e3, strikes: 1 } };
+      b2.state.topics = [{ phrase: "raku kiln glazing", weight: 10, origin: "like-mined", addedAt: now }];
+      b2.state.groundingVerdicts = {};
+      const relLowViews = [1, 2, 3, 4].map(i => ({
+        id: "rkg" + i, title: `Raku kiln glazing guide ${i}`, channelName: "Kiln Lab " + i,
+        channelId: "UCrkg" + i, viewCount: 800, duration: 600, published: now - 5 * 86400e3,
+        isDiscover: true, discoveryTopic: "raku kiln glazing", _form: "broad", _fetchRank: i - 1,
+      }));
       b2.get("globalThis").fetch = async () => ({ ok: true, text: async () => "<html></html>" });
-      b2.get("globalThis").parseYouTubeSearchHtml = () => dupVideos;
-      const res = await b2.get("fetchVideosForTopic")("repeat slop topic");
-      assert.deepStrictEqual([...res], [], "second-strike burn returns empty array");
-      assert.strictEqual(b2.get("isBurned")("repeat slop topic"), true, "second-strike topic is burned");
+      b2.get("globalThis").parseYouTubeSearchHtml = () => relLowViews.map(v => ({ ...v }));
+      const firstRes = await b2.get("fetchVideosForTopic")("raku kiln glazing");
+      assert.ok(firstRes.length > 0, "first strike still returns query-relevant videos");
+      assert.strictEqual(b2.state.groundingVerdicts["raku kiln glazing"].strikes, 1);
+      // Age out the 7-day grounding cooldown so strike 2 fires and burns the topic.
+      b2.state.groundingVerdicts["raku kiln glazing"].t = now - 10 * 86400e3;
+      const secondRes = await b2.get("fetchVideosForTopic")("raku kiln glazing");
+      assert.deepStrictEqual([...secondRes], [], "second-strike burn returns empty array");
+      assert.strictEqual(b2.get("isBurned")("raku kiln glazing"), true, "second-strike topic is burned");
     }
 
     // Pending fetchVideosForTopic finishing after generation bump skips checkTopicSupplyQuality.
@@ -563,10 +582,20 @@ console.log("Running Video Filter Tests...\n");
     assert.ok(!ont.state.smartFeedTopicsQueue.includes("prince official audio"), "initSmartFeed drops noisy ontology suggestion");
     assert.ok(ont.state.smartFeedTopicsQueue.includes("wood ash glaze"), "initSmartFeed admits clean ontology suggestion");
 
-    // generateTopicsForSeeds skips purged noisy seeds.
+    // generateTopicsForSeeds skips purged noisy seeds AND filters noisy suggestions returned for clean seeds.
     const genRes = await p.get("generateTopicsForSeeds")(["seinfeld bloopers"], 2, "play");
     assert.deepStrictEqual([...genRes], [], "generateTopicsForSeeds skips noisy artifact seed");
     assert.ok(!p.state.topics.some(t => t.phrase === "seinfeld bloopers"));
+    const se = boot();
+    se.state.topics = [{ phrase: "raku kiln reduction", weight: 10, origin: "like-mined", addedAt: now }];
+    se.get("globalThis").countedFetch = async () => ({
+      ok: true,
+      json: async () => ({ topics: ["seinfeld bloopers", "salt kiln firing"] }),
+    });
+    se.get("globalThis").fillSmartFeedPreloadBuffer = () => {};
+    const seAdded = await se.get("generateTopicsForSeeds")(["raku kiln reduction"], 2, "play");
+    assert.deepStrictEqual([...seAdded], ["salt kiln firing"], "seed expansion drops noisy artifact suggestion");
+    assert.ok(!se.state.topics.some(t => t.phrase === "seinfeld bloopers"));
 
     // Synced mining replay skips noisy artifacts for non-hand topics while keeping minedVideos & hand topics.
     p.get("applyMinedTopics")("lk2", [{ topic: "seinfeld bloopers", tier: "A" }, { topic: "official video", tier: "A" }, { topic: "wood ash glaze", tier: "A" }]);
