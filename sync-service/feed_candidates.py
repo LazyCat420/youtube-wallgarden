@@ -63,16 +63,17 @@ def _get_collection():
         col = _client[DB_NAME][COLLECTION]
         if not _indexes_ensured:
             _indexes_ensured = True
-            try:
-                col.create_index(
-                    [("video_id", 1), ("topic", 1), ("form", 1)],
-                    unique=True,
-                )
-                col.create_index([("t", -1)])
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "feed_candidates index creation skipped: %s", exc
-                )
+            index_specs = (
+                ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
+                ([("t", -1)], {}),
+            )
+            for keys, kwargs in index_specs:
+                try:
+                    col.create_index(keys, **kwargs)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "feed_candidates index %s creation skipped: %s", keys, exc
+                    )
         return col
 
 

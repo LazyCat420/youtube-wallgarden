@@ -268,12 +268,12 @@ def test_get_collection_creates_indexes_once_and_handles_errors():
     import feed_candidates as fc
 
     class _FakeCol:
-        def __init__(self, fail=False):
-            self.fail = fail
+        def __init__(self, fail_unique=False):
+            self.fail_unique = fail_unique
             self.indexes = []
 
         def create_index(self, keys, **kwargs):
-            if self.fail:
+            if self.fail_unique and kwargs.get("unique"):
                 raise RuntimeError("legacy duplicate key")
             self.indexes.append((keys, kwargs))
 
@@ -297,11 +297,12 @@ def test_get_collection_creates_indexes_once_and_handles_errors():
             ([("t", -1)], {}),
         ]
 
-        # Index creation error is logged and swallowed.
-        bad_col = _FakeCol(fail=True)
-        fc._client = _FakeClient(bad_col)
+        # Unique index error is logged and swallowed while [("t", -1)] still gets created.
+        partial_col = _FakeCol(fail_unique=True)
+        fc._client = _FakeClient(partial_col)
         fc._indexes_ensured = False
-        assert fc._get_collection() is bad_col
+        assert fc._get_collection() is partial_col
+        assert partial_col.indexes == [([("t", -1)], {})]
     finally:
         fc._client = orig_client
         fc._indexes_ensured = orig_ensured
