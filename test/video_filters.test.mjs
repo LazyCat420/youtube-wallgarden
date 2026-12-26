@@ -444,13 +444,15 @@ console.log("Running Video Filter Tests...\n");
     const isNoisy = h.get("isNoisyArtifactTopic");
     for (const noisy of [
       "prince official audio", "official video", "official lyrics video",
-      "lyric video", "adele hello lyrics", "prince purple rain music video",
-      "pixar vs dreamworks", "beatles queen mashup", "seinfeld part 2",
-      "seinfeld episode #12", "seinfeld ep 12", "seinfeld s02e05", "short form",
-      "solo track", "jazz standard", "90s anthem", "seinfeld bloopers",
-      "alternate takes", "source code comments", "streamer clips",
-      "comedy podcast analysis", "gardening management", "video game commentary",
-      "soil studies", "gpu compute optimization", "official game development",
+      "lyric video", "adele hello lyrics", "adele hello (lyrics)", "adele hello lyrics hd",
+      "prince purple rain music video", "pixar vs dreamworks", "rust vs. go",
+      "beatles queen mashup", "beatles queen mash-up", "seinfeld pilot clip",
+      "seinfeld part #2", "seinfeld episode #12", "seinfeld ep 12",
+      "one piece s01e100", "short form", "solo track", "jazz standard",
+      "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",
+      "streamer clips", "comedy podcast analysis", "gardening management",
+      "video game commentary", "soil studies", "gpu compute optimization",
+      "official game development",
     ]) {
       assert.strictEqual(isNoisy(noisy), true, `expected noisy: ${noisy}`);
     }
@@ -458,7 +460,8 @@ console.log("Running Video Filter Tests...\n");
       "finite element analysis", "technical analysis", "game development",
       "web development", "software development", "music theory",
       "color theory", "state management", "film analysis", "rust game development",
-      "70s music videos", "90s music videos", "raku kiln reduction",
+      "70s music videos", "90s music videos", "music video editing",
+      "vs code extensions", "raku kiln reduction",
     ]) {
       assert.strictEqual(isNoisy(okPhrase), false, `expected allowed: ${okPhrase}`);
     }

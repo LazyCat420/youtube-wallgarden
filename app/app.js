@@ -3029,7 +3029,7 @@ function retireBroadTopics({ dryRun = false, force = false } = {}) {
 window.wgPurgeBroadTopics = (dryRun = false) => retireBroadTopics({ dryRun });
 
 const NOISY_ARTIFACT_ALLOWLIST = ["finite element analysis", "technical analysis", "game development", "web development", "software development", "music theory", "color theory", "state management", "film analysis"];
-const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|\blyrics\s*$|\bvs\.?\b|\bmashups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bpart\s+\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,2}\b|\bshort\s+form\b|^.+\bmusic\s+video$)/i;
+const NOISY_ARTIFACT_RE = /(?:\bofficial(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?\b|\blyrics?\s+video\b|[\(\[]\s*lyrics?\s*[\)\]]|\blyrics?(?:\s+(?:hd|4k|hq|audio|video))?\s*$|\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|\bmash[-\s]?ups?\b|\bsolo\s+track\b|\bjazz\s+standard\b|\banthem\b|\bbloopers?\b|\balternate\s+takes?\b|\bsource\s+code\s+comments?\b|\bstreamer\s+clips?\b|\bclip\s*$|\bpart\s+#?\d+\b|\bepisode\s+#?\d+\b|\bep\.?\s*#?\d+\b|\bs\d{1,2}e\d{1,4}\b|\bshort\s+form\b|^.+\bmusic\s+video$)/i;
 const NOISY_ACADEMIC_SUFFIX_RE = /\b(?:analysis|theory|development|management|methodology|methodologies|fundamentals|principles|practices|studies|methods|techniques|protocols|instrumentation|commentary|interviews|optimization)\s*$/i;
 function isNoisyArtifactTopic(phrase) {
     const norm = normalizeTopic(phrase);

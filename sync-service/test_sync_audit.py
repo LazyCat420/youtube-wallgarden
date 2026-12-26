@@ -493,13 +493,18 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "official lyrics video",
         "lyric video",
         "adele hello lyrics",
+        "adele hello (lyrics)",
+        "adele hello lyrics hd",
         "prince purple rain music video",
         "pixar vs dreamworks",
+        "rust vs. go",
         "beatles queen mashup",
-        "seinfeld part 2",
+        "beatles queen mash-up",
+        "seinfeld pilot clip",
+        "seinfeld part #2",
         "seinfeld episode #12",
         "seinfeld ep 12",
-        "seinfeld s02e05",
+        "one piece s01e100",
         "short form",
         "video game commentary",
         "large language model development",
@@ -519,6 +524,8 @@ def test_broad_and_noisy_topics_excluded_from_rank_and_frontier():
         "ambient techno",
         "70s music videos",
         "90s music videos",
+        "music video editing",
+        "vs code extensions",
         "lo-fi hip hop",
         "music theory",
         "rust game development",
@@ -563,7 +570,7 @@ def test_single_video_unengaged_spike_dampened_below_engaged_or_multi_like():
     # Branch 1: engaged (plays > 0) outranks 1-video unengaged spike.
     doc_engaged = {
         "ratings": {
-            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "random fidget clip"}},
+            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "fidget spinner tricks"}},
             "v_engaged": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "ceramic glaze chemistry"}},
         },
         "topicSignals": {
@@ -571,23 +578,23 @@ def test_single_video_unengaged_spike_dampened_below_engaged_or_multi_like():
         },
     }
     by_eng = {r["topic"]: r for r in rank_brain_topics(doc_engaged, n=10, now_ms=now_ms, deterministic=True)["recommendations"]}
-    assert by_eng["ceramic glaze chemistry"]["ppr"] > by_eng["random fidget clip"]["ppr"]
-    assert by_eng["ceramic glaze chemistry"]["score"] > by_eng["random fidget clip"]["score"]
+    assert by_eng["ceramic glaze chemistry"]["ppr"] > by_eng["fidget spinner tricks"]["ppr"]
+    assert by_eng["ceramic glaze chemistry"]["score"] > by_eng["fidget spinner tricks"]["score"]
 
     # Branch 2: >=2 likes with 0 plays/opens (2x 30d-decayed = 1.0 total weight) outranks
     # 1 fresh unengaged like of identical total weight (1.0) because 2.0x > 1.1x seed multiplier.
     # Include enough background topics so PPR stays below the 1/15 saturation cap.
     doc_multi = {
         "ratings": {
-            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "random fidget clip"}},
+            "v_spike": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "fidget spinner tricks"}},
             "v_m1": {"r": 5, "t": now_ms - 30 * day, "v": {"discoveryTopic": "raku kiln reduction"}},
             "v_m2": {"r": 5, "t": now_ms - 30 * day, "v": {"discoveryTopic": "raku kiln reduction"}},
             **{f"v_bg{i}": {"r": 5, "t": now_ms, "v": {"discoveryTopic": f"orchard pruning topic {i}"}} for i in range(25)},
         },
     }
     by_multi = {r["topic"]: r for r in rank_brain_topics(doc_multi, n=30, now_ms=now_ms, deterministic=True)["recommendations"]}
-    assert by_multi["raku kiln reduction"]["ppr"] > by_multi["random fidget clip"]["ppr"]
-    assert by_multi["raku kiln reduction"]["score"] > by_multi["random fidget clip"]["score"]
+    assert by_multi["raku kiln reduction"]["ppr"] > by_multi["fidget spinner tricks"]["ppr"]
+    assert by_multi["raku kiln reduction"]["score"] > by_multi["fidget spinner tricks"]["score"]
 
 
 if __name__ == "__main__":
