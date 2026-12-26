@@ -57,64 +57,23 @@
     /* Category chrome when WGTaxonomy is missing or unhelpful. Keep the ids
        stable: the integration layer may link straight to e.g. "music-videos". */
     var DEFAULT_CATEGORIES = [
-        {
-            id: "music-videos",
-            label: "Music Videos",
-            queries: ["official music video", "new music video", "live performance"]
-        },
-        {
-            id: "gaming",
-            label: "Gaming",
-            queries: ["gameplay", "game trailer", "gaming highlights"]
-        },
-        {
-            id: "technology",
-            label: "Technology",
-            queries: ["tech review", "gadget review", "programming tutorial"]
-        },
-        {
-            id: "news",
-            label: "News",
-            queries: ["news report", "breaking news", "explained"]
-        },
-        {
-            id: "comedy",
-            label: "Comedy",
-            queries: ["stand up comedy", "sketch comedy", "funny compilation"]
-        },
-        {
-            id: "documentaries",
-            label: "Documentaries",
-            queries: ["documentary", "mini documentary", "nature documentary"]
-        },
-        {
-            id: "learning",
-            label: "Learning",
-            queries: ["explained", "how it works", "lecture"]
-        }
+        { id: "music-videos", label: "Music Videos", queries: ["official music video", "new music video", "live performance"] },
+        { id: "gaming", label: "Gaming", queries: ["gameplay", "game trailer", "gaming highlights"] },
+        { id: "technology", label: "Technology", queries: ["tech review", "gadget review", "programming tutorial"] },
+        { id: "news", label: "News", queries: ["news report", "breaking news", "explained"] },
+        { id: "comedy", label: "Comedy", queries: ["stand up comedy", "sketch comedy", "funny compilation"] },
+        { id: "documentaries", label: "Documentaries", queries: ["documentary", "mini documentary", "nature documentary"] },
+        { id: "learning", label: "Learning", queries: ["explained", "how it works", "lecture"] }
     ];
 
-    function globalScope() {
-        return root || {};
-    }
-
-    function taxonomy() {
-        return globalScope().WGTaxonomy || null;
-    }
-
-    function eraWindow() {
-        return globalScope().WGEraWindow || null;
-    }
-
-    function personalizer() {
-        return globalScope().WGDiscoverPersonalize || null;
-    }
+    function globalScope() { return root || {}; }
+    function taxonomy() { return globalScope().WGTaxonomy || null; }
+    function eraWindow() { return globalScope().WGEraWindow || null; }
+    function personalizer() { return globalScope().WGDiscoverPersonalize || null; }
 
     function storageKey(baseKey) {
         var getProfileKey = appFunction("getProfileKey");
-        if (getProfileKey) {
-            try { return getProfileKey(baseKey); } catch (e) { /* fallback */ }
-        }
+        if (getProfileKey) { try { return getProfileKey(baseKey); } catch (e) { /* fallback */ } }
         return baseKey;
     }
 
@@ -135,26 +94,16 @@
         return typeof candidate === "function" ? candidate : null;
     }
 
-    function currentDocument() {
-        return typeof document !== "undefined" ? document : null;
-    }
+    function currentDocument() { return typeof document !== "undefined" ? document : null; }
 
     function elById(id) {
         var page = currentDocument();
         if (!page || typeof page.getElementById !== "function") return null;
-        try {
-            return page.getElementById(id) || null;
-        } catch (e) {
-            return null;
-        }
+        try { return page.getElementById(id) || null; } catch (e) { return null; }
     }
 
     function storageSafe() {
-        try {
-            return typeof localStorage !== "undefined" ? localStorage : null;
-        } catch (e) {
-            return null;
-        }
+        try { return typeof localStorage !== "undefined" ? localStorage : null; } catch (e) { return null; }
     }
 
     /* Normalize whatever a taxonomy/era module hands us: a string, an object
@@ -335,12 +284,11 @@
        ------------------------------------------------------------------ */
 
     function createState() {
-        return {
-            selectedCategory: DEFAULT_CATEGORY_ID,
-            selectedSub: null,
-            customTopics: {},
-            cache: {}
-        };
+        return { selectedCategory: DEFAULT_CATEGORY_ID, selectedSub: null, customTopics: {}, cache: {} };
+    }
+
+    function createEmptyPaging() {
+        return { queries: [], cursor: 0, page: 0, pageCursor: 0, retryQueue: [], seenKeys: Object.create(null), loadingMore: false };
     }
 
     var state = createState();
@@ -349,7 +297,7 @@
     var customCategories = [];
     var boostedMap = {};
     var loadSeq = 0;
-    var activePaging = { queries: [], cursor: 0, page: 0, pageCursor: 0, retryQueue: [], seenKeys: Object.create(null), loadingMore: false };
+    var activePaging = createEmptyPaging();
 
     function normalizeTopic(raw) {
         if (typeof raw === "string") {
@@ -501,7 +449,13 @@
         var pushCustom = unseenQueryAdder(customs);
         var category = findCategory(categoryId);
         var sub = stateRef ? findSub(category, stateRef.selectedSub) : null;
-        if (sub) normalizeQueries(sub.queries).forEach(pushDefault);
+        if (sub) {
+            var subQueries = [];
+            normalizeQueries(sub.queries).forEach(unseenQueryAdder(subQueries));
+            if (subQueries.length) {
+                return (typeof limit === "number" && limit > 0) ? subQueries.slice(0, limit) : subQueries;
+            }
+        }
         defaultQueriesFor(category, categoryId).forEach(pushDefault);
         if (stateRef && stateRef.customTopics && Array.isArray(stateRef.customTopics[categoryId])) {
             stateRef.customTopics[categoryId].forEach(function (topic) {
@@ -888,11 +842,13 @@
     function fetchVideosForQuery(body) {
         var key = JSON.stringify(body);
         var now = Date.now();
-        var cached = responseCache.get(key);
+        var cacheRef = responseCache;
+        var flightRef = inFlight;
+        var cached = cacheRef.get(key);
         if (cached && (now - cached.at) < CACHE_TTL_MS) {
             return Promise.resolve(cached.videos);
         }
-        if (inFlight.has(key)) return inFlight.get(key);
+        if (flightRef.has(key)) return flightRef.get(key);
         var query = body && body.query ? String(body.query) : "";
         var request = requestCollect(body).then(function (items) {
             if (!Array.isArray(items)) throw new Error("discover collect failed");
@@ -901,12 +857,12 @@
                 var video = videoFromScraperItem(item, query);
                 if (video) videos.push(video);
             });
-            cacheResponse(key, videos);
+            if (cacheRef === responseCache) cacheResponse(key, videos);
             return videos;
         });
-        var clearInFlight = function () { inFlight.delete(key); };
+        var clearInFlight = function () { flightRef.delete(key); };
         request.then(clearInFlight, clearInFlight);
-        inFlight.set(key, request);
+        flightRef.set(key, request);
         return request;
     }
 
@@ -914,26 +870,46 @@
         return n < 10 ? "0" + n : String(n);
     }
 
+    function isValidCompactStamp(stamp) {
+        if (!COMPACT_STAMP_RE.test(stamp)) return false;
+        var y = Number(stamp.slice(0, 4));
+        var mo = Number(stamp.slice(4, 6));
+        var d = Number(stamp.slice(6, 8));
+        if (mo < 1 || mo > 12 || d < 1) return false;
+        var leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+        var maxDay = mo === 2 ? (leap ? 29 : 28) : [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+        return d <= maxDay;
+    }
+
     function toCompactStamp(value) {
-        if (typeof value === "string" && COMPACT_STAMP_RE.test(value)) return value;
+        if (typeof value === "string") {
+            var trimmed = value.trim();
+            if (COMPACT_STAMP_RE.test(trimmed)) return isValidCompactStamp(trimmed) ? trimmed : null;
+        }
+        if (typeof value !== "number" && typeof value !== "string") return null;
         var time = typeof value === "number" ? value : Date.parse(value);
         if (!isFinite(time)) return null;
         var date = new Date(time);
-        return String(date.getUTCFullYear()) + pad2(date.getUTCMonth() + 1) + pad2(date.getUTCDate());
+        return String(date.getUTCFullYear()).padStart(4, "0") + pad2(date.getUTCMonth() + 1) + pad2(date.getUTCDate());
     }
 
     function eraMatches(video, range) {
         if (!range) return true;
+        var bounds = eraRangeBounds(range);
         var era = eraWindow();
         if (era && typeof era.matches === "function") {
-            try { return !!era.matches(video ? video.published : null, range); } catch (e) { return true; }
+            try { return !!era.matches(video ? video.published : null, bounds); } catch (e) { return true; }
         }
-        var bounds = eraRangeBounds(range);
-        if (bounds.after === null && bounds.before === null) return true;
+        var after = bounds.after === null ? null : toCompactStamp(bounds.after);
+        var before = bounds.before === null ? null : toCompactStamp(bounds.before);
+        if (!after && !before) return true;
+        if (after && before && after > before) {
+            var swap = after;
+            after = before;
+            before = swap;
+        }
         var stamp = toCompactStamp(video ? video.published : null);
-        if (!stamp) return true;
-        var after = toCompactStamp(bounds.after);
-        var before = toCompactStamp(bounds.before);
+        if (!stamp) return false;
         if (after && stamp < after) return false;
         if (before && stamp > before) return false;
         return true;
@@ -1204,8 +1180,17 @@
             var key = videoKey(video);
             if (key) seenKeys[key] = 1;
         });
+        if (activePaging && activePaging.seenKeys) {
+            Object.keys(activePaging.seenKeys).forEach(function (key) {
+                seenKeys[key] = 1;
+            });
+        }
         var fresh = takeUnseenInRange(videos, seenKeys);
-        if (grid && fresh.length) appendVideos(grid, fresh, true);
+        if (grid && fresh.length) {
+            clearSkeletons(grid);
+            appendVideos(grid, fresh, true);
+            renderDetailBar(countGridCards(grid));
+        }
         return fresh;
     }
 
@@ -1259,6 +1244,7 @@
         else if (categoryChanged) state.selectedSub = null;
         activeSearchQuery = "";
         var catId = state.selectedCategory;
+        if (state.cache) delete state.cache[catId];
         var grid = elById("discover-grid");
         var seq = ++loadSeq;
         var fullSlate = slateFor(state, catId);
@@ -1310,9 +1296,10 @@
         }).then(function (summary) {
             if (seq !== loadSeq) return collected;
             clearSkeletons(grid);
-            renderDetailBar(collected.length);
+            renderDetailBar(grid ? countGridCards(grid) : collected.length);
             var hasUntried = paging.cursor < paging.queries.length || paging.retryQueue.length > 0;
-            if (!collected.length || !gridHasCards(grid)) {
+            var isEmpty = grid ? !gridHasCards(grid) : !collected.length;
+            if (isEmpty) {
                 showEmptyMessage(grid, summary.failedCount === summary.totalAsked
                     ? "Could not load this category. Try again in a moment."
                     : (options.emptyMessage || "Nothing new for this category yet."));
@@ -1598,13 +1585,14 @@
             releaseBoostPhrases(ownedPhrases, key);
             setStatus("Paused Home Discovery boost for this selection.");
         } else {
+            var subQueries = sub && Array.isArray(sub.queries) && sub.queries.length ? sub.queries : (sub ? [sub.label] : []);
             var phrases = activeSearchQuery
                 ? [activeSearchQuery]
-                : (sub ? (sub.queries || [sub.label]) : (category ? slateFor(state, category.id, 3) : []));
+                : (sub ? subQueries : (category ? slateFor(state, category.id, 3) : []));
             var accepted = acceptFeedPhrases(phrases, "boost", category ? category.label : "");
             if (!accepted.length) {
                 setStatus("Could not add to Home Discovery (burned or hidden preference).");
-                renderDetailBar();
+                renderDetailBar(countGridCards(elById("discover-grid")));
                 return;
             }
             boostedMap[key] = {
@@ -1619,7 +1607,7 @@
         if (pers && typeof pers.saveBoosted === "function") {
             pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
         }
-        renderDetailBar();
+        renderDetailBar(countGridCards(elById("discover-grid")));
     }
 
     function handleRemoveCustomCategoryClick(catId) {
@@ -1636,6 +1624,7 @@
             delete state.customTopics[catId];
             saveTopics(state, storageSafe());
         }
+        if (state.cache) delete state.cache[catId];
         var released = removedTopics.slice();
         Object.keys(boostedMap || {}).forEach(function (bKey) {
             if (bKey === catId || bKey.indexOf(catId + "::") === 0) {
@@ -1648,14 +1637,16 @@
             pers.saveBoosted(boostedMap, storageSafe(), storageKey(BOOSTED_STORAGE_KEY));
         }
         releaseBoostPhrases(released, "");
-        if (state.selectedCategory === catId) {
+        var wasActive = state.selectedCategory === catId;
+        if (wasActive) {
             var cats = categoryList();
             state.selectedCategory = cats.length ? cats[0].id : DEFAULT_CATEGORY_ID;
             state.selectedSub = null;
         }
         var label = (removed.removed && removed.removed.label) || catId;
         setStatus("Removed category \u201c" + label + "\u201d.");
-        render();
+        if (wasActive && !activeSearchQuery) render();
+        else refreshChrome();
     }
 
     function handleEnhancedClick(target) {
@@ -1694,7 +1685,9 @@
         if (removeHit) {
             removeTopic(state, state.selectedCategory, removeHit.value);
             saveTopics(state, storageSafe());
-            feedHomeDiscovery({ kind: "remove_topic", phrase: removeHit.value });
+            if (!isPhraseContributedElsewhere(removeHit.value, "")) {
+                feedHomeDiscovery({ kind: "remove_topic", phrase: removeHit.value });
+            }
             renderCustomChips();
             setStatus("Removed \u201c" + removeHit.value + "\u201d.");
             return;
@@ -1775,11 +1768,23 @@
         loadSeq += 1;
         state.cache = {};
         activeSearchQuery = "";
+        activeRange = null;
+        activePaging = createEmptyPaging();
         loadPersistedTopics();
-        if (!findCategory(state.selectedCategory)) {
+        var activeCat = findCategory(state.selectedCategory);
+        if (!activeCat) {
             state.selectedCategory = DEFAULT_CATEGORY_ID;
             state.selectedSub = null;
+        } else if (!findSub(activeCat, state.selectedSub)) {
+            state.selectedSub = null;
         }
+        var grid = elById("discover-grid");
+        clearSkeletons(grid);
+        clearNode(grid);
+        updateLoadMoreButton(false);
+        var searchInput = elById("discover-search-input");
+        if (searchInput) searchInput.value = "";
+        setStatus("");
         renderChrome();
     }
 
@@ -1821,6 +1826,15 @@
         renderCustomChips();
     }
 
+    function refreshChrome(statusMessage) {
+        renderCategoryRail();
+        var grid = elById("discover-grid");
+        renderDetailBar(grid ? countGridCards(grid) : undefined);
+        renderSubChips();
+        renderCustomChips();
+        if (typeof statusMessage === "string") setStatus(statusMessage);
+    }
+
     function render() {
         renderChrome();
         if (activeSearchQuery) return searchDiscover(activeSearchQuery);
@@ -1834,13 +1848,8 @@
         return loadCategory(state.selectedCategory, state.selectedSub, {});
     }
 
-    function currentCategory() {
-        return state.selectedCategory;
-    }
-
-    function currentSub() {
-        return state.selectedSub;
-    }
+    function currentCategory() { return state.selectedCategory; }
+    function currentSub() { return state.selectedSub; }
 
     function resetState() {
         state = createState();
@@ -1848,7 +1857,7 @@
         activeSearchQuery = "";
         customCategories = [];
         boostedMap = {};
-        activePaging = { queries: [], cursor: 0, page: 0, pageCursor: 0, retryQueue: [], seenKeys: Object.create(null), loadingMore: false };
+        activePaging = createEmptyPaging();
         loadSeq += 1;
         skeletonNodes = [];
         resetFetchCache();
@@ -1857,29 +1866,15 @@
     }
 
     var WGDiscover = {
-        createState: createState,
-        loadTopics: loadTopics,
-        saveTopics: saveTopics,
-        addTopic: addTopic,
-        removeTopic: removeTopic,
-        slateFor: slateFor,
-        buildCollectBody: buildCollectBody,
-        dedupeVideos: dedupeVideos,
-        mergeIntoSlate: mergeIntoSlate,
-        mount: mount,
-        render: render,
-        loadCategory: loadCategory,
-        loadMoreVideos: loadMoreVideos,
-        searchDiscover: searchDiscover,
-        setEraRange: setEraRange,
-        addCustomTopic: addCustomTopic,
-        addCustomCategory: addCustomCategoryFromUI,
-        toggleActiveBoost: toggleActiveBoost,
-        onProfileSwitch: onProfileSwitch,
-        currentCategory: currentCategory,
-        currentSub: currentSub,
-        categories: categoryList,
-        resetState: resetState
+        createState: createState, loadTopics: loadTopics, saveTopics: saveTopics,
+        addTopic: addTopic, removeTopic: removeTopic, slateFor: slateFor,
+        buildCollectBody: buildCollectBody, dedupeVideos: dedupeVideos, mergeIntoSlate: mergeIntoSlate,
+        mount: mount, render: render, refreshChrome: refreshChrome,
+        loadCategory: loadCategory, loadMoreVideos: loadMoreVideos, searchDiscover: searchDiscover,
+        setEraRange: setEraRange, addCustomTopic: addCustomTopic, addCustomCategory: addCustomCategoryFromUI,
+        toggleActiveBoost: toggleActiveBoost, onProfileSwitch: onProfileSwitch,
+        currentCategory: currentCategory, currentSub: currentSub,
+        categories: categoryList, resetState: resetState
     };
 
     Object.defineProperty(WGDiscover, "state", {

@@ -12,6 +12,7 @@
     flex-shrink: 0;
     display: inline-block;
     vertical-align: middle;
+    pointer-events: none;
 }
 
 * {

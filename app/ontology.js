@@ -71,12 +71,33 @@ function isTopicLabel(label) {
 
 // ── Helpers ─────────────────────────────────────────────────
 
+function shortHashHex(text) {
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 function makeNodeId(label) {
-    return "node_" + label.trim().toLowerCase().replace(/\s+/g, "_").replace(/[^a-z0-9_]/g, "");
+    const raw = String(label == null ? "" : label).trim().toLowerCase();
+    const underscored = raw.replace(/\s+/g, "_");
+    const cleaned = underscored.replace(/[^\p{L}\p{N}_]/gu, "");
+    if (cleaned.length > 0 && cleaned === underscored) {
+        return "node_" + cleaned;
+    }
+    const suffix = shortHashHex(raw);
+    return cleaned.length > 0 ? `node_${cleaned}_${suffix}` : `node_${suffix}`;
+}
+
+function canonicalEdgeEndpoints(sourceId, targetId) {
+    return sourceId <= targetId ? [sourceId, targetId] : [targetId, sourceId];
 }
 
 function makeEdgeId(sourceId, targetId) {
-    return "edge_" + sourceId + "__" + targetId;
+    const [s, t] = canonicalEdgeEndpoints(sourceId, targetId);
+    return "edge_" + s + "__" + t;
 }
 
 function normalizeTopicLabel(label) {
@@ -103,10 +124,11 @@ function collectVideoTopicLabels(video) {
 // ── Node CRUD ────────────────────────────────────────────────
 
 function graphUpsertNode(graph, label, type, weightDelta) {
-    const id = makeNodeId(label);
+    const cleanLabel = String(label == null ? "" : label).trim().toLowerCase();
+    const id = makeNodeId(cleanLabel);
     if (!graph.nodes[id]) {
         graph.nodes[id] = {
-            id, label: label.trim().toLowerCase(), type,
+            id, label: cleanLabel, type,
             weight: 0, hitCount: 0,
             createdAt: Date.now(), lastSeen: Date.now()
         };
@@ -137,25 +159,76 @@ function graphDeleteNode(graph, nodeId) {
 
 // ── Edge CRUD ────────────────────────────────────────────────
 
+function mergeLegacyReverseEdge(graph, sourceId, targetId, canonicalId) {
+    const legacyId = "edge_" + targetId + "__" + sourceId;
+    if (legacyId === canonicalId || !graph.edges[legacyId]) return;
+    const legacy = graph.edges[legacyId];
+    if (!graph.edges[canonicalId]) {
+        graph.edges[canonicalId] = {
+            ...legacy,
+            id: canonicalId,
+            source: sourceId,
+            target: targetId
+        };
+    } else {
+        graph.edges[canonicalId].weight += legacy.weight || 0;
+        if (graph.edges[canonicalId].type === "CO_VIEWED" && legacy.type && legacy.type !== "CO_VIEWED") {
+            graph.edges[canonicalId].type = legacy.type;
+        }
+    }
+    delete graph.edges[legacyId];
+}
+
+function normalizeGraphEdges(graph) {
+    Object.keys(graph.edges).forEach(edgeKey => {
+        const edge = graph.edges[edgeKey];
+        if (!edge) return;
+        const [s, t] = canonicalEdgeEndpoints(edge.source, edge.target);
+        const canonicalId = "edge_" + s + "__" + t;
+        if (edgeKey === canonicalId) {
+            edge.source = s;
+            edge.target = t;
+            return;
+        }
+        if (!graph.edges[canonicalId]) {
+            graph.edges[canonicalId] = { ...edge, id: canonicalId, source: s, target: t };
+        } else {
+            graph.edges[canonicalId].weight += edge.weight || 0;
+            if (graph.edges[canonicalId].type === "CO_VIEWED" && edge.type && edge.type !== "CO_VIEWED") {
+                graph.edges[canonicalId].type = edge.type;
+            }
+        }
+        delete graph.edges[edgeKey];
+    });
+}
+
 function graphUpsertEdge(graph, sourceId, targetId, type, weightDelta, descriptionFn) {
     if (sourceId === targetId) return null; // never create self-loops
-    const id = makeEdgeId(sourceId, targetId);
+    const [s, t] = canonicalEdgeEndpoints(sourceId, targetId);
+    const id = "edge_" + s + "__" + t;
+    mergeLegacyReverseEdge(graph, s, t, id);
     if (!graph.edges[id]) {
         graph.edges[id] = {
-            id, source: sourceId, target: targetId,
+            id, source: s, target: t,
             type, weight: 0,
             description: "",
             createdAt: Date.now(), lastUpdated: Date.now()
         };
-    } else if (type !== "CO_VIEWED" && graph.edges[id].type !== type) {
-        // An explicit rating promotes a passive CO_VIEWED edge to the rating
-        // relationship; a later watch must never downgrade a strong edge.
-        graph.edges[id].type = type;
     }
-    graph.edges[id].weight += weightDelta;
-    graph.edges[id].lastUpdated = Date.now();
+    const edge = graph.edges[id];
+    edge.source = s;
+    edge.target = t;
+    edge.weight += weightDelta;
+    // Rating edges derive their sign from cumulative weight so a net-positive
+    // pair is not flipped to CO_DISLIKED and a watch never downgrades a rating.
+    if (type === "CO_LIKED" || type === "CO_DISLIKED") {
+        edge.type = edge.weight >= 0 ? "CO_LIKED" : "CO_DISLIKED";
+    } else if (type !== "CO_VIEWED" && edge.type !== type) {
+        edge.type = type;
+    }
+    edge.lastUpdated = Date.now();
     if (descriptionFn) {
-        graph.edges[id].description = descriptionFn(graph.edges[id].weight);
+        edge.description = descriptionFn(edge.weight);
     }
     return id;
 }
@@ -171,11 +244,27 @@ function upsertVideoNodes(graph, video, weightDelta) {
     if (video.channelId) {
         const channelNodeId = graphUpsertNode(graph, video.channelId, "Channel", weightDelta);
         if (graph.nodes[channelNodeId]) {
-            graph.nodes[channelNodeId].label = (video.channelName || video.channelId).toLowerCase();
+            graph.nodes[channelNodeId].label = String(video.channelName || video.channelId).toLowerCase();
         }
         nodeIds.add(channelNodeId);
     }
     return nodeIds;
+}
+
+function upsertRatingNodes(graph, video, nodeDelta) {
+    const involvedIdSet = upsertVideoNodes(graph, video, nodeDelta);
+    (video.matchedTopics || []).forEach(marker => {
+        if (CONTENT_PATTERN_MARKERS.has(marker)) {
+            involvedIdSet.add(graphUpsertNode(graph, marker, "ContentPattern", nodeDelta));
+        }
+    });
+    return involvedIdSet;
+}
+
+function describeRatingEdge(graph, sourceId, targetId) {
+    const sourceLabel = graph.nodes[sourceId]?.label || sourceId;
+    const targetLabel = graph.nodes[targetId]?.label || targetId;
+    return (weight) => `'${sourceLabel}' and '${targetLabel}' co-${weight >= 0 ? "liked" : "disliked"} ${Math.abs(weight)} time(s)`;
 }
 
 // Upserts an edge for every (i < j) pair of nodeIds. describePair, when given,
@@ -195,7 +284,6 @@ function linkNodePairs(graph, nodeIds, edgeType, weightDelta, describePair) {
 
 // ── Signal 1: Rating Handler (Strong Signal) ─────────────────
 // Call this whenever thumbs up/down is fired.
-// FIXED: Now extracts ALL matched topics, not just the first one.
 
 function graphProcessRating(graph, video, rating) {
     console.log("[Ontology] graphProcessRating called:", {
@@ -208,28 +296,19 @@ function graphProcessRating(graph, video, rating) {
     const edgeDelta = isLike ? 1 : -2;
     const edgeType = isLike ? "CO_LIKED" : "CO_DISLIKED";
 
-    const involvedIdSet = upsertVideoNodes(graph, video, nodeDelta);
-
-    // Upsert ContentPattern nodes from heuristic matches (deduped)
-    (video.matchedTopics || []).forEach(marker => {
-        if (CONTENT_PATTERN_MARKERS.has(marker)) {
-            involvedIdSet.add(graphUpsertNode(graph, marker, "ContentPattern", nodeDelta));
-        }
-    });
+    const involvedIdSet = upsertRatingNodes(graph, video, nodeDelta);
 
     // Create pairwise edges between ALL involved nodes
     const involvedIds = [...involvedIdSet];
-    linkNodePairs(graph, involvedIds, edgeType, edgeDelta, (sourceId, targetId) => {
-        const sourceLabel = graph.nodes[sourceId]?.label || sourceId;
-        const targetLabel = graph.nodes[targetId]?.label || targetId;
-        return (weight) => `'${sourceLabel}' and '${targetLabel}' co-${isLike ? "liked" : "disliked"} ${Math.abs(weight)} time(s)`;
-    });
+    linkNodePairs(graph, involvedIds, edgeType, edgeDelta, (sourceId, targetId) =>
+        describeRatingEdge(graph, sourceId, targetId)
+    );
 
     // ── Negative propagation: penalize connected topics on dislike ──
     if (!isLike) {
         involvedIds.forEach(nodeId => {
             if (graph.nodes[nodeId]?.type === "Topic") {
-                graphPropagateNegative(graph, nodeId);
+                graphPropagateNegative(graph, nodeId, involvedIdSet);
             }
         });
     }
@@ -240,6 +319,19 @@ function graphProcessRating(graph, video, rating) {
         graphSmartPrune(graph);
         _ratingsSincePrune = 0;
     }
+}
+
+function graphRevertRating(graph, video, previousRating) {
+    if (!previousRating) return;
+    const wasLike = previousRating > 0;
+    const nodeDelta = wasLike ? -2 : 3;
+    const edgeDelta = wasLike ? -1 : 2;
+    const edgeType = wasLike ? "CO_LIKED" : "CO_DISLIKED";
+
+    const involvedIds = [...upsertRatingNodes(graph, video, nodeDelta)];
+    linkNodePairs(graph, involvedIds, edgeType, edgeDelta, (sourceId, targetId) =>
+        describeRatingEdge(graph, sourceId, targetId)
+    );
 }
 
 // ── Signal 2: Watch Handler (Weak/Passive Signal) ────────────
@@ -339,12 +431,14 @@ function graphBuildChannelSimilarity(graph) {
 // E.g. disliking "health management" with edge weight 3 to "wellness"
 // penalizes "wellness" by 3 × 0.5 = 1.5. Fully reversible.
 
-function graphPropagateNegative(graph, nodeId) {
+function graphPropagateNegative(graph, nodeId, excludeIds) {
     Object.values(graph.edges).forEach(edge => {
+        if (edge.weight <= 0 || edge.type === "CO_DISLIKED") return;
         let neighborId = null;
         if (edge.source === nodeId) neighborId = edge.target;
         else if (edge.target === nodeId) neighborId = edge.source;
         if (!neighborId) return;
+        if (excludeIds && excludeIds.has(neighborId)) return;
 
         const neighbor = graph.nodes[neighborId];
         if (!neighbor) return;
@@ -359,13 +453,13 @@ function graphPropagateNegative(graph, nodeId) {
 }
 
 // ── 4-Tier Smart Pruning ─────────────────────────────────────
-// Replaces the old simple threshold-only graphPrune().
 // Tier 1: Time decay on stale edges
 // Tier 2: Kill dead edges/nodes below thresholds
 // Tier 3: Orphan cleanup (negative-weight only — unpicked topics are KEPT)
 // Tier 4: Hard caps
 
 function graphSmartPrune(graph) {
+    normalizeGraphEdges(graph);
     const now = Date.now();
     const stats = { decayedEdges: 0, killedEdges: 0, killedNodes: 0, killedOrphans: 0 };
 
@@ -470,7 +564,12 @@ function graphGetDislikedChannels(graph, threshold = -3) {
 
 function graphGetRelatedForDiscovery(graph, recentLikedTopics, maxResults = 5) {
     const candidates = {};
-    const likedNodeIds = new Set(recentLikedTopics.map(topic => makeNodeId(topic)));
+    const likedList = Array.isArray(recentLikedTopics) ? recentLikedTopics : [];
+    const likedNodeIds = new Set(
+        likedList
+            .filter(topic => typeof topic === "string" && topic.trim().length > 0)
+            .map(topic => makeNodeId(topic))
+    );
 
     Object.values(graph.edges).forEach(edge => {
         if (edge.type !== "CO_LIKED" || edge.weight < 1) return;

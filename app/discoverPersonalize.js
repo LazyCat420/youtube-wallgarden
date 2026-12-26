@@ -12,12 +12,12 @@
     var MAX_CUSTOM_CATEGORIES = 25;
     var MAX_SUBS_PER_CUSTOM_CATEGORY = 15;
     var DEFAULT_PICKED_LIMIT = 4;
-    var STOP_WORDS = {
+    var STOP_WORDS = Object.assign(Object.create(null), {
         the: 1, and: 1, for: 1, with: 1, from: 1, that: 1, this: 1, your: 1,
         into: 1, over: 1, how: 1, guide: 1, tutorial: 1, explained: 1, review: 1,
         video: 1, videos: 1, best: 1, full: 1, live: 1, new: 1, all: 1, more: 1,
         news: 1, analysis: 1, breakdown: 1, beginners: 1, beginner: 1, tips: 1
-    };
+    });
 
     function tokenize(text) {
         if (!text) return [];
@@ -76,12 +76,22 @@
         return out;
     }
 
+    function uniqueSubId(baseId, usedIds) {
+        var rootId = baseId || "sub";
+        var id = rootId;
+        var n = 2;
+        while (usedIds[id]) {
+            id = rootId + "-" + n;
+            n += 1;
+        }
+        usedIds[id] = 1;
+        return id;
+    }
+
     function buildSubsFromPhrases(phrases) {
         var usedIds = Object.create(null);
-        return phrases.map(function (phrase, idx) {
-            var id = slugify(phrase);
-            if (usedIds[id]) id = id + "-" + (idx + 1);
-            usedIds[id] = 1;
+        return phrases.map(function (phrase) {
+            var id = uniqueSubId(slugify(phrase), usedIds);
             return {
                 id: id,
                 label: phrase,
@@ -99,11 +109,13 @@
         var subs = [];
         var queries = [];
         var seenQ = Object.create(null);
+        var usedSubIds = Object.create(null);
         rawSubs.slice(0, MAX_SUBS_PER_CUSTOM_CATEGORY).forEach(function (sub, idx) {
             if (!sub || typeof sub !== "object") return;
             var subLabel = String(sub.label || sub.id || "").trim();
             if (!subLabel) return;
-            var subId = String(sub.id || slugify(subLabel) || ("sub-" + idx)).trim();
+            var rawSubId = String(sub.id || slugify(subLabel) || ("sub-" + idx)).trim();
+            var subId = uniqueSubId(rawSubId, usedSubIds);
             var subQueries = Array.isArray(sub.queries) && sub.queries.length
                 ? sub.queries.map(function (q) { return String(q || "").trim(); }).filter(Boolean)
                 : [subLabel];
@@ -255,8 +267,10 @@
         (Array.isArray(signals.topics) ? signals.topics : []).forEach(function (t) {
             if (!t) return;
             var phrase = typeof t === "string" ? t : t.phrase;
-            if (typeof t === "object" && typeof t.weight === "number" && t.weight <= 0) return;
-            var w = typeof t === "object" && typeof t.weight === "number" ? Math.min(12, t.weight) : 4;
+            if (typeof t === "object" && typeof t.weight === "number") {
+                if (!Number.isFinite(t.weight) || t.weight <= 0) return;
+            }
+            var w = typeof t === "object" && Number.isFinite(t.weight) ? Math.min(12, t.weight) : 4;
             ingest(phrase, w);
         });
         (Array.isArray(signals.likedTopics) ? signals.likedTopics : []).forEach(function (p) {

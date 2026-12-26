@@ -16,6 +16,7 @@ const get = (name) => vm.runInContext(name, ctx);
 const graphUpsertNode = get("graphUpsertNode");
 const graphUpsertEdge = get("graphUpsertEdge");
 const graphProcessRating = get("graphProcessRating");
+const graphRevertRating = get("graphRevertRating");
 const graphProcessWatch = get("graphProcessWatch");
 const graphPropagateNegative = get("graphPropagateNegative");
 const graphBuildChannelSimilarity = get("graphBuildChannelSimilarity");
@@ -29,6 +30,7 @@ const collectVideoTopicLabels = get("collectVideoTopicLabels");
 const initLayout = get("initLayout");
 const physicsTick = get("physicsTick");
 const buildDegreeMap = get("buildDegreeMap");
+const OntologyGraphCanvas = get("OntologyGraphCanvas");
 
 const blankGraph = () => ({ nodes: {}, edges: {}, clusters: {} });
 
@@ -195,6 +197,212 @@ assert.deepStrictEqual(
     assert.ok(laid.every(n =>
         Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.vx) && Number.isFinite(n.vy)));
     assert.ok(Number.isFinite(get("computeNodeRadius")(-5, 3)));
+}
+
+// 8. Canonical edge IDs, legacy reverse edge merge, and cumulative rating sign
+{
+    assert.strictEqual(makeEdgeId("node_z", "node_a"), "edge_node_a__node_z");
+    assert.strictEqual(makeEdgeId("node_a", "node_z"), makeEdgeId("node_z", "node_a"));
+
+    const g = blankGraph();
+    g.edges["edge_node_z__node_a"] = {
+        id: "edge_node_z__node_a", source: "node_z", target: "node_a",
+        type: "CO_LIKED", weight: 4, createdAt: Date.now(), lastUpdated: Date.now()
+    };
+    // Dislike on net-positive edge merges legacy reverse key and keeps CO_LIKED since 4 - 2 = 2 >= 0
+    const id = graphUpsertEdge(g, "node_z", "node_a", "CO_DISLIKED", -2);
+    assert.strictEqual(id, "edge_node_a__node_z");
+    assert.strictEqual(g.edges["edge_node_z__node_a"], undefined);
+    assert.strictEqual(g.edges[id].source, "node_a");
+    assert.strictEqual(g.edges[id].target, "node_z");
+    assert.strictEqual(g.edges[id].weight, 2);
+    assert.strictEqual(g.edges[id].type, "CO_LIKED");
+
+    // Flipping below zero switches to CO_DISLIKED
+    graphUpsertEdge(g, "node_a", "node_z", "CO_DISLIKED", -3);
+    assert.strictEqual(g.edges[id].weight, -1);
+    assert.strictEqual(g.edges[id].type, "CO_DISLIKED");
+
+    // Legacy reverse edges are also normalized during graphSmartPrune
+    const g2 = blankGraph();
+    graphUpsertNode(g2, "alpha", "Topic", 2);
+    graphUpsertNode(g2, "zeta", "Topic", 2);
+    g2.edges["edge_node_zeta__node_alpha"] = {
+        id: "edge_node_zeta__node_alpha", source: "node_zeta", target: "node_alpha",
+        type: "CO_LIKED", weight: 2, createdAt: Date.now(), lastUpdated: Date.now()
+    };
+    graphSmartPrune(g2);
+    assert.strictEqual(g2.edges["edge_node_zeta__node_alpha"], undefined);
+    assert.strictEqual(g2.edges["edge_node_alpha__node_zeta"].weight, 2);
+    assert.strictEqual(g2.edges["edge_node_alpha__node_zeta"].source, "node_alpha");
+}
+
+// 9. graphRevertRating reverses likes and dislikes without negative propagation
+{
+    const g = blankGraph();
+    const external = graphUpsertNode(g, "neighbor_topic", "Topic", 5);
+    const video = {
+        channelId: "UC42", channelName: "Lab",
+        discoveryTopic: "optics", matchedTopics: ["optics", "lasers"]
+    };
+    graphProcessRating(g, video, 1);
+    graphUpsertEdge(g, makeNodeId("optics"), external, "CO_LIKED", 4);
+    assert.strictEqual(g.nodes[makeNodeId("optics")].weight, 2);
+    assert.strictEqual(g.edges[makeEdgeId(makeNodeId("optics"), makeNodeId("lasers"))].weight, 1);
+
+    graphRevertRating(g, video, 1);
+    assert.strictEqual(g.nodes[makeNodeId("optics")].weight, 0);
+    assert.strictEqual(g.nodes[makeNodeId("lasers")].weight, 0);
+    assert.strictEqual(g.edges[makeEdgeId(makeNodeId("optics"), makeNodeId("lasers"))].weight, 0);
+    assert.strictEqual(g.nodes[external].weight, 5, "reverting a like must not propagate negatively");
+
+    graphProcessRating(g, video, -1);
+    const extWeightAfterDislike = g.nodes[external].weight;
+    assert.ok(extWeightAfterDislike < 5, "dislike propagates to external CO_LIKED neighbor");
+    graphRevertRating(g, video, -1);
+    assert.strictEqual(g.nodes[makeNodeId("optics")].weight, 0);
+    assert.strictEqual(g.nodes[makeNodeId("lasers")].weight, 0);
+    assert.strictEqual(g.edges[makeEdgeId(makeNodeId("optics"), makeNodeId("lasers"))].weight, 0);
+    assert.strictEqual(g.nodes[external].weight, extWeightAfterDislike, "reverting dislike must not propagate negatively");
+}
+
+// 10. Negative propagation skips CO_DISLIKED / non-positive edges and excluded nodes
+{
+    const g = blankGraph();
+    const a = graphUpsertNode(g, "topic_a", "Topic", 5);
+    const b = graphUpsertNode(g, "topic_b", "Topic", 5);
+    const c = graphUpsertNode(g, "topic_c", "Topic", 5);
+    graphUpsertEdge(g, a, b, "CO_DISLIKED", -2);
+    graphUpsertEdge(g, a, c, "CO_LIKED", 4);
+    graphPropagateNegative(g, a, new Set([c]));
+    assert.strictEqual(g.nodes[b].weight, 5, "CO_DISLIKED edge must not propagate");
+    assert.strictEqual(g.nodes[c].weight, 5, "excluded neighbor must not propagate");
+
+    // Disliking a video with two topics must not double-penalize the co-rated topic
+    const g2 = blankGraph();
+    graphProcessRating(g2, { discoveryTopic: "x", matchedTopics: ["x", "y"] }, -1);
+    assert.strictEqual(g2.nodes[makeNodeId("x")].weight, -3);
+    assert.strictEqual(g2.nodes[makeNodeId("y")].weight, -3);
+}
+
+// 11. makeNodeId preserves plain ASCII, Unicode, punctuation hashes, and non-strings
+{
+    assert.strictEqual(makeNodeId("composting"), "node_composting");
+    assert.strictEqual(makeNodeId("UC123"), "node_uc123");
+    assert.strictEqual(makeNodeId("c"), "node_c");
+    const cpp = makeNodeId("c++");
+    const csharp = makeNodeId("c#");
+    assert.notStrictEqual(cpp, "node_c");
+    assert.notStrictEqual(csharp, "node_c");
+    assert.notStrictEqual(cpp, csharp);
+    const jp = makeNodeId("日本語");
+    const kr = makeNodeId("한국어");
+    assert.strictEqual(jp, "node_日本語");
+    assert.strictEqual(kr, "node_한국어");
+    assert.notStrictEqual(jp, kr);
+    assert.notStrictEqual(makeNodeId("!!!"), makeNodeId("???"));
+    assert.strictEqual(typeof makeNodeId(null), "string");
+    assert.strictEqual(typeof makeNodeId(12345), "string");
+
+    const g = blankGraph();
+    const t1 = graphUpsertNode(g, "composting", "Topic", 2);
+    const t2 = graphUpsertNode(g, "soil", "Topic", 2);
+    graphUpsertEdge(g, t1, t2, "CO_LIKED", 2);
+    assert.deepStrictEqual(
+        Array.from(graphGetRelatedForDiscovery(g, [null, 42, "composting"])),
+        ["soil"]
+    );
+}
+
+// 12. Renderer physics: coincident nodes separate and >500 nodes stay spread via spatial grid
+{
+    const coincident = [
+        { id: "n1", label: "n1", type: "Topic", x: 100, y: 100, vx: 0, vy: 0, radius: 10 },
+        { id: "n2", label: "n2", type: "Topic", x: 100, y: 100, vx: 0, vy: 0, radius: 10 }
+    ];
+    const cmap = { n1: coincident[0], n2: coincident[1] };
+    physicsTick(coincident, [], cmap, 1.0);
+    const sep = Math.hypot(coincident[0].x - coincident[1].x, coincident[0].y - coincident[1].y);
+    assert.ok(sep > 0.1, "coincident nodes must separate on physicsTick");
+
+    const largeNodes = [];
+    for (let i = 0; i < 520; i++) {
+        largeNodes.push({
+            id: "big_" + i, label: "b" + i, type: "Topic",
+            x: (i % 5) * 2, y: Math.floor(i / 5) % 5 * 2, vx: 0, vy: 0, radius: 8
+        });
+    }
+    const largeMap = Object.fromEntries(largeNodes.map(n => [n.id, n]));
+    for (let t = 0; t < 10; t++) physicsTick(largeNodes, [], largeMap, 0.8);
+    const xs = largeNodes.map(n => n.x);
+    const spanX = Math.max(...xs) - Math.min(...xs);
+    assert.ok(spanX > 40, "large graph (>500 nodes) must spread via spatial grid repulsion");
+}
+
+// 13. Renderer Canvas: setData/updateData state hygiene + negative edge styling + future _addedAt clamp
+{
+    const strokes = [];
+    let rafCount = 0;
+    const mockCtx = {
+        clearRect() {}, save() {}, restore() {}, setTransform() {},
+        fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {},
+        arcTo() {}, closePath() {}, fill() {},
+        stroke() { strokes.push({ style: this.strokeStyle, width: this.lineWidth }); },
+        measureText: (t) => ({ width: String(t).length * 6 }),
+        fillText() {},
+        strokeStyle: "", fillStyle: "", lineWidth: 1, globalAlpha: 1,
+        font: "", textAlign: "", textBaseline: ""
+    };
+    const mockCanvas = {
+        width: 800, height: 600, style: {},
+        getContext: () => mockCtx,
+        addEventListener() {}, removeEventListener() {},
+        getBoundingClientRect: () => ({ left: 0, top: 0 })
+    };
+    const mockContainer = {
+        clientWidth: 800, clientHeight: 600, offsetWidth: 800, offsetHeight: 600,
+        innerHTML: "", getClientRects: () => [{}], appendChild() {}
+    };
+    ctx.document = { createElement: () => mockCanvas };
+    ctx.ResizeObserver = class { observe() {} disconnect() {} };
+    ctx.requestAnimationFrame = () => ++rafCount;
+    ctx.cancelAnimationFrame = () => {};
+
+    const selections = [];
+    const graphCanvas = new OntologyGraphCanvas(mockContainer, (n) => selections.push(n));
+
+    // updateData on empty canvas delegates to setData
+    const initialNodes = [
+        { id: "a", label: "a", type: "Topic", weight: 2, createdAt: 1 },
+        { id: "b", label: "b", type: "Topic", weight: 2, createdAt: 1 }
+    ];
+    const initialEdges = [
+        { id: "edge_a__b", source: "a", target: "b", type: "CO_DISLIKED", weight: -5, createdAt: 1 }
+    ];
+    graphCanvas.updateData(initialNodes, initialEdges);
+    assert.strictEqual(graphCanvas.nodes.length, 2);
+
+    // setData resets hoveredNodeId, dragState, and clears stale selectedNodeId
+    graphCanvas.selectedNodeId = "a";
+    graphCanvas.hoveredNodeId = "a";
+    graphCanvas.dragState = { dragging: true, nodeId: "a", isPan: false, panStartX: 0, panStartY: 0 };
+    graphCanvas.setData([{ id: "b", label: "b", type: "Topic", weight: 1, createdAt: 1 }], []);
+    assert.strictEqual(graphCanvas.selectedNodeId, null);
+    assert.strictEqual(graphCanvas.hoveredNodeId, null);
+    assert.strictEqual(graphCanvas.dragState.dragging, false);
+    assert.strictEqual(selections[selections.length - 1], null);
+
+    // Negative edge renders with terracotta RGB and future _addedAt does not loop animations
+    graphCanvas.setData(initialNodes, initialEdges);
+    graphCanvas.alpha = 0;
+    const future = Date.now() + 60000;
+    graphCanvas.nodes.forEach(n => { n._addedAt = future; n.activation = 0; });
+    graphCanvas.edges.forEach(e => { e._addedAt = future; });
+    strokes.length = 0;
+    const rafBefore = rafCount;
+    graphCanvas.render();
+    assert.ok(strokes.some(s => s.style.includes("198, 123, 92")), "negative-weight edge uses reddish/terracotta stroke");
+    assert.strictEqual(rafCount, rafBefore, "future _addedAt must not schedule animation frames");
 }
 
 console.log("ontology_audit: all invariant checks passed");

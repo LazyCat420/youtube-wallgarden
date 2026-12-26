@@ -22,7 +22,7 @@ if (
     // Block ALL fetch interception in dev mode (else branch holds prod listeners)
 } else {
 
-const CACHE_NAME = 'wallgarden-v6';
+const CACHE_NAME = 'wallgarden-v7';
 const APP_SHELL = [
     '/',
     '/manifest.json',
@@ -93,23 +93,21 @@ self.addEventListener('fetch', (event) => {
     // Versioned ?v= JS/CSS assets are immutable: serve from CacheStorage without
     // a redundant network round-trip or cache write on warm loads.
     if (url.searchParams.has('v') && /\.(js|css)$/i.test(url.pathname)) {
-        event.respondWith(
-            caches.match(event.request).then((cached) => {
-                if (cached) return cached;
-                let cacheWritePromise = Promise.resolve();
-                const fetched = fetch(event.request).then((response) => {
-                    if (response.ok) {
-                        const copy = response.clone();
-                        cacheWritePromise = caches.open(CACHE_NAME)
-                            .then((cache) => cache.put(event.request, copy))
-                            .catch((err) => console.warn('[SW] cache write failed:', event.request.url, err));
-                    }
-                    return response;
-                });
-                event.waitUntil(fetched.then(() => cacheWritePromise, () => {}));
-                return fetched;
-            })
-        );
+        let cacheWritePromise = Promise.resolve();
+        const handled = caches.match(event.request).then((cached) => {
+            if (cached) return cached;
+            return fetch(event.request).then((response) => {
+                if (response.ok) {
+                    const copy = response.clone();
+                    cacheWritePromise = caches.open(CACHE_NAME)
+                        .then((cache) => cache.put(event.request, copy))
+                        .catch((err) => console.warn('[SW] cache write failed:', event.request.url, err));
+                }
+                return response;
+            });
+        });
+        event.waitUntil(handled.then(() => cacheWritePromise, () => {}));
+        event.respondWith(handled);
         return;
     }
 

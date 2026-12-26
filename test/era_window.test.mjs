@@ -204,4 +204,32 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
     console.log("✅ Gregorian leap-year/month-end rules and low-year compact stamps");
 }
 
+// 12. Inverted bare-year / year-month tokens re-expand under swapped roles.
+{
+    const invYear = WGEraWindow.parse("lofi after:2020 before:2015", NOW);
+    assert.strictEqual(invYear.text, "lofi");
+    assert.strictEqual(invYear.after, "20150101", "swapped bare year starts Jan 1");
+    assert.strictEqual(invYear.before, "20201231", "swapped bare year ends Dec 31");
+
+    const invMonth = WGEraWindow.parse("after:2020-05 before:2015-03", NOW);
+    assert.strictEqual(invMonth.after, "20150301");
+    assert.strictEqual(invMonth.before, "20200531");
+    console.log("✅ inverted bare-year and year-month tokens preserve full inclusive span");
+}
+
+// 13. publishedStamp delegates to normalizeStamp (UTC offsets, YYYYMMDD, rejects malformed ISO).
+{
+    assert.strictEqual(WGEraWindow.matches("20200101", { after: "20200101", before: "20200101" }), true);
+    assert.strictEqual(WGEraWindow.matches("2020-01-01T00:30:00+02:00", { before: "20191231" }), true,
+        "offset instant normalizes to UTC date 20191231");
+    assert.strictEqual(WGEraWindow.matches("2020-01-01T00:30:00+02:00", { after: "20200101" }), false);
+    assert.strictEqual(WGEraWindow.matches("2020-01-01Tgarbage", { after: "20190101" }), false,
+        "malformed ISO string is rejected");
+    assert.strictEqual(WGEraWindow.matches("2020-02-30", { after: "20190101" }), false);
+    assert.strictEqual(WGEraWindow.matches("June 1, 2014 UTC", { after: "20140101", before: "20141231" }), true);
+    assert.strictEqual(WGEraWindow.matches(Date.UTC(2014, 5, 1) / 1000, { after: "20140101", before: "20141231" }), true,
+        "epoch seconds supported");
+    console.log("✅ publishedStamp handles UTC offsets, YYYYMMDD, epochs, and rejects malformed ISO");
+}
+
 console.log("\nAll Era Window tests passed.");

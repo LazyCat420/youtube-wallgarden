@@ -26,8 +26,24 @@ function makeEl(tag) {
             toggle() {},
             contains() { return false; }
         },
-        appendChild(child) { el.children.push(child); return child; },
-        insertBefore(child) { el.children.unshift(child); return child; },
+        appendChild(child) {
+            if (child && child.tagName === "#fragment") {
+                child.children.forEach((c) => el.children.push(c));
+                child.children = [];
+                return child;
+            }
+            el.children.push(child);
+            return child;
+        },
+        insertBefore(child) {
+            if (child && child.tagName === "#fragment") {
+                const items = child.children.splice(0);
+                el.children.unshift(...items);
+                return child;
+            }
+            el.children.unshift(child);
+            return child;
+        },
         removeChild(child) {
             const i = el.children.indexOf(child);
             if (i >= 0) el.children.splice(i, 1);
@@ -52,9 +68,10 @@ function makeEl(tag) {
 
 const ids = new Map();
 for (const id of [
-    "discover-feed-container", "discover-cat-rail", "discover-sub-chips",
-    "discover-topic-input", "discover-topic-add", "discover-custom-chips",
-    "discover-grid", "discover-topic-status"
+    "discover-feed-container", "discover-cat-rail", "discover-detail-bar",
+    "discover-sub-chips", "discover-topic-input", "discover-topic-add",
+    "discover-custom-chips", "discover-grid", "discover-topic-status",
+    "discover-load-more", "discover-search-input"
 ]) {
     ids.set(id, makeEl("div"));
 }
@@ -502,6 +519,171 @@ assert.deepEqual(
     WG.resetState();
     assert.equal(WG.currentCategory(), "music-videos");
     assert.equal(WG.currentSub(), null);
+}
+
+/* --- strict subcategory isolation in slateFor --- */
+{
+    ctx.WGTaxonomy = {
+        categories: () => [{
+            id: "tech",
+            label: "Tech",
+            queries: ["general tech", "gadget review"],
+            subs: [
+                { id: "rust", label: "Rust", queries: ["rust borrow checker", "rust async"] },
+                { id: "empty-sub", label: "Empty", queries: [] }
+            ]
+        }]
+    };
+    const s = WG.createState();
+    s.selectedCategory = "tech";
+    WG.addTopic(s, "tech", "parent custom topic", 1);
+
+    // Subcategory with queries: isolated strictly to sub.queries
+    s.selectedSub = "rust";
+    eq(WG.slateFor(s, "tech", 10), ["rust borrow checker", "rust async"]);
+    eq(WG.slateFor(s, "tech", 1), ["rust borrow checker"]);
+
+    // All view (selectedSub = null): defaults + parent custom topics apply
+    s.selectedSub = null;
+    eq(WG.slateFor(s, "tech", 10), ["general tech", "gadget review", "parent custom topic"]);
+    delete ctx.WGTaxonomy;
+}
+
+/* --- eraMatches: passes eraRangeBounds to WGEraWindow and aligns fallback --- */
+{
+    WG.resetState();
+    fetchImpl = async () => okResponse([
+        { video_id: "in_range", title: "In", channel: "C", published_at: "2018-06-01T00:00:00Z" },
+        { video_id: "undated", title: "NoDate", channel: "C" },
+        { video_id: "out_range", title: "Out", channel: "C", published_at: "2022-06-01T00:00:00Z" }
+    ]);
+
+    // No WGEraWindow: inverted bounds swap, undated rejected
+    const fallbackOut = await WG.setEraRange({ after: "20200101", before: "20150101" });
+    eq(fallbackOut.map((v) => v.id), ["in_range"], "fallback swaps inverted bounds and rejects undated videos");
+
+    // Invalid compact stamp is ignored rather than treated as valid
+    const invalidRange = await WG.setEraRange({ after: "20201399" });
+    assert.equal(invalidRange.length, 3, "invalid compact stamp does not filter out videos");
+
+    // With WGEraWindow: alias keys are normalized via eraRangeBounds
+    const seenRanges = [];
+    ctx.WGEraWindow = {
+        rangeFrom: (r) => ({ after: r.after || null, before: r.before || null }),
+        matches: (pub, range) => { seenRanges.push(plain(range)); return true; }
+    };
+    await WG.setEraRange({ published_after: "20150101", published_before: "20200101" });
+    assert.ok(seenRanges.length > 0 && seenRanges[0].after === "20150101" && seenRanges[0].before === "20200101");
+    delete ctx.WGEraWindow;
+    fetchImpl = defaultFetch;
+    WG.resetState();
+}
+
+/* --- refreshChrome preserves grid cards & paging without incrementing loadSeq --- */
+{
+    WG.resetState();
+    fetchCalls.length = 0;
+    fetchImpl = defaultFetch;
+    await WG.loadCategory("music-videos");
+    const gridBefore = ids.get("discover-grid").children.length;
+    const callsBefore = fetchCalls.length;
+    assert.ok(gridBefore >= 2);
+    WG.refreshChrome("Chrome refreshed");
+    assert.equal(ids.get("discover-grid").children.length, gridBefore, "refreshChrome preserves grid");
+    assert.equal(fetchCalls.length, callsBefore, "refreshChrome does not trigger fetches");
+    assert.equal(ids.get("discover-topic-status").textContent, "Chrome refreshed");
+    const detailText = ids.get("discover-detail-bar").children[0]?.children[1]?.textContent || "";
+    assert.match(detailText, new RegExp(gridBefore + " videos"), "detail bar preserves card count");
+}
+
+/* --- fetchVideosForQuery: stale fetch after resetState does not pollute new cache --- */
+{
+    WG.resetState();
+    fetchCalls.length = 0;
+    let resolveStale;
+    fetchImpl = () => new Promise((resolve) => {
+        resolveStale = () => resolve(okResponse([{ video_id: "stale_v", title: "Stale" }]));
+    });
+    const stalePromise = WG.addCustomTopic("stale race");
+    WG.resetState(); // clears cache & inFlight
+    fetchImpl = async () => okResponse([{ video_id: "fresh_v", title: "Fresh" }]);
+    resolveStale();
+    await stalePromise;
+    const afterReset = await WG.addCustomTopic("stale race");
+    eq(afterReset.videos.map((v) => v.id), ["fresh_v"], "stale fetch must not populate new cache");
+    fetchImpl = defaultFetch;
+}
+
+/* --- data-remove-topic guards wgFeedDiscoverSignal when phrase exists elsewhere --- */
+{
+    WG.resetState();
+    store.clear();
+    const fed = [];
+    ctx.wgFeedDiscoverSignal = (p) => { fed.push(p); return { ok: true }; };
+    WG.mount();
+    WG.addTopic(WG.state, "music-videos", "shared phrase", 1);
+    WG.addTopic(WG.state, "gaming", "shared phrase", 2);
+    const btn = makeEl("button");
+    btn.setAttribute("data-remove-topic", "shared phrase");
+    ids.get("discover-feed-container").dispatch("click", { target: btn });
+    assert.equal(fed.some((s) => s.kind === "remove_topic" && s.phrase === "shared phrase"), false,
+        "must not unfeed Home Discovery while another category still has the phrase");
+
+    WG.state.selectedCategory = "gaming";
+    ids.get("discover-feed-container").dispatch("click", { target: btn });
+    assert.equal(fed.some((s) => s.kind === "remove_topic" && s.phrase === "shared phrase"), true,
+        "must emit remove_topic once no other category/boost contributes it");
+    delete ctx.wgFeedDiscoverSignal;
+    WG.resetState();
+}
+
+/* --- onProfileSwitch clears grid, load-more, search input, status, range, and invalid sub --- */
+{
+    WG.resetState();
+    fetchImpl = defaultFetch;
+    await WG.loadCategory("music-videos", "nonexistent-sub");
+    ids.get("discover-search-input").value = "old query";
+    ids.get("discover-topic-status").textContent = "old status";
+    WG.onProfileSwitch();
+    assert.equal(ids.get("discover-grid").children.length, 0, "grid cleared on profile switch");
+    assert.equal(ids.get("discover-load-more").hidden, true, "load-more hidden on profile switch");
+    assert.equal(ids.get("discover-search-input").value, "", "search input cleared on profile switch");
+    assert.equal(ids.get("discover-topic-status").textContent, "", "status cleared on profile switch");
+    assert.equal(WG.currentSub(), null, "invalid sub cleared on profile switch");
+}
+
+/* --- toggleActiveBoost falls back to [sub.label] when sub.queries is empty --- */
+{
+    WG.resetState();
+    const fed = [];
+    ctx.wgFeedDiscoverSignal = (p) => { fed.push(p); return { ok: true }; };
+    ctx.WGTaxonomy = {
+        categories: () => [{
+            id: "art", label: "Art", queries: ["art tutorial"],
+            subs: [{ id: "sketch", label: "Sketching", queries: [] }]
+        }]
+    };
+    WG.state.selectedCategory = "art";
+    WG.state.selectedSub = "sketch";
+    WG.toggleActiveBoost();
+    assert.ok(fed.some((s) => s.kind === "boost" && s.phrase === "Sketching"),
+        "empty sub.queries falls back to sub.label");
+    delete ctx.wgFeedDiscoverSignal;
+    delete ctx.WGTaxonomy;
+    WG.resetState();
+}
+
+/* --- loadCategory clears stale cache & handles headless (no grid) without false empty --- */
+{
+    WG.resetState();
+    fetchImpl = defaultFetch;
+    const savedGrid = ids.get("discover-grid");
+    ids.delete("discover-grid");
+    const headless = await WG.loadCategory("gaming");
+    assert.equal(headless.length, 2);
+    assert.equal(ids.get("discover-load-more").hidden, false, "headless non-empty load enables Load More");
+    ids.set("discover-grid", savedGrid);
+    WG.resetState();
 }
 
 console.log("All Discover Feed tests passed.");

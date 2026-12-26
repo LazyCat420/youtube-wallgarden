@@ -231,4 +231,49 @@ console.log("Running Era Search Wiring Tests...");
         "after:null must not emit published_after");
 }
 
+// Case 5: inverted bare years in triggerGlobalSearch normalize via rangeFrom,
+// and searchDiscoveryViaScraperStream flushes trailing NDJSON without newline
+// and marks discoverMaxReached when batchCount < DISCOVER_BATCH_SIZE.
+{
+    const env = boot();
+    env.state.settings.useYtdlp = true;
+    env.get("triggerGlobalSearch")("jazz after:2018 before:2012");
+    assert.deepStrictEqual(plain(env.state.searchEraRange),
+        { after: "20120101", before: "20181231" },
+        "inverted years must normalize to inclusive full-year bounds");
+
+    // Stream without trailing newline
+    const encoder = new TextEncoder();
+    let readDone = false;
+    env.ctx.fetch = async () => ({
+        ok: true, status: 200,
+        body: {
+            getReader: () => ({
+                read: async () => {
+                    if (readDone) return { done: true, value: null };
+                    readDone = true;
+                    return {
+                        done: false,
+                        value: encoder.encode(JSON.stringify({
+                            video_id: "trail01", title: "Trailing Line Video",
+                            channel: "Jazz Lab", channel_id: "UCjazz",
+                            published_at: "2015-05-01", duration_secs: 300, view_count: 5000
+                        }))
+                    };
+                }
+            })
+        },
+        json: async () => ({}), text: async () => ""
+    });
+    env.state.discoverMaxReached = false;
+    env.get("renderCard = () => {}");
+    const ok = await env.get("searchDiscoveryViaScraperStream")("jazz", "jazz", 0);
+    assert.strictEqual(ok, true);
+    assert.strictEqual(env.state.discoverMaxReached, true,
+        "short batch (< DISCOVER_BATCH_SIZE) must set discoverMaxReached=true");
+    const cached = env.get("sessionTopicSearchCache").jazz || [];
+    assert.ok(cached.some(v => v.id === "trail01"),
+        "trailing NDJSON line without newline must be flushed and parsed");
+}
+
 console.log("\nAll Era Search Wiring tests passed.");

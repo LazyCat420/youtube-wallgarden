@@ -18,7 +18,8 @@ console.log("Running Channel Quality Tests...\n");
     lv2: { r: 5, t: now, v: { channelName: "Seed Channel", channelId: "UCseed" } },
     lv3: { r: 5, t: now, v: { channelName: "Seed Channel", channelId: "UCseed" } },
     dv1: { r: 1, t: now, v: { channelName: "Bad Channel", channelId: "UCbad" } },
-    dv2: { r: 0, t: now, v: { channelName: "Bad Channel", channelId: "UCbad" } },
+    dv2: { r: -5, t: now, v: { channelName: "Bad Channel", channelId: "UCbad" } },
+    tv1: { r: 0, t: now, v: { channelName: "Tombstone Channel", channelId: "UCtomb" } },
     mv1: { r: 3, t: now, v: { channelName: "Mid Channel", channelId: "UCmid" } },
   };
   state.feedMix = { shown: [] };
@@ -46,9 +47,12 @@ console.log("Running Channel Quality Tests...\n");
 
   const bad = q.get("UCbad");
   near(bad.q, -0.50, "two dislikes -> -0.5 with no views/likes/impressions");
+  const tomb = q.get("UCtomb");
+  assert.strictEqual(tomb.dislikes, 0, "tombstone rating r === 0 must NOT increment dislikes");
+  assert.strictEqual(tomb.likes, 0, "tombstone rating r === 0 must NOT increment likes");
   const mid = q.get("UCmid");
   near(mid.q, -0.40 * 0.5, "rating 3 counts as neither like nor dislike; 4 unengaged impressions");
-  console.log("✅ q formula: likes, dislikes (r<=1 only), impressions/plays join, median views");
+  console.log("✅ q formula: likes, dislikes (r!==0 && r<=1 only), tombstones ignored, impressions/plays join, median views");
 }
 
 // 2. Empty state never throws; cache invalidates with the liked-channel cache.

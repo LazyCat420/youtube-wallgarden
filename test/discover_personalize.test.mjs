@@ -59,8 +59,17 @@ function makeEl(tag, id = "") {
             if (idx !== -1) this.children.splice(idx, 1);
             return child;
         },
-        addEventListener() {},
-        removeEventListener() {}
+        addEventListener(type, fn) {
+            if (!el._listeners) el._listeners = [];
+            el._listeners.push({ type, fn });
+        },
+        removeEventListener(type, fn) {
+            if (!el._listeners) return;
+            el._listeners = el._listeners.filter((l) => l.type !== type || l.fn !== fn);
+        },
+        dispatch(type, event) {
+            (el._listeners || []).filter((l) => l.type === type).forEach((l) => l.fn(event));
+        }
     };
     return el;
 }
@@ -350,6 +359,86 @@ console.log("Running Discover Personalization & Feedback Tests...");
     assert.equal(retriedPage.length, 1);
     assert.equal(env.fetchCalls[env.fetchCalls.length - 1].body.offset, 18, "retry re-fetches failed offset 18");
     console.log("  ✅ empty backfill keeps Load More for later queries and failed pages retry cleanly");
+}
+
+// 12. Non-finite topic weights, null-prototype STOP_WORDS, and unique sub ID loop
+{
+    const { ctx, storage } = bootDiscoverEnv();
+    const P = ctx.WGDiscoverPersonalize;
+    const cats = ctx.WGTaxonomy.categories();
+
+    // Non-finite weights must not poison category scores with NaN
+    const grouped = P.rankCategoriesForProfile(cats, {
+        topics: [
+            { phrase: "rust ownership", weight: NaN },
+            { phrase: "sourdough starter", weight: Infinity },
+            { phrase: "quantum mechanics", weight: -Infinity },
+            { phrase: "espresso dialing", weight: 6 }
+        ]
+    });
+    assert.ok(grouped.pickedForYou.every((e) => Number.isFinite(e.score)), "scores remain finite");
+    assert.ok(grouped.pickedForYou.length >= 1, "valid weighted topic still ranks");
+
+    // Prototype property names are not treated as stop words
+    const toks = P.tokenize("constructor toString valueOf prototype");
+    assert.ok(toks.includes("constructor"), "constructor is not dropped by STOP_WORDS");
+    assert.ok(toks.includes("tostring"), "tostring is not dropped by STOP_WORDS");
+    assert.ok(toks.includes("valueof"), "valueof is not dropped by STOP_WORDS");
+
+    // Colliding sub slugs get unique suffixed IDs via while loop
+    const list = [];
+    const added = P.addCustomCategory(list, "Collision Test", "foo, foo-2, foo!", [], 1);
+    assert.equal(added.ok, true);
+    assert.deepEqual(Array.from(added.category.subs, (s) => s.id), ["foo", "foo-2", "foo-3"]);
+
+    // normalizeCustomCategory deduplicates colliding stored sub IDs too
+    storage.setItem("k_dup_subs", JSON.stringify([{
+        id: "custom-dups",
+        label: "Dup Subs",
+        subs: [
+            { id: "bar", label: "Bar 1", queries: ["bar 1"] },
+            { id: "bar-2", label: "Bar 2", queries: ["bar 2"] },
+            { id: "bar", label: "Bar 3", queries: ["bar 3"] }
+        ]
+    }]));
+    const loaded = P.loadCustomCategories(storage, "k_dup_subs");
+    assert.deepEqual(Array.from(loaded[0].subs, (s) => s.id), ["bar", "bar-2", "bar-3"]);
+    console.log("  ✅ non-finite weights, null-proto STOP_WORDS, and unique sub ID loop");
+}
+
+// 13. Removing an inactive custom category clears its cache and calls refreshChrome without wiping the grid
+{
+    const env = bootDiscoverEnv({
+        fetchHandler: async (body) => [{ video_id: `v_${body.query}`, title: body.query, channel: "C", channel_id: "UC1" }]
+    });
+    const WG = env.ctx.WGDiscover;
+    WG.mount();
+    WG.addCustomCategory("Cat One", "synthwave");
+    await WG.loadCategory("custom-cat-one");
+    assert.ok(Array.isArray(WG.state.cache["custom-cat-one"]), "Cat One cache populated");
+    WG.addCustomCategory("Cat Two", "ambient");
+    await WG.loadCategory("custom-cat-two");
+    const callsBefore = env.fetchCalls.length;
+    const gridCountBefore = env.ids.get("discover-grid").children.length;
+    assert.ok(gridCountBefore >= 1);
+
+    // Click remove button on INACTIVE custom-cat-one
+    const container = env.ids.get("discover-feed-container");
+    const removeBtn = makeEl("button");
+    removeBtn.setAttribute("data-remove-cat", "custom-cat-one");
+    container.dispatch("click", { target: removeBtn });
+    assert.equal(WG.state.cache["custom-cat-one"], undefined, "removed category cache deleted");
+    assert.equal(env.fetchCalls.length, callsBefore, "removing inactive category does not refetch");
+    assert.equal(env.ids.get("discover-grid").children.length, gridCountBefore, "removing inactive category preserves grid");
+    assert.equal(WG.currentCategory(), "custom-cat-two");
+
+    // Click remove button on ACTIVE custom-cat-two -> switches category and triggers render()
+    const removeActiveBtn = makeEl("button");
+    removeActiveBtn.setAttribute("data-remove-cat", "custom-cat-two");
+    container.dispatch("click", { target: removeActiveBtn });
+    assert.notEqual(WG.currentCategory(), "custom-cat-two");
+    assert.ok(env.fetchCalls.length > callsBefore, "removing active category triggers render/fetch");
+    console.log("  ✅ removing inactive custom category uses refreshChrome; active category triggers render");
 }
 
 console.log("\nAll Discover Personalization & Feedback tests passed!");
