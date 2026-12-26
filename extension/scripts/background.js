@@ -51,6 +51,7 @@ const DEFAULT_API_BASE = "http://10.0.0.16:8007";
 const PENDING_KEY = "wg_pending_sync";
 const APP_STATE_KEY = "wg_app_state";
 const API_BASE_KEY = "wg_api_base";
+// one-value: allow — MV3 service worker and classic content script run in separate JS realms
 const PROBED_LIKES_KEY = "wg_probed_likes";
 const PROBED_LIKES_CAP = 2000;
 const MAX_PENDING = 200;
