@@ -115,7 +115,7 @@ console.log("Running Topic Dedupe Tests...\n");
   const calls = [];
   const { get, state, ctx, store } = boot({ fetch: async (url, opts) => {
     calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
-    return { ok: true, json: async () => ({ topics: ["woodworking finishing techniques"] }) };
+    return { ok: true, json: async () => ({ topics: ["woodworking french polish"] }) };
   } });
   ctx.setTimeout = () => 0;
   // Keep the pool full so generateTopicsForSeeds' preload kick is a no-op.
@@ -143,7 +143,7 @@ console.log("Running Topic Dedupe Tests...\n");
   assert.ok(call, "POSTs /api/wallgarden/similar");
   assert.deepStrictEqual(call.body.seeds, ["woodworking hand tools"], "highest-weight like-mined topic seeds the batch");
   assert.strictEqual(call.body.numTopics, 3, "budget of 3");
-  const child = state.topics.find(t => t.phrase === "woodworking finishing techniques");
+  const child = state.topics.find(t => t.phrase === "woodworking french polish");
   assert.ok(child, "lateral topic inserted");
   assert.strictEqual(child.origin, "seed");
   assert.strictEqual(child.bornRole, "explore");
