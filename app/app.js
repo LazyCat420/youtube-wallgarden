@@ -8924,7 +8924,7 @@ function triggerGlobalSearch(query) {
     if (_activeSearchAbort) { try { _activeSearchAbort.abort(); } catch (e) {} _activeSearchAbort = null; }
     delete sessionTopicSearchCache[_phraseKey];
     delete topicSearchPageTokens[_phraseKey];
-    delete topicSearchLoading[_phraseKey];
+    topicSearchLoading = {};
     
     // If watching a video, minimize to floating miniplayer so search results have full width
     if (state.currentlyPlayingId && document.body.classList.contains("watch-mode")) {
@@ -9378,32 +9378,26 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
     const reqGen = ++_searchRequestGen;
     const capturedEra = state.searchEraRange ? { ...state.searchEraRange } : null;
     if (_activeSearchAbort) { try { _activeSearchAbort.abort(); } catch (e) {} _activeSearchAbort = null; }
-    topicSearchLoading[cacheKey] = true;
+    topicSearchLoading[cacheKey] = reqGen;
     updateStatusText(`Searching YouTube for "${topicPhrase}"...`);
-
-    let success = false;
-    if (state.settings.useGoogleApiSearch && GOOGLE_API_KEY) {
-        try {
-            success = await searchDiscoveryViaGoogleApi(topicPhrase, cacheKey, offset, reqGen, capturedEra);
-        } catch (err) {
-            console.error("[Google API Search Error]", err);
+    try {
+        let success = false;
+        if (state.settings.useGoogleApiSearch && GOOGLE_API_KEY) {
+            try { success = await searchDiscoveryViaGoogleApi(topicPhrase, cacheKey, offset, reqGen, capturedEra); }
+            catch (err) { console.error("[Google API Search Error]", err); }
         }
-    }
-    if (reqGen !== _searchRequestGen) return;
-    if (!success && state.settings.useYtdlp) {
-        try {
-            success = await searchDiscoveryViaScraperStream(topicPhrase, cacheKey, offset, reqGen, capturedEra);
-        } catch (err) {
-            if (reqGen !== _searchRequestGen) return;
-            console.error("[Search Debug] Failed fetching discovery search via yt-dlp, falling back to HTML scraper:", err);
+        if (reqGen !== _searchRequestGen) return;
+        if (!success && state.settings.useYtdlp) {
+            try { success = await searchDiscoveryViaScraperStream(topicPhrase, cacheKey, offset, reqGen, capturedEra); }
+            catch (err) {
+                if (reqGen !== _searchRequestGen) return;
+                console.error("[Search Debug] Failed fetching discovery search via yt-dlp, falling back to HTML scraper:", err);
+            }
         }
-    }
-    if (reqGen !== _searchRequestGen) return;
-    if (!success) {
+        if (reqGen !== _searchRequestGen || success) return;
         let videos = [];
-        try {
-            videos = await searchDiscoveryViaHtml(topicPhrase, capturedEra);
-        } catch (err) {
+        try { videos = await searchDiscoveryViaHtml(topicPhrase, capturedEra); }
+        catch (err) {
             if (reqGen !== _searchRequestGen) return;
             console.error("Failed fetching discovery search for topic:", topicPhrase, err);
             updateStatusText(`Search discovery failed: ${err.message}`);
@@ -9417,8 +9411,10 @@ async function fetchTopicSearchDiscovery(topicPhrase, offset) {
         }
         state.discoverMaxReached = true;
         updateStatusText("Ready");
-        topicSearchLoading[cacheKey] = false;
+        if (topicSearchLoading[cacheKey] === reqGen) topicSearchLoading[cacheKey] = false;
         if (isViewingTopicOrSearch(cacheKey)) renderFeed();
+    } finally {
+        if (topicSearchLoading[cacheKey] === reqGen) topicSearchLoading[cacheKey] = false;
     }
 }
 
@@ -9484,7 +9480,7 @@ async function searchDiscoveryViaGoogleApi(topicPhrase, cacheKey, offset, reqGen
         for (const item of statsData.items || []) statsMap[item.id] = item;
         addedCount = appendGoogleApiItems(items, statsMap, topicPhrase, cacheKey);
     }
-    topicSearchLoading[cacheKey] = false;
+    if (topicSearchLoading[cacheKey] === activeGen) topicSearchLoading[cacheKey] = false;
     updateStatusText("Ready");
     if (!topicSearchPageTokens[cacheKey] || (offset > 0 && addedCount === 0)) state.discoverMaxReached = true;
     finishDiscoverBatch(cacheKey, offset);
@@ -9578,7 +9574,7 @@ async function searchDiscoveryViaScraperStream(topicPhrase, cacheKey, offset, re
     }
     if (activeGen !== _searchRequestGen) return true;
     updateStatusText("Ready");
-    topicSearchLoading[cacheKey] = false;
+    if (topicSearchLoading[cacheKey] === activeGen) topicSearchLoading[cacheKey] = false;
     if (batchCount === 0 || batchCount < DISCOVER_BATCH_SIZE || (offset > 0 && addedCount === 0) ||
         (sessionTopicSearchCache[cacheKey] && sessionTopicSearchCache[cacheKey].length >= DISCOVER_MAX_RESULTS)) {
         state.discoverMaxReached = true;

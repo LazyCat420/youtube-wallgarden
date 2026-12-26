@@ -347,6 +347,44 @@ console.log("Running Era Search Wiring Tests...");
     await new Promise(r => setTimeout(r, 15));
     const ids = plain((env.get("sessionTopicSearchCache").jazz || []).map(v => v.id));
     assert.deepStrictEqual(ids, ["new2022"], "stale before:2010 stream must not pollute after:2020 cache");
+    assert.strictEqual(Boolean(env.get("topicSearchLoading").jazz), false,
+        "topicSearchLoading['jazz'] must clear after superseded era search settles");
+    const callsBeforePage = callIdx;
+    await env.get("fetchTopicSearchDiscovery")("jazz", 12);
+    assert.strictEqual(callIdx, callsBeforePage + 1,
+        "follow-up pagination fetchTopicSearchDiscovery('jazz', 12) must not be blocked");
+
+    // Superseding "jazz" with a different query "blues" clears topicSearchLoading["jazz"]
+    let resolveJazz;
+    let crossCalls = 0;
+    const envCross = boot();
+    envCross.state.settings.useYtdlp = true;
+    envCross.get("renderCard = () => {}");
+    envCross.ctx.fetch = async (url, opts) => {
+        crossCalls++;
+        const body = opts && opts.body ? JSON.parse(opts.body) : {};
+        if (crossCalls === 1 && body.query === "jazz") {
+            return new Promise(res => { resolveJazz = res; });
+        }
+        return {
+            ok: true, status: 200,
+            body: { getReader: () => ({ read: async () => ({ done: true, value: null }) }) },
+            json: async () => ({}), text: async () => ""
+        };
+    };
+    envCross.get("triggerGlobalSearch")("jazz");
+    envCross.get("triggerGlobalSearch")("blues");
+    assert.strictEqual(Boolean(envCross.get("topicSearchLoading").jazz), false,
+        "switching to 'blues' must immediately clear topicSearchLoading['jazz']");
+    resolveJazz({
+        ok: true, status: 200,
+        body: { getReader: () => ({ read: async () => ({ done: true, value: null }) }) },
+    });
+    await new Promise(r => setTimeout(r, 15));
+    const beforeJazzPage = crossCalls;
+    await envCross.get("fetchTopicSearchDiscovery")("jazz", 12);
+    assert.strictEqual(crossCalls, beforeJazzPage + 1,
+        "subsequent 'jazz' pagination must not be blocked after being superseded by 'blues'");
 
     // HTML fallback filters by era window and marks single-page exhaustion
     const envHtml = boot();
