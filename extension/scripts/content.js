@@ -3,51 +3,20 @@
 // ============================================================
 console.log("🌿 Wallgarden Extension content script loaded!");
 
-// Default settings (all ON by default, except blockClipThanks which is opt-in)
+// Default settings (all ON by default, except blockClipThanks and opt-in panels/comment filter)
 let settings = {
-    // Homepage
-    blockShorts: true,
-    blockBreakingNews: true,
-    blockTrending: true,
-    blockCommunityPosts: true,
-    blockPeopleAlsoWatched: true,
-    blockAds: true,
-    blockMoviesShows: true,
-    // Watch Page
-    blockMerch: true,
-    blockDonations: true,
-    blockShortsRemix: true,
-    blockChatReplay: true,
-    blockInfoCards: true,
-    blockClipThanks: false,
-    // Global
-    blockPremiumUpsell: true,
-    blockNotifPopup: true,
-    blockMusicUpsell: true,
-    // Heuristics
-    blockAllCaps: true,
-    blockPunctuation: true,
-    // Smart Blocklist
-    enableSmartBlock: true,
-    // Collapsible panels — these HIDE rather than BLOCK: the panel folds down to
-    // a title bar you can click to bring it back. Default off, so nothing moves
-    // until you ask it to.
-    collapseChat: false,
-    collapseRelated: false,
-    collapseComments: false,
-    // Comment filter — hides no-substance comments in place. Off by default;
-    // audit mode defaults ON so the first thing you see when you enable it is
-    // what it is actually catching, not a silently shorter comment section.
-    filterComments: false,
-    commentAuditMode: true
+    blockShorts: true, blockBreakingNews: true, blockTrending: true, blockCommunityPosts: true,
+    blockPeopleAlsoWatched: true, blockAds: true, blockMoviesShows: true,
+    blockMerch: true, blockDonations: true, blockShortsRemix: true, blockChatReplay: true,
+    blockInfoCards: true, blockClipThanks: false,
+    blockPremiumUpsell: true, blockNotifPopup: true, blockMusicUpsell: true,
+    blockAllCaps: true, blockPunctuation: true, enableSmartBlock: true,
+    collapseChat: false, collapseRelated: false, collapseComments: false,
+    filterComments: false, commentAuditMode: true
 };
 
 // Persistent blocklist data
-let blocklist = {
-    channels: [],       // Array of channel names (lowercase)
-    keywords: {},       // { keyword: hitCount } — weighted by rejection frequency
-    rejectionLog: []    // Array of { channel, title, timestamp }
-};
+let blocklist = { channels: [], keywords: {}, rejectionLog: [] };
 
 /** Fresh blocklist shape shared by load/migration paths. */
 function emptyBlocklist() {
@@ -510,12 +479,7 @@ function injectBlockMenuItem(listbox) {
     menuItem.className = 'wg-block-menu-item style-scope ytd-menu-popup-renderer';
     menuItem.setAttribute('role', 'option');
     menuItem.setAttribute('tabindex', '0');
-    menuItem.style.cssText = `
-        display: flex; align-items: center; gap: 12px;
-        padding: 10px 16px; cursor: pointer; min-height: 36px;
-        color: #ff5252; font-size: 14px;
-        border-top: 1px solid rgba(255,255,255,0.1);
-    `;
+    menuItem.style.cssText = 'display:flex;align-items:center;gap:12px;padding:10px 16px;cursor:pointer;min-height:36px;color:#ff5252;font-size:14px;border-top:1px solid rgba(255,255,255,0.1);';
     const iconSpan = document.createElement('span');
     iconSpan.style.fontSize = '16px';
     iconSpan.textContent = '🌿';
@@ -559,12 +523,7 @@ function injectSheetBlockItem(listContainer) {
     blockItem.className = 'wg-block-menu-item';
     blockItem.setAttribute('role', 'menuitem');
     blockItem.setAttribute('tabindex', '0');
-    blockItem.style.cssText = `
-        display: flex; align-items: center; gap: 16px;
-        padding: 12px 16px; cursor: pointer;
-        color: #ff5252; font-size: 14px; font-family: "Roboto","Arial",sans-serif;
-        border-top: 1px solid rgba(255,255,255,0.1);
-    `;
+    blockItem.style.cssText = 'display:flex;align-items:center;gap:16px;padding:12px 16px;cursor:pointer;color:#ff5252;font-size:14px;font-family:"Roboto","Arial",sans-serif;border-top:1px solid rgba(255,255,255,0.1);';
     blockItem.textContent = blockLabel;
 
     menuItem_clickHandler(blockItem, channelName, shortsTitle, activeTarget);
@@ -659,14 +618,7 @@ function injectInlineBlockIcon(videoEl, channelName) {
     btn.className = 'wg-inline-block';
     btn.textContent = '🚫';
     btn.title = `Block "${channelName}"`;
-    btn.style.cssText = `
-        background: none; border: none; cursor: pointer;
-        font-size: 16px; padding: 4px 6px; margin-right: 2px;
-        opacity: 0; transform: scale(0.7);
-        transition: opacity 0.25s ease, transform 0.25s ease;
-        border-radius: 50%; line-height: 1;
-        pointer-events: none;
-    `;
+    btn.style.cssText = 'background:none;border:none;cursor:pointer;font-size:16px;padding:4px 6px;margin-right:2px;opacity:0;transform:scale(0.7);transition:opacity 0.25s ease,transform 0.25s ease;border-radius:50%;line-height:1;pointer-events:none;';
 
     btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -794,17 +746,31 @@ function showBlockedBadge(element, label) {
     const badge = document.createElement('div');
     badge.className = 'wg-blocked-badge';
     badge.textContent = `🌿 Blocked: ${label}`;
-    badge.style.cssText = `
-        background: #1a1a1a; color: #4CAF50; padding: 8px 12px;
-        border: 1px solid #333; border-radius: 6px; font-size: 12px;
-        font-family: 'Inter', sans-serif; margin: 4px 0;
-    `;
+    badge.style.cssText = 'background:#1a1a1a;color:#4CAF50;padding:8px 12px;border:1px solid #333;border-radius:6px;font-size:12px;font-family:"Inter",sans-serif;margin:4px 0;';
     element.appendChild(badge);
 }
 
 // ============================================================
 //  CSS-Based Blocking
 // ============================================================
+const BLOCKING_CSS_RULES = [
+    ['blockShorts', '#shorts-inner-container, ytd-rich-shelf-renderer[is-shorts], ytd-reel-shelf-renderer, [is-shorts], ytd-reel-item-renderer, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2, grid-shelf-view-model, a[title="Shorts"], ytd-mini-guide-entry-renderer[aria-label="Shorts"], [tab-identifier="FEshorts"]'],
+    ['blockBreakingNews', 'ytd-rich-shelf-renderer[is-default-no-title]:has(#title-text:empty), #breaking-news-shelf, ytd-rich-shelf-renderer[icon="BREAKING_NEWS"]'],
+    ['blockTrending', 'a[title="Trending"], [tab-identifier="FEtrending"], ytd-rich-shelf-renderer:has(a[href="/feed/trending"])'],
+    ['blockCommunityPosts', 'ytd-post-renderer, ytd-backstage-post-thread-renderer, ytd-rich-item-renderer:has(ytd-post-renderer)'],
+    ['blockAds', 'ytd-banner-promo-renderer, ytd-statement-banner-renderer, ytd-in-feed-ad-layout-renderer, ytd-ad-slot-renderer, ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-promoted-video-renderer, #masthead-ad, .ytd-mealbar-promo-renderer, ytd-rich-item-renderer:has(ytd-ad-slot-renderer)'],
+    ['blockMoviesShows', 'ytd-rich-shelf-renderer:has(a[href*="/storefront"]), ytd-rich-shelf-renderer:has(a[href*="/feed/storefront"]), ytd-shelf-renderer:has(a[href*="/storefront"]), ytd-rich-shelf-renderer:has(span[title="Movies & TV"])'],
+    ['blockMerch', 'ytd-merch-shelf-renderer, ytd-product-details-renderer'],
+    ['blockDonations', 'ytd-donation-shelf-renderer, #donation-shelf, ytd-super-thanks-button-renderer, .ytd-donation-suggestion-renderer, tp-yt-paper-dialog:has(ytd-donation-shelf-renderer)'],
+    ['blockShortsRemix', 'ytd-reel-shelf-renderer'],
+    ['blockChatReplay', 'ytd-live-chat-frame, #chat-container, #chat'],
+    ['blockInfoCards', '.ytp-ce-element, .ytp-cards-teaser, .ytp-ce-covering-overlay, .ytp-ce-element-shadow, .ytp-endscreen-content, .annotation'],
+    ['blockClipThanks', 'ytd-button-renderer:has(button[aria-label="Clip"]), ytd-button-renderer:has(button[aria-label="Thanks"])'],
+    ['blockPremiumUpsell', 'ytd-mealbar-promo-renderer, tp-yt-paper-dialog:has(yt-upsell-dialog-renderer), yt-upsell-dialog-renderer, ytd-enforcement-message-view-model'],
+    ['blockNotifPopup', '.yt-notification-action-renderer, tp-yt-paper-dialog:has(yt-notification-permission-ui)'],
+    ['blockMusicUpsell', 'ytmusic-mealbar-promo-renderer, ytd-mealbar-promo-renderer:has(a[href*="music.youtube.com"])']
+];
+
 function applyBlockingCSS() {
     let styleEl = document.getElementById('wallgarden-css');
     if (!styleEl) {
@@ -812,167 +778,8 @@ function applyBlockingCSS() {
         styleEl.id = 'wallgarden-css';
         document.head.appendChild(styleEl);
     }
-
-    const rules = [];
-
-    // --- HOMEPAGE CLEANUP ---
-
-    if (settings.blockShorts) {
-        // --- SHORTS BLOCKING: Pure CSS, flat selectors only (no :has()) ---
-        // Direct element selectors — O(1) browser matching, zero performance cost
-        rules.push(`
-            #shorts-inner-container,
-            ytd-rich-shelf-renderer[is-shorts],
-            ytd-reel-shelf-renderer,
-            [is-shorts],
-            ytd-reel-item-renderer,
-            ytm-shorts-lockup-view-model,
-            ytm-shorts-lockup-view-model-v2,
-            grid-shelf-view-model,
-            a[title="Shorts"],
-            ytd-mini-guide-entry-renderer[aria-label="Shorts"],
-            [tab-identifier="FEshorts"]
-        `);
-    }
-
-    if (settings.blockBreakingNews) {
-        rules.push(`
-            ytd-rich-shelf-renderer[is-default-no-title]:has(#title-text:empty),
-            #breaking-news-shelf,
-            ytd-rich-shelf-renderer[icon="BREAKING_NEWS"]
-        `);
-    }
-
-    if (settings.blockTrending) {
-        rules.push(`
-            a[title="Trending"],
-            [tab-identifier="FEtrending"],
-            ytd-rich-shelf-renderer:has(a[href="/feed/trending"])
-        `);
-    }
-
-    if (settings.blockCommunityPosts) {
-        rules.push(`
-            ytd-post-renderer,
-            ytd-backstage-post-thread-renderer,
-            ytd-rich-item-renderer:has(ytd-post-renderer)
-        `);
-    }
-
-    // "People also watched" shelves are hidden by processShelves(): Chrome CSS
-    // has no :contains(), so text-matching shelves belong in the JS fallback.
-
-    if (settings.blockAds) {
-        rules.push(`
-            ytd-banner-promo-renderer,
-            ytd-statement-banner-renderer,
-            ytd-in-feed-ad-layout-renderer,
-            ytd-ad-slot-renderer,
-            ytd-promoted-sparkles-web-renderer,
-            ytd-display-ad-renderer,
-            ytd-promoted-video-renderer,
-            #masthead-ad,
-            .ytd-mealbar-promo-renderer,
-            ytd-rich-item-renderer:has(ytd-ad-slot-renderer)
-        `);
-    }
-
-    if (settings.blockMoviesShows) {
-        rules.push(`
-            ytd-rich-shelf-renderer:has(a[href*="/storefront"]),
-            ytd-rich-shelf-renderer:has(a[href*="/feed/storefront"]),
-            ytd-shelf-renderer:has(a[href*="/storefront"]),
-            ytd-rich-shelf-renderer:has(span[title="Movies & TV"])
-        `);
-    }
-
-    // --- WATCH PAGE CLEANUP ---
-
-    if (settings.blockMerch) {
-        rules.push(`
-            ytd-merch-shelf-renderer,
-            ytd-product-details-renderer
-        `);
-    }
-
-    if (settings.blockDonations) {
-        rules.push(`
-            ytd-donation-shelf-renderer,
-            #donation-shelf,
-            ytd-super-thanks-button-renderer,
-            .ytd-donation-suggestion-renderer,
-            tp-yt-paper-dialog:has(ytd-donation-shelf-renderer)
-        `);
-    }
-
-    if (settings.blockShortsRemix) {
-        // Text-based "Shorts remixing" shelves are handled by processShelves().
-        rules.push(`
-            ytd-reel-shelf-renderer
-        `);
-    }
-
-    if (settings.blockChatReplay) {
-        rules.push(`
-            ytd-live-chat-frame,
-            #chat-container,
-            #chat
-        `);
-    }
-
-    if (settings.blockInfoCards) {
-        rules.push(`
-            .ytp-ce-element,
-            .ytp-cards-teaser,
-            .ytp-ce-covering-overlay,
-            .ytp-ce-element-shadow,
-            .ytp-endscreen-content,
-            .annotation
-        `);
-    }
-
-    if (settings.blockClipThanks) {
-        rules.push(`
-            ytd-button-renderer:has(button[aria-label="Clip"]),
-            ytd-button-renderer:has(button[aria-label="Thanks"])
-        `);
-    }
-
-    // --- GLOBAL ANNOYANCES ---
-
-    if (settings.blockPremiumUpsell) {
-        rules.push(`
-            ytd-mealbar-promo-renderer,
-            tp-yt-paper-dialog:has(yt-upsell-dialog-renderer),
-            yt-upsell-dialog-renderer,
-            ytd-enforcement-message-view-model
-        `);
-    }
-
-    if (settings.blockNotifPopup) {
-        rules.push(`
-            .yt-notification-action-renderer,
-            tp-yt-paper-dialog:has(yt-notification-permission-ui)
-        `);
-    }
-
-    if (settings.blockMusicUpsell) {
-        rules.push(`
-            ytmusic-mealbar-promo-renderer,
-            ytd-mealbar-promo-renderer:has(a[href*="music.youtube.com"])
-        `);
-    }
-
-    // Build final CSS — each rule gets its own declaration block
-    // so one invalid selector can't break everything else
-    if (rules.length > 0) {
-        styleEl.textContent = rules
-            .map(r => `${r.trim()} { display: none !important; }`)
-            .join('\n');
-    } else {
-        styleEl.textContent = '';
-    }
-
+    const rules = BLOCKING_CSS_RULES.filter(([k]) => settings[k]).map(([, sel]) => `${sel} { display: none !important; }`);
+    styleEl.textContent = rules.join('\n');
     applyCollapsibleCSS();
 }
 
@@ -985,29 +792,9 @@ function applyBlockingCSS() {
 // but you still want it reachable, so it earns a fold rather than a delete.
 
 const COLLAPSIBLE_PANELS = [
-    {
-        key: 'collapseChat',
-        cls: 'wg-collapsed-chat',
-        label: 'Live chat',
-        // #chat-container wraps the frame on watch pages; ytd-live-chat-frame
-        // is the frame itself, which is what survives on some layouts.
-        hostSelector: '#chat-container, ytd-live-chat-frame#chat',
-    },
-    {
-        key: 'collapseRelated',
-        cls: 'wg-collapsed-related',
-        label: 'Suggested videos',
-        hostSelector: '#related, ytd-watch-next-secondary-results-renderer',
-    },
-    {
-        key: 'collapseComments',
-        cls: 'wg-collapsed-comments',
-        label: 'Comments',
-        // ytd-comments#comments is the watch-page section. Qualify by tag: a bare
-        // #comments also matches the comments box inside the Shorts player, where
-        // our bar has nowhere sensible to sit.
-        hostSelector: 'ytd-comments#comments',
-    },
+    { key: 'collapseChat', cls: 'wg-collapsed-chat', label: 'Live chat', hostSelector: '#chat-container, ytd-live-chat-frame#chat' },
+    { key: 'collapseRelated', cls: 'wg-collapsed-related', label: 'Suggested videos', hostSelector: '#related, ytd-watch-next-secondary-results-renderer' },
+    { key: 'collapseComments', cls: 'wg-collapsed-comments', label: 'Comments', hostSelector: 'ytd-comments#comments' }
 ];
 
 function applyCollapsibleCSS() {
@@ -1017,56 +804,17 @@ function applyCollapsibleCSS() {
         el.id = 'wallgarden-collapse-css';
         document.head.appendChild(el);
     }
-
-    el.textContent = `
-        .wg-collapse-bar {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            width: 100%;
-            box-sizing: border-box;
-            padding: 8px 12px;
-            margin-bottom: 8px;
-            background: var(--yt-spec-badge-chip-background, rgba(255,255,255,0.08));
-            border: 1px solid var(--yt-spec-10-percent-layer, rgba(255,255,255,0.1));
-            border-radius: 10px;
-            color: var(--yt-spec-text-primary, #f1f1f1);
-            font-family: "Roboto", Arial, sans-serif;
-            font-size: 13px;
-            font-weight: 500;
-            cursor: pointer;
-            user-select: none;
-        }
-        .wg-collapse-bar:hover {
-            background: var(--yt-spec-10-percent-layer, rgba(255,255,255,0.14));
-        }
-        .wg-collapse-bar .wg-chevron {
-            transition: transform 0.18s ease;
-            font-size: 11px;
-            opacity: 0.75;
-        }
-        .wg-collapse-bar .wg-hint {
-            margin-left: auto;
-            font-size: 11px;
-            font-weight: 400;
-            opacity: 0.55;
-        }
-        /* Collapsed: fold the panel body away but leave our bar (and the host
-           element) in the DOM, so YouTube keeps updating it and one click
-           brings it straight back.
-           Every selector in the list needs its own html.<cls> prefix — a comma
-           list does NOT inherit it, and an unprefixed selector here would hide
-           the panel permanently whether it was collapsed or not. */
-        ${COLLAPSIBLE_PANELS.map(p => `
-        ${p.hostSelector.split(',')
-            .map(s => `html.${p.cls} ${s.trim()} > *:not(.wg-collapse-bar)`)
-            .join(',\n        ')} {
-            display: none !important;
-        }
-        html.${p.cls} .wg-collapse-bar[data-wg-panel="${p.key}"] .wg-chevron {
-            transform: rotate(-90deg);
-        }`).join('\n')}
-    `;
+    const perPanel = COLLAPSIBLE_PANELS.map(p =>
+        `${p.hostSelector.split(',').map(s => `html.${p.cls} ${s.trim()} > *:not(.wg-collapse-bar)`).join(', ')} { display: none !important; } ` +
+        `html.${p.cls} .wg-collapse-bar[data-wg-panel="${p.key}"] .wg-chevron { transform: rotate(-90deg); }`
+    ).join('\n');
+    el.textContent = [
+        '.wg-collapse-bar { display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box; padding: 8px 12px; margin-bottom: 8px; background: var(--yt-spec-badge-chip-background, rgba(255,255,255,0.08)); border: 1px solid var(--yt-spec-10-percent-layer, rgba(255,255,255,0.1)); border-radius: 10px; color: var(--yt-spec-text-primary, #f1f1f1); font-family: "Roboto", Arial, sans-serif; font-size: 13px; font-weight: 500; cursor: pointer; user-select: none; }',
+        '.wg-collapse-bar:hover { background: var(--yt-spec-10-percent-layer, rgba(255,255,255,0.14)); }',
+        '.wg-collapse-bar .wg-chevron { transition: transform 0.18s ease; font-size: 11px; opacity: 0.75; }',
+        '.wg-collapse-bar .wg-hint { margin-left: auto; font-size: 11px; font-weight: 400; opacity: 0.55; }',
+        perPanel
+    ].join('\n');
 }
 
 /** Put a click-to-toggle bar at the top of each collapsible panel. */
@@ -1358,78 +1106,20 @@ function applyCommentFilterCSS() {
         el.id = 'wallgarden-comment-filter-css';
         document.head.appendChild(el);
     }
-    el.textContent = `
-        /* Filtering is CSS over a class, never a DOM removal: turning the
-           setting off restores every comment with no re-scrape. */
-        html.wg-cf-on ytd-comment-thread-renderer.wg-comment-filtered {
-            display: none !important;
-        }
-        /* Audit mode: show the filtered comments, marked, so false positives
-           are inspectable instead of invisible. */
-        html.wg-cf-on.wg-cf-audit ytd-comment-thread-renderer.wg-comment-filtered {
-            display: block !important;
-            opacity: 0.6;
-            outline: 1px dashed rgba(255, 138, 128, 0.7);
-            border-radius: 8px;
-            padding: 6px 8px;
-            margin: 4px 0;
-        }
-        html.wg-cf-on.wg-cf-audit ytd-comment-thread-renderer.wg-comment-filtered:hover {
-            opacity: 1;
-        }
-        .wg-cf-tag {
-            display: none;
-            align-items: center;
-            gap: 8px;
-            margin-bottom: 4px;
-            font-family: "Roboto", Arial, sans-serif;
-            font-size: 11px;
-            color: rgba(255, 138, 128, 0.95);
-        }
-        html.wg-cf-on.wg-cf-audit ytd-comment-thread-renderer.wg-comment-filtered .wg-cf-tag {
-            display: flex;
-        }
-        .wg-cf-tag button {
-            background: rgba(255,255,255,0.1);
-            border: 1px solid rgba(255,255,255,0.2);
-            color: var(--yt-spec-text-primary, #f1f1f1);
-            border-radius: 999px;
-            padding: 2px 10px;
-            font-size: 11px;
-            cursor: pointer;
-        }
-        .wg-cf-tag button:hover { background: rgba(255,255,255,0.2); }
-        .wg-cf-bar {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            flex-wrap: wrap;
-            width: 100%;
-            box-sizing: border-box;
-            padding: 8px 12px;
-            margin-bottom: 8px;
-            background: var(--yt-spec-badge-chip-background, rgba(255,255,255,0.08));
-            border: 1px solid var(--yt-spec-10-percent-layer, rgba(255,255,255,0.1));
-            border-radius: 10px;
-            color: var(--yt-spec-text-primary, #f1f1f1);
-            font-family: "Roboto", Arial, sans-serif;
-            font-size: 12px;
-        }
-        html:not(.wg-cf-on) .wg-cf-bar { display: none; }
-        .wg-cf-bar .wg-cf-breakdown { opacity: 0.6; font-size: 11px; }
-        .wg-cf-bar button {
-            margin-left: auto;
-            background: rgba(255,255,255,0.1);
-            border: 1px solid rgba(255,255,255,0.2);
-            color: inherit;
-            border-radius: 999px;
-            padding: 3px 12px;
-            font-size: 11px;
-            font-weight: 500;
-            cursor: pointer;
-        }
-        .wg-cf-bar button:hover { background: rgba(255,255,255,0.2); }
-    `;
+    el.textContent = [
+        'html.wg-cf-on ytd-comment-thread-renderer.wg-comment-filtered { display: none !important; }',
+        'html.wg-cf-on.wg-cf-audit ytd-comment-thread-renderer.wg-comment-filtered { display: block !important; opacity: 0.6; outline: 1px dashed rgba(255, 138, 128, 0.7); border-radius: 8px; padding: 6px 8px; margin: 4px 0; }',
+        'html.wg-cf-on.wg-cf-audit ytd-comment-thread-renderer.wg-comment-filtered:hover { opacity: 1; }',
+        '.wg-cf-tag { display: none; align-items: center; gap: 8px; margin-bottom: 4px; font-family: "Roboto", Arial, sans-serif; font-size: 11px; color: rgba(255, 138, 128, 0.95); }',
+        'html.wg-cf-on.wg-cf-audit ytd-comment-thread-renderer.wg-comment-filtered .wg-cf-tag { display: flex; }',
+        '.wg-cf-tag button { background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: var(--yt-spec-text-primary, #f1f1f1); border-radius: 999px; padding: 2px 10px; font-size: 11px; cursor: pointer; }',
+        '.wg-cf-tag button:hover { background: rgba(255,255,255,0.2); }',
+        '.wg-cf-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; width: 100%; box-sizing: border-box; padding: 8px 12px; margin-bottom: 8px; background: var(--yt-spec-badge-chip-background, rgba(255,255,255,0.08)); border: 1px solid var(--yt-spec-10-percent-layer, rgba(255,255,255,0.1)); border-radius: 10px; color: var(--yt-spec-text-primary, #f1f1f1); font-family: "Roboto", Arial, sans-serif; font-size: 12px; }',
+        'html:not(.wg-cf-on) .wg-cf-bar { display: none; }',
+        '.wg-cf-bar .wg-cf-breakdown { opacity: 0.6; font-size: 11px; }',
+        '.wg-cf-bar button { margin-left: auto; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: inherit; border-radius: 999px; padding: 3px 12px; font-size: 11px; font-weight: 500; cursor: pointer; }',
+        '.wg-cf-bar button:hover { background: rgba(255,255,255,0.2); }'
+    ].join('\n');
 }
 
 function syncCommentFilterClasses() {
@@ -1615,91 +1305,85 @@ function processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shel
 
 const MAX_PENDING_OBSERVER_NODES = 500;
 let _unifiedObserverStarted = false;
+
+function runWatchPageMaintenance() {
+    if (settings.filterComments) filterComments();
+    if (!location.pathname.startsWith('/watch')) return;
+    const missingBar = COLLAPSIBLE_PANELS.some(p => {
+        const host = document.querySelector(p.hostSelector);
+        return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
+    });
+    if (missingBar) injectCollapseBars();
+    ensureWatchPageButton();
+    if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
+}
+
+function collectObserverMutations(mutations, state) {
+    let sawRelevant = false;
+    for (let i = 0; i < mutations.length; i++) {
+        const target = mutations[i].target;
+        if (isIgnoredPlayerMutation(target)) continue;
+        if (target && target.closest && target.closest('.wg-save-wrap, .wg-collapse-bar')) continue;
+        sawRelevant = true;
+        if (document.hidden) {
+            state.needsVisibilityRescan = true;
+            state.pendingAddedNodes = [];
+            continue;
+        }
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+            const node = added[j];
+            if (!node || node.nodeType !== Node.ELEMENT_NODE) continue;
+            if (state.pendingAddedNodes.length < MAX_PENDING_OBSERVER_NODES) state.pendingAddedNodes.push(node);
+            else state.needsVisibilityRescan = true;
+        }
+    }
+    return sawRelevant;
+}
+
+function rescanVisiblePage() {
+    processVideos(document.querySelectorAll(WG_VIDEO_CARD_SELECTORS));
+    processShelves(document.querySelectorAll(WG_SHELF_SELECTORS));
+    if (typeof observeFypCardElements === 'function') {
+        observeFypCardElements(document.querySelectorAll(WG_VIDEO_CARD_SELECTORS));
+    }
+    if (location.pathname.startsWith('/watch') || settings.filterComments) runWatchPageMaintenance();
+}
+
 function startObserver() {
     if (_unifiedObserverStarted) return;
     _unifiedObserverStarted = true;
-    const videoSelectors = WG_VIDEO_CARD_SELECTORS;
-    const fypCardSelectors = WG_VIDEO_CARD_SELECTORS;
-    const shelfSelectors = WG_SHELF_SELECTORS;
-    let pendingAddedNodes = [], rafId = null, watchMaintTimer = null, needsVisibilityRescan = false;
-
-    const runPageMaintenance = () => {
-        watchMaintTimer = null;
-        if (settings.filterComments) filterComments();
-        if (!location.pathname.startsWith('/watch')) return;
-        const missingBar = COLLAPSIBLE_PANELS.some(p => {
-            const host = document.querySelector(p.hostSelector);
-            return host && !host.querySelector(`:scope > .wg-collapse-bar[data-wg-panel="${p.key}"]`);
-        });
-        if (missingBar) injectCollapseBars();
-        ensureWatchPageButton();
-        if (typeof _refreshVideoWatchTracker === 'function') _refreshVideoWatchTracker();
-    };
+    const state = { pendingAddedNodes: [], rafId: null, watchMaintTimer: null, needsVisibilityRescan: false };
 
     const observer = new MutationObserver((mutations) => {
-        let sawNonPlayerMutation = false;
-        for (let i = 0; i < mutations.length; i++) {
-            const mutation = mutations[i];
-            if (isIgnoredPlayerMutation(mutation.target)) continue;
-            if (mutation.target && mutation.target.closest && mutation.target.closest('.wg-save-wrap, .wg-collapse-bar')) continue;
-            sawNonPlayerMutation = true;
-            if (document.hidden) {
-                needsVisibilityRescan = true;
-                if (pendingAddedNodes.length > 0) pendingAddedNodes = [];
-                continue;
-            }
-            for (let j = 0; j < mutation.addedNodes.length; j++) {
-                const node = mutation.addedNodes[j];
-                if (node && node.nodeType === Node.ELEMENT_NODE) {
-                    if (pendingAddedNodes.length < MAX_PENDING_OBSERVER_NODES) {
-                        pendingAddedNodes.push(node);
-                    } else {
-                        needsVisibilityRescan = true;
-                    }
-                }
-            }
-        }
-        if (!sawNonPlayerMutation || document.hidden) return;
-        if (!rafId && pendingAddedNodes.length > 0) {
-            rafId = requestAnimationFrame(() => {
-                const nodes = pendingAddedNodes;
-                pendingAddedNodes = [];
-                rafId = null;
-                processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shelfSelectors);
+        if (!collectObserverMutations(mutations, state) || document.hidden) return;
+        if (!state.rafId && state.pendingAddedNodes.length > 0) {
+            state.rafId = requestAnimationFrame(() => {
+                const nodes = state.pendingAddedNodes;
+                state.pendingAddedNodes = [];
+                state.rafId = null;
+                processAddedObserverNodes(nodes, WG_VIDEO_CARD_SELECTORS, WG_VIDEO_CARD_SELECTORS, WG_SHELF_SELECTORS);
             });
         }
-        if (!watchMaintTimer && (location.pathname.startsWith('/watch') || settings.filterComments)) {
-            watchMaintTimer = setTimeout(runPageMaintenance, 300);
+        if (!state.watchMaintTimer && (location.pathname.startsWith('/watch') || settings.filterComments)) {
+            state.watchMaintTimer = setTimeout(() => { state.watchMaintTimer = null; runWatchPageMaintenance(); }, 300);
         }
     });
 
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
-            if (pendingAddedNodes.length > 0) {
-                pendingAddedNodes = [];
-                needsVisibilityRescan = true;
-            }
+            if (state.pendingAddedNodes.length > 0) { state.pendingAddedNodes = []; state.needsVisibilityRescan = true; }
             return;
         }
-        if (needsVisibilityRescan) {
-            needsVisibilityRescan = false;
-            processVideos(document.querySelectorAll(videoSelectors));
-            processShelves(document.querySelectorAll(shelfSelectors));
-            if (typeof observeFypCardElements === 'function') {
-                observeFypCardElements(document.querySelectorAll(fypCardSelectors));
-            }
-            if (location.pathname.startsWith('/watch') || settings.filterComments) runPageMaintenance();
-        }
+        if (state.needsVisibilityRescan) { state.needsVisibilityRescan = false; rescanVisiblePage(); }
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
-    processVideos(document.querySelectorAll(videoSelectors));
-    processShelves(document.querySelectorAll(shelfSelectors));
-    if (location.pathname.startsWith('/watch') || settings.filterComments) runPageMaintenance();
+    rescanVisiblePage();
 
     setInterval(() => {
         if (location.pathname !== '/' || document.hidden) return;
-        const unprocessed = Array.from(document.querySelectorAll(videoSelectors))
+        const unprocessed = Array.from(document.querySelectorAll(WG_VIDEO_CARD_SELECTORS))
             .filter(card => !isCardAlreadyEvaluated(card) && card.style.display !== 'none');
         if (unprocessed.length > 0) processVideos(unprocessed);
     }, 5000);
@@ -2541,21 +2225,12 @@ function wgToast(message) {
     if (!container) {
         container = document.createElement('div');
         container.id = 'wg-toast-container';
-        container.style.cssText = `
-            position: fixed; bottom: 24px; right: 24px; z-index: 999999;
-            display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
-            pointer-events: none;
-        `;
+        container.style.cssText = 'position:fixed;bottom:24px;right:24px;z-index:999999;display:flex;flex-direction:column;gap:8px;align-items:flex-end;pointer-events:none;';
         document.body.appendChild(container);
     }
     const toast = document.createElement('div');
     toast.textContent = message;
-    toast.style.cssText = `
-        background: #0f1a12; color: #d7f5df; padding: 10px 16px;
-        border: 1px solid #2e7d46; border-radius: 10px; font-size: 13px;
-        font-family: "Roboto", Arial, sans-serif; box-shadow: 0 6px 20px rgba(0,0,0,0.4);
-        opacity: 0; transform: translateY(8px); transition: opacity .2s ease, transform .2s ease;
-    `;
+    toast.style.cssText = 'background:#0f1a12;color:#d7f5df;padding:10px 16px;border:1px solid #2e7d46;border-radius:10px;font-size:13px;font-family:"Roboto",Arial,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.4);opacity:0;transform:translateY(8px);transition:opacity .2s ease,transform .2s ease;';
     container.appendChild(toast);
     requestAnimationFrame(() => {
         toast.style.opacity = '1';
@@ -2621,23 +2296,12 @@ function openSaveMenu(anchorBtn) {
 
     const menu = document.createElement('div');
     menu.className = 'wg-save-menu';
-    menu.style.cssText = `
-        position: fixed; z-index: 999999;
-        top: ${Math.round(rect.bottom + 6)}px; left: ${Math.round(rect.right - 260)}px;
-        width: 260px; max-height: 360px; overflow-y: auto;
-        background: #212121; color: #f1f1f1; border: 1px solid rgba(255,255,255,0.12);
-        border-radius: 12px; padding: 6px; box-shadow: 0 8px 24px rgba(0,0,0,0.5);
-        font-family: "Roboto", Arial, sans-serif; font-size: 14px;
-    `;
+    menu.style.cssText = `position:fixed;z-index:999999;top:${Math.round(rect.bottom + 6)}px;left:${Math.round(rect.right - 260)}px;width:260px;max-height:360px;overflow-y:auto;background:#212121;color:#f1f1f1;border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:6px;box-shadow:0 8px 24px rgba(0,0,0,0.5);font-family:"Roboto",Arial,sans-serif;font-size:14px;`;
 
     const makeRow = ({ icon, label, count, onClick, color }) => {
         const row = document.createElement('div');
         row.setAttribute('role', 'menuitem');
-        row.style.cssText = `
-            display: flex; align-items: center; gap: 10px; padding: 9px 12px;
-            border-radius: 8px; cursor: pointer; white-space: nowrap;
-            ${color ? `color: ${color};` : ''}
-        `;
+        row.style.cssText = `display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;cursor:pointer;white-space:nowrap;${color ? `color:${color};` : ''}`;
         const iconEl = document.createElement('span');
         iconEl.style.fontSize = '16px';
         iconEl.textContent = icon;
@@ -2749,31 +2413,18 @@ function ensureWatchPageButton() {
 
     const wrap = document.createElement('div');
     wrap.className = 'wg-save-wrap';
-    wrap.style.cssText = `
-        display: inline-flex; align-items: stretch; margin-left: 8px;
-        border-radius: 18px; overflow: hidden; vertical-align: middle;
-        font-family: "Roboto", Arial, sans-serif;
-    `;
+    wrap.style.cssText = 'display:inline-flex;align-items:stretch;margin-left:8px;border-radius:18px;overflow:hidden;vertical-align:middle;font-family:"Roboto",Arial,sans-serif;';
 
     const main = document.createElement('button');
     main.className = 'wg-save-main';
     main.title = 'Save this video to Wallgarden watchlist';
-    main.style.cssText = `
-        display: inline-flex; align-items: center; gap: 8px;
-        background: rgba(255,255,255,0.1); color: var(--yt-spec-text-primary, #f1f1f1);
-        border: none; cursor: pointer; height: 36px; padding: 0 14px 0 14px;
-        font-size: 14px; font-weight: 500; line-height: 36px;
-    `;
+    main.style.cssText = 'display:inline-flex;align-items:center;gap:8px;background:rgba(255,255,255,0.1);color:var(--yt-spec-text-primary,#f1f1f1);border:none;cursor:pointer;height:36px;padding:0 14px;font-size:14px;font-weight:500;line-height:36px;';
     main.innerHTML = `<span class="wg-save-icon" style="font-size:15px;">🌿</span><span class="wg-save-label">Save</span>`;
 
     const caret = document.createElement('button');
     caret.className = 'wg-save-caret';
     caret.title = 'Choose a playlist / open dashboard';
-    caret.style.cssText = `
-        background: rgba(255,255,255,0.1); color: var(--yt-spec-text-primary, #f1f1f1);
-        border: none; border-left: 1px solid rgba(0,0,0,0.25); cursor: pointer;
-        height: 36px; padding: 0 10px; font-size: 11px;
-    `;
+    caret.style.cssText = 'background:rgba(255,255,255,0.1);color:var(--yt-spec-text-primary,#f1f1f1);border:none;border-left:1px solid rgba(0,0,0,0.25);cursor:pointer;height:36px;padding:0 10px;font-size:11px;';
     caret.textContent = '▾';
 
     [main, caret].forEach(b => {
@@ -2830,13 +2481,7 @@ function injectInlineSaveIcon(videoEl, meta) {
     btn.className = 'wg-inline-save';
     btn.textContent = appState.savedVideoIds.has(meta.videoId) ? '🌿' : '＋';
     btn.title = 'Save to Wallgarden';
-    btn.style.cssText = `
-        background: none; border: none; cursor: pointer;
-        font-size: 15px; padding: 4px 6px; margin-right: 2px;
-        opacity: 0; transform: scale(0.7);
-        transition: opacity 0.25s ease, transform 0.25s ease;
-        border-radius: 50%; line-height: 1; pointer-events: none;
-    `;
+    btn.style.cssText = 'background:none;border:none;cursor:pointer;font-size:15px;padding:4px 6px;margin-right:2px;opacity:0;transform:scale(0.7);transition:opacity 0.25s ease,transform 0.25s ease;border-radius:50%;line-height:1;pointer-events:none;';
 
     btn.addEventListener('click', (e) => {
         e.preventDefault();

@@ -178,6 +178,65 @@ function slimVideo(ev) {
     return v;
 }
 
+function buildFypAvoidFields(ev, t) {
+    const avoided = {};
+    (ev.items || []).forEach(item => {
+        if (item && item.videoId) {
+            avoided[item.videoId] = {
+                t: item.t || t,
+                channelName: item.channelName || "",
+                title: item.title || "",
+                reason: "fyp_unclicked"
+            };
+        }
+    });
+    return Object.keys(avoided).length ? { avoided } : null;
+}
+
+function buildLikedSyncFields(ev, t) {
+    const ratings = {};
+    for (const v of (ev.videos || [])) {
+        if (v && v.id) {
+            ratings[v.id] = { r: 5, t, v: slimVideo({ ...v, videoId: v.id }) };
+        }
+    }
+    return Object.keys(ratings).length ? { ratings } : null;
+}
+
+function buildSaveSyncFields(ev, id, t, v) {
+    if (!id) return null;
+    if (ev.playlistId) {
+        return {
+            playlists: {
+                [ev.playlistId]: {
+                    name: ev.playlistName || "",
+                    deleted: false,
+                    t: 0,
+                    videos: { [id]: { p: 1, t, v } }
+                }
+            }
+        };
+    }
+    return { queue: { [id]: { p: 1, t, v } } };
+}
+
+function buildBlockChannelFields(ev, t) {
+    if (!ev.channelName && !ev.channelId) return null;
+    const key = ev.channelId
+        ? String(ev.channelId).trim()
+        : String(ev.channelName).trim().toLowerCase();
+    return {
+        blocked_channels: {
+            [key]: {
+                name: String(ev.channelName || ""),
+                id: String(ev.channelId || ""),
+                t,
+                blocked: true
+            }
+        }
+    };
+}
+
 /**
  * Translate a YouTube action into the server's timestamped sync shape.
  * Ratings: r = 5 like / -5 dislike / 0 cleared. Queue: p = 1 present / 0 removed.
@@ -191,90 +250,32 @@ function buildSyncFields(ev) {
 
     switch (ev.action) {
         case "LIKE":
-            if (!id) return null;
-            return { ratings: { [id]: { r: 5, t, v } } };
+            return id ? { ratings: { [id]: { r: 5, t, v } } } : null;
         case "DISLIKE":
-            if (!id) return null;
-            return { ratings: { [id]: { r: -5, t, v } } };
+            return id ? { ratings: { [id]: { r: -5, t, v } } } : null;
         case "NOT_INTERESTED":
-            if (!id) return null;
-            return {
+            return id ? {
                 ratings: { [id]: { r: -5, t, v } },
                 avoided: { [id]: { t, channelName: ev.channelName || "", reason: "not_interested" } }
-            };
-        case "FYP_AVOID_BATCH": {
-            const avoided = {};
-            (ev.items || []).forEach(item => {
-                if (item && item.videoId) {
-                    avoided[item.videoId] = {
-                        t: item.t || t,
-                        channelName: item.channelName || "",
-                        title: item.title || "",
-                        reason: "fyp_unclicked"
-                    };
-                }
-            });
-            return Object.keys(avoided).length ? { avoided } : null;
-        }
-        case "LIKED_SYNC_BATCH": {
-            // The Liked Videos playlist scrape: every visible row is a like, so
-            // it lands as r=5 with its full metadata (no per-video timestamps
-            // available — one batch timestamp for all).
-            const ratings = {};
-            for (const v of (ev.videos || [])) {
-                if (v && v.id) {
-                    ratings[v.id] = { r: 5, t, v: slimVideo({ ...v, videoId: v.id }) };
-                }
-            }
-            return Object.keys(ratings).length ? { ratings } : null;
-        }
+            } : null;
+        case "FYP_AVOID_BATCH":
+            return buildFypAvoidFields(ev, t);
+        case "LIKED_SYNC_BATCH":
+            return buildLikedSyncFields(ev, t);
         case "UNLIKE":
         case "UNDISLIKE":
-            if (!id) return null;
-            return { ratings: { [id]: { r: 0, t, v } } };
+            return id ? { ratings: { [id]: { r: 0, t, v } } } : null;
         case "WATCHED":
-            if (!id) return null;
-            return { watched: { [id]: t } };
+            return id ? { watched: { [id]: t } } : null;
         case "WATCHLIST_ADD":
         case "PLAYLIST_SAVE":
-            if (!id) return null;
-            return { queue: { [id]: { p: 1, t, v } } };
+            return id ? { queue: { [id]: { p: 1, t, v } } } : null;
         case "WALLGARDEN_SAVE":
-            if (!id) return null;
-            if (ev.playlistId) {
-                return {
-                    playlists: {
-                        [ev.playlistId]: {
-                            name: ev.playlistName || "",
-                            deleted: false,
-                            t: 0,
-                            videos: { [id]: { p: 1, t, v } }
-                        }
-                    }
-                };
-            }
-            return { queue: { [id]: { p: 1, t, v } } };
+            return buildSaveSyncFields(ev, id, t, v);
         case "WATCHLIST_REMOVE":
-            if (!id) return null;
-            return { queue: { [id]: { p: 0, t, v } } };
-        case "BLOCK_CHANNEL": {
-            if (!ev.channelName && !ev.channelId) return null;
-            // Same key rule as app.js blockedChannelKey(): a channel id is
-            // case-sensitive, only a name-only fallback is lowercased.
-            const key = ev.channelId
-                ? String(ev.channelId).trim()
-                : String(ev.channelName).trim().toLowerCase();
-            return {
-                blocked_channels: {
-                    [key]: {
-                        name: String(ev.channelName || ""),
-                        id: String(ev.channelId || ""),
-                        t,
-                        blocked: true
-                    }
-                }
-            };
-        }
+            return id ? { queue: { [id]: { p: 0, t, v } } } : null;
+        case "BLOCK_CHANNEL":
+            return buildBlockChannelFields(ev, t);
         default:
             return null;
     }
