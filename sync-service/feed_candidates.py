@@ -51,6 +51,7 @@ _INDEX_SPECS = (
 _client = None
 _client_lock = threading.Lock()
 _ensured_indexes: set[str] = set()
+_skipped_duplicate_indexes: set[str] = set()
 
 
 def _get_collection():
@@ -67,12 +68,13 @@ def _get_collection():
         return _client[DB_NAME][COLLECTION]
 
 
-def _ensure_indexes(col) -> bool:
+def _ensure_indexes(col, *, strict: bool = False) -> bool:
     """Create feed_candidates indexes once on the write path.
 
-    Returns True when all indexes are ensured (or skipped permanently due to
-    legacy duplicates). Returns False on transient failures so callers do not
-    execute unindexed writes before Mongo recovers.
+    In normal mode (`strict=False`), permanent duplicate-key errors are recorded
+    in `_skipped_duplicate_indexes` so writes continue, while transient errors
+    return False to block unindexed writes. In `strict=True` repair mode, every
+    index not in `_ensured_indexes` is retried and any failure returns False.
     """
     from pymongo.errors import DuplicateKeyError
 
@@ -80,48 +82,76 @@ def _ensure_indexes(col) -> bool:
         for name, keys, kwargs in _INDEX_SPECS:
             if name in _ensured_indexes:
                 continue
+            if not strict and name in _skipped_duplicate_indexes:
+                continue
             try:
                 col.create_index(keys, **kwargs)
                 _ensured_indexes.add(name)
+                _skipped_duplicate_indexes.discard(name)
             except Exception as exc:
-                if isinstance(exc, DuplicateKeyError) or getattr(exc, "code", None) == 11000:
-                    _ensured_indexes.add(name)
+                is_dup = isinstance(exc, DuplicateKeyError) or getattr(exc, "code", None) == 11000
+                if is_dup and not strict:
+                    _skipped_duplicate_indexes.add(name)
                     logging.getLogger(__name__).warning(
                         "feed_candidates index %s creation skipped (duplicates): %s", keys, exc
                     )
                 else:
+                    if is_dup:
+                        _skipped_duplicate_indexes.discard(name)
                     logging.getLogger(__name__).warning(
                         "feed_candidates index %s creation failed (will retry): %s", keys, exc
                     )
                     return False
-        return True
+        return all(name in _ensured_indexes for name, _, _ in _INDEX_SPECS) if strict else True
 
 
-def deduplicate_candidates(col=None) -> dict:
-    """Remove legacy duplicate (video_id, topic, form) rows keeping the latest and re-ensure indexes."""
-    target = col if col is not None else _get_collection()
-    winners: dict[tuple[str, str, str], tuple[int, str, object]] = {}
-    drop_ids = []
+def _scan_duplicate_losers(target) -> list[tuple[object, object, object]]:
+    """Return `(doc_id, observed_t, observed_received_at)` tuples for older duplicate rows."""
+    winners: dict[tuple[str, str, str], tuple[int, str, object, object, object]] = {}
+    losers: list[tuple[object, object, object]] = []
     for doc in target.find({}, {"video_id": 1, "topic": 1, "form": 1, "t": 1, "received_at": 1}):
         key = (
             _clean_str(doc.get("video_id"), 32),
             _clean_str(doc.get("topic"), 120),
             _clean_str(doc.get("form"), 40),
         )
-        rank = (_as_epoch_ms(doc.get("t")), str(doc.get("received_at") or ""), doc.get("_id"))
+        obs_t = doc.get("t")
+        obs_ra = doc.get("received_at")
+        entry = (_as_epoch_ms(obs_t), str(obs_ra or ""), doc.get("_id"), obs_t, obs_ra)
         prev = winners.get(key)
         if prev is None:
-            winners[key] = rank
-        elif rank[:2] >= prev[:2]:
-            drop_ids.append(prev[2])
-            winners[key] = rank
+            winners[key] = entry
+        elif entry[:2] >= prev[:2]:
+            losers.append((prev[2], prev[3], prev[4]))
+            winners[key] = entry
         else:
-            drop_ids.append(rank[2])
-    if drop_ids:
-        target.delete_many({"_id": {"$in": drop_ids}})
-    with _client_lock:
-        _ensured_indexes.discard("video_topic_form_unique")
-    return {"deleted": len(drop_ids), "indexes_ready": _ensure_indexes(target)}
+            losers.append((entry[2], entry[3], entry[4]))
+    return losers
+
+
+def deduplicate_candidates(col=None, max_passes: int = 3) -> dict:
+    """Conditionally delete older duplicate (video_id, topic, form) rows and strictly ensure indexes."""
+    target = col if col is not None else _get_collection()
+    total_deleted = 0
+    indexes_ready = False
+    missed_delete = False
+    for _ in range(max(1, max_passes)):
+        losers = _scan_duplicate_losers(target)
+        missed_delete = False
+        for doc_id, obs_t, obs_ra in losers:
+            res = target.delete_one({"_id": doc_id, "t": obs_t, "received_at": obs_ra})
+            deleted = getattr(res, "deleted_count", 0)
+            total_deleted += deleted
+            if deleted == 0:
+                missed_delete = True
+        if missed_delete:
+            continue
+        if _ensure_indexes(target, strict=True):
+            indexes_ready = True
+            break
+    if not indexes_ready and missed_delete:
+        indexes_ready = _ensure_indexes(target, strict=True)
+    return {"deleted": total_deleted, "indexes_ready": indexes_ready}
 
 
 def _as_unit_float(value, default: float = 0.0) -> float:
@@ -315,18 +345,26 @@ def aggregate_feed(rows, days: int, now_ms: int | None = None) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Finance-feed yield from the Wallgarden discovery-candidate ledger (read-only)."
+        description=(
+            "Report finance-feed yield from the Wallgarden discovery-candidate ledger "
+            "(read-only by default; --dedup modifies the collection)."
+        )
     )
     parser.add_argument("--days", type=int, default=14, help="window in days (default 14)")
-    parser.add_argument("--dedup", action="store_true", help="reconcile legacy duplicate rows and re-ensure indexes")
+    parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help="DESTRUCTIVE: permanently delete older duplicate documents and create indexes",
+    )
     args = parser.parse_args(argv)
     if args.dedup:
         try:
-            print(json.dumps(deduplicate_candidates(), indent=2, sort_keys=True))
+            result = deduplicate_candidates()
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        return 0
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["indexes_ready"] else 1
     if args.days < 0:
         parser.error("--days must be >= 0")
     try:

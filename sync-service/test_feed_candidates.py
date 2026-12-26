@@ -270,52 +270,79 @@ def test_record_candidates_deduplicates_batch_keeping_latest():
     assert by_vid["v1"]["t"] == 200
 
 
+class _FakeDeleteResult:
+    def __init__(self, deleted_count):
+        self.deleted_count = deleted_count
+
+
+class _FakeDedupCol:
+    def __init__(self, fail_mode=None, docs=None, on_before_delete=None):
+        self.fail_mode = fail_mode
+        self.indexes = []
+        self.create_calls = 0
+        self.ops = []
+        self.docs = [dict(d) for d in (docs or [])]
+        self.deleted_ids = []
+        self.on_before_delete = on_before_delete
+
+    def create_index(self, keys, **kwargs):
+        from pymongo.errors import DuplicateKeyError
+
+        self.create_calls += 1
+        if self.fail_mode == "dup_unique" and kwargs.get("unique"):
+            raise DuplicateKeyError("legacy duplicate key")
+        if self.fail_mode == "dup_unique_once" and kwargs.get("unique"):
+            self.fail_mode = None
+            raise DuplicateKeyError("concurrent insert duplicate")
+        if self.fail_mode == "transient":
+            raise RuntimeError("transient network timeout")
+        self.indexes.append((keys, kwargs))
+
+    def find(self, flt, proj=None):
+        return [dict(d) for d in self.docs]
+
+    def delete_one(self, flt):
+        if self.on_before_delete is not None:
+            cb = self.on_before_delete
+            self.on_before_delete = None
+            cb(self.docs)
+        for idx, doc in enumerate(self.docs):
+            if (
+                doc.get("_id") == flt.get("_id")
+                and doc.get("t") == flt.get("t")
+                and doc.get("received_at") == flt.get("received_at")
+            ):
+                self.deleted_ids.append(doc.get("_id"))
+                self.docs.pop(idx)
+                return _FakeDeleteResult(1)
+        return _FakeDeleteResult(0)
+
+    def bulk_write(self, ops, ordered=False):
+        self.ops.extend(ops)
+
+
+class _FakeDedupClient:
+    def __init__(self, col):
+        self._col = col
+
+    def __getitem__(self, name):
+        import feed_candidates as fc
+
+        return {fc.COLLECTION: self._col}
+
+
 def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
     import feed_candidates as fc
-    from pymongo.errors import DuplicateKeyError
-
-    class _FakeCol:
-        def __init__(self, fail_mode=None, docs=None):
-            self.fail_mode = fail_mode
-            self.indexes = []
-            self.create_calls = 0
-            self.ops = []
-            self.docs = list(docs or [])
-            self.deleted_ids = []
-
-        def create_index(self, keys, **kwargs):
-            self.create_calls += 1
-            if self.fail_mode == "dup_unique" and kwargs.get("unique"):
-                raise DuplicateKeyError("legacy duplicate key")
-            if self.fail_mode == "transient":
-                raise RuntimeError("transient network timeout")
-            self.indexes.append((keys, kwargs))
-
-        def find(self, flt, proj=None):
-            return list(self.docs)
-
-        def delete_many(self, flt):
-            ids = set(flt.get("_id", {}).get("$in", []))
-            self.deleted_ids.extend(ids)
-            self.docs = [d for d in self.docs if d.get("_id") not in ids]
-
-        def bulk_write(self, ops, ordered=False):
-            self.ops.extend(ops)
-
-    class _FakeClient:
-        def __init__(self, col):
-            self._col = col
-
-        def __getitem__(self, name):
-            return {fc.COLLECTION: self._col}
 
     orig_client = fc._client
     orig_ensured = set(fc._ensured_indexes)
+    orig_skipped = set(fc._skipped_duplicate_indexes)
     try:
         # Read-only load_candidates must issue 0 create_index calls.
-        col = _FakeCol()
-        fc._client = _FakeClient(col)
+        col = _FakeDedupCol()
+        fc._client = _FakeDedupClient(col)
         fc._ensured_indexes.clear()
+        fc._skipped_duplicate_indexes.clear()
         assert fc.load_candidates(7, now_ms=NOW) == []
         assert col.create_calls == 0
 
@@ -328,50 +355,115 @@ def test_get_collection_read_only_and_ensure_indexes_retry_and_dup():
         ]
         assert col.create_calls == 2
 
-        # Permanent DuplicateKeyError skips unique index permanently while creating t_desc.
-        dup_col = _FakeCol(fail_mode="dup_unique")
-        fc._client = _FakeClient(dup_col)
+        # Permanent DuplicateKeyError skips unique index on write path without marking ensured.
+        dup_col = _FakeDedupCol(fail_mode="dup_unique")
+        fc._client = _FakeDedupClient(dup_col)
         fc._ensured_indexes.clear()
+        fc._skipped_duplicate_indexes.clear()
         fc.record_candidates([{"video_id": "v1", "t": NOW}])
         fc.record_candidates([{"video_id": "v2", "t": NOW}])
         assert dup_col.indexes == [([("t", -1)], {})]
         assert dup_col.create_calls == 2
+        assert "video_topic_form_unique" not in fc._ensured_indexes
+        assert "video_topic_form_unique" in fc._skipped_duplicate_indexes
 
         # Transient error blocks unindexed bulk_write and retries cleanly on recovery.
-        tr_col = _FakeCol(fail_mode="transient")
-        fc._client = _FakeClient(tr_col)
+        tr_col = _FakeDedupCol(fail_mode="transient")
+        fc._client = _FakeDedupClient(tr_col)
         fc._ensured_indexes.clear()
-        res_fail = fc.record_candidates([{"video_id": "v1", "t": NOW}])
-        assert res_fail == {"received": 1, "stored": 0, "dropped": 1}
-        assert tr_col.ops == []
-        assert tr_col.indexes == []
+        fc._skipped_duplicate_indexes.clear()
+        assert fc.record_candidates([{"video_id": "v1", "t": NOW}]) == {"received": 1, "stored": 0, "dropped": 1}
+        assert tr_col.ops == [] and tr_col.indexes == []
         tr_col.fail_mode = None
-        res_ok = fc.record_candidates([{"video_id": "v1", "t": NOW}])
-        assert res_ok == {"received": 1, "stored": 1, "dropped": 0}
+        assert fc.record_candidates([{"video_id": "v1", "t": NOW}]) == {"received": 1, "stored": 1, "dropped": 0}
         assert len(tr_col.ops) == 1
         assert tr_col.indexes == [
             ([("video_id", 1), ("topic", 1), ("form", 1)], {"unique": True}),
             ([("t", -1)], {}),
         ]
-
-        # deduplicate_candidates removes older duplicate rows and re-creates unique index.
-        legacy_col = _FakeCol(
-            docs=[
-                {"_id": "old", "video_id": "v1", "topic": "eq", "form": "broad", "t": 100},
-                {"_id": "new", "video_id": "v1", "topic": "eq", "form": "broad", "t": 200},
-                {"_id": "solo", "video_id": "v2", "topic": "eq", "form": "broad", "t": 150},
-            ]
-        )
-        fc._ensured_indexes.add("video_topic_form_unique")
-        dedup_res = fc.deduplicate_candidates(legacy_col)
-        assert dedup_res == {"deleted": 1, "indexes_ready": True}
-        assert legacy_col.deleted_ids == ["old"]
-        assert {d["_id"] for d in legacy_col.docs} == {"new", "solo"}
-        assert any(kwargs.get("unique") for _, kwargs in legacy_col.indexes)
     finally:
         fc._client = orig_client
         fc._ensured_indexes.clear()
         fc._ensured_indexes.update(orig_ensured)
+        fc._skipped_duplicate_indexes.clear()
+        fc._skipped_duplicate_indexes.update(orig_skipped)
+
+
+def test_deduplicate_candidates_conditional_delete_and_cli_exit_codes():
+    import io
+    import json
+    from contextlib import redirect_stdout
+    import feed_candidates as fc
+
+    orig_client = fc._client
+    orig_ensured = set(fc._ensured_indexes)
+    orig_skipped = set(fc._skipped_duplicate_indexes)
+    try:
+        # Intervening upsert raising a loser's t after scan is preserved; stale row deleted on rescan.
+        def _bump_loser(docs):
+            for d in docs:
+                if d["_id"] == "old":
+                    d["t"] = 500
+
+        race_col = _FakeDedupCol(
+            docs=[
+                {"_id": "old", "video_id": "v1", "topic": "eq", "form": "broad", "t": 100, "received_at": "r1"},
+                {"_id": "mid", "video_id": "v1", "topic": "eq", "form": "broad", "t": 200, "received_at": "r2"},
+                {"_id": "solo", "video_id": "v2", "topic": "eq", "form": "broad", "t": 150, "received_at": "r3"},
+            ],
+            on_before_delete=_bump_loser,
+        )
+        fc._ensured_indexes.clear()
+        fc._skipped_duplicate_indexes.add("video_topic_form_unique")
+        dedup_res = fc.deduplicate_candidates(race_col)
+        assert dedup_res == {"deleted": 1, "indexes_ready": True}
+        assert race_col.deleted_ids == ["mid"]
+        assert {d["_id"] for d in race_col.docs} == {"old", "solo"}
+        assert any(kwargs.get("unique") for _, kwargs in race_col.indexes)
+
+        # main(["--dedup"]) returns exit 1 on persistent DuplicateKeyError or transient error.
+        for mode in ("dup_unique", "transient"):
+            fc._client = _FakeDedupClient(_FakeDedupCol(fail_mode=mode))
+            fc._ensured_indexes.clear()
+            fc._skipped_duplicate_indexes.clear()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fc.main(["--dedup"])
+            assert rc == 1
+            assert json.loads(buf.getvalue())["indexes_ready"] is False
+
+        # Retry pass succeeding returns exit 0 with indexes_ready=True.
+        fc._client = _FakeDedupClient(_FakeDedupCol(fail_mode="dup_unique_once"))
+        fc._ensured_indexes.clear()
+        fc._skipped_duplicate_indexes.clear()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fc.main(["--dedup"])
+        assert rc == 0
+        assert json.loads(buf.getvalue())["indexes_ready"] is True
+    finally:
+        fc._client = orig_client
+        fc._ensured_indexes.clear()
+        fc._ensured_indexes.update(orig_ensured)
+        fc._skipped_duplicate_indexes.clear()
+        fc._skipped_duplicate_indexes.update(orig_skipped)
+
+
+def test_cli_help_warns_dedup_is_destructive():
+    import io
+    from contextlib import redirect_stdout
+    import feed_candidates as fc
+
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            fc.main(["--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    help_text = buf.getvalue().lower()
+    assert "read-only by default" in help_text
+    assert "destructive" in help_text
+    assert "permanently delete" in help_text
 
 
 if __name__ == "__main__":
