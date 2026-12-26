@@ -309,8 +309,8 @@ console.log("Running Video Filter Tests...\n");
   assert.strictEqual(rows.micro1.rejected, "micro-clip");
   assert.strictEqual(rows.stale1.rejected, "low-view-stale");
 
-  // Music discovery topics (including era music videos) are exempt; non-music compounds like "rock climbing" are NOT exempt.
-  for (const musicTopic of ["ambient techno", "90s music videos"]) {
+  // Music discovery topics (including era music videos with qualifiers) are exempt; non-music compounds like "rock climbing" and "music video editing" are NOT exempt.
+  for (const musicTopic of ["ambient techno", "90s music videos", "90s music videos 4k", "music videos from the 90s"]) {
     const musicPolicy = get("getTopicPolicy")(musicTopic);
     const musicKept = gate([
       mk("mMicro_" + musicTopic, { title: musicTopic + " live snippet", discoveryTopic: musicTopic, duration: 30, viewCount: 250, published: now - 90 * day }),
@@ -447,16 +447,18 @@ console.log("Running Video Filter Tests...\n");
         },
       }, "cast iron skillet", new Set(), new Set());
       assert.deepStrictEqual(hydrated.videos.map(v => v.id), ["fGood"], "hydrateFastFanTopic enforces quality floor");
-      const h90s = c.get("hydrateFastFanTopic")({ "90s music videos": { at: now, videos: [{ id: "f90s", title: "90s clip", channelName: "Anon", duration: 25, viewCount: 200, published: now - 60 * day }] } }, "90s music videos", new Set(), new Set());
-      assert.deepStrictEqual(h90s.videos.map(v => v.id), ["f90s"], "90s music videos exempt in fast-fan cache");
+      for (const mt of ["90s music videos", "90s music videos 4k", "music videos from the 90s"]) {
+        const hmt = c.get("hydrateFastFanTopic")({ [mt]: { at: now, videos: [{ id: "f90s", title: mt + " clip", channelName: "Anon", duration: 25, viewCount: 200, published: now - 60 * day }] } }, mt, new Set(), new Set());
+        assert.deepStrictEqual(hmt.videos.map(v => v.id), ["f90s"], `${mt} exempt in fast-fan cache`);
+      }
       const hRc = c.get("hydrateFastFanTopic")({ "rock climbing": { at: now, videos: [{ id: "fRc", title: "Rock climbing clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, "rock climbing", new Set(), new Set());
       assert.deepStrictEqual(hRc.videos.map(v => v.id), [], "rock climbing micro-clip dropped in fast-fan cache");
       const hMve = c.get("hydrateFastFanTopic")({ "music video editing": { at: now, videos: [{ id: "fMve", title: "Music video editing clip", channelName: "Anon", duration: 25, viewCount: 5000, published: now - 5 * day }] } }, "music video editing", new Set(), new Set());
       assert.deepStrictEqual(hMve.videos.map(v => v.id), [], "music video editing micro-clip dropped in fast-fan cache");
     }
 
-    // Second-strike burn in fetchVideosForTopic: first strike returns query-relevant videos,
-    // second strike (after cooldown) burns the topic and returns [].
+    // Second-strike burn in fetchVideosForTopic: first strike calls gateAndRankDiscoveryVideos
+    // and returns all 4 videos; second strike (after cooldown) burns the topic, skips gating (0 calls), and returns [].
     {
       const b2 = boot();
       b2.state.settings.useYtdlp = false;
@@ -467,14 +469,20 @@ console.log("Running Video Filter Tests...\n");
         channelId: "UCrkg" + i, viewCount: 800, duration: 600, published: now - 5 * 86400e3,
         isDiscover: true, discoveryTopic: "raku kiln glazing", _form: "broad", _fetchRank: i - 1,
       }));
+      let gateCalls = 0;
+      const origGate = b2.get("gateAndRankDiscoveryVideos");
+      b2.get("globalThis").gateAndRankDiscoveryVideos = (vids, ...rest) => { gateCalls++; return origGate(vids, ...rest); };
       b2.get("globalThis").fetch = async () => ({ ok: true, text: async () => "<html></html>" });
       b2.get("globalThis").parseYouTubeSearchHtml = () => relLowViews.map(v => ({ ...v }));
       const firstRes = await b2.get("fetchVideosForTopic")("raku kiln glazing");
-      assert.ok(firstRes.length > 0, "first strike still returns query-relevant videos");
+      assert.strictEqual(gateCalls, 1, "strike 1 invokes gateAndRankDiscoveryVideos once");
+      assert.strictEqual(firstRes.length, 4, "strike 1 still returns all 4 query-relevant videos");
       assert.strictEqual(b2.state.groundingVerdicts["raku kiln glazing"].strikes, 1);
-      // Age out the 7-day grounding cooldown so strike 2 fires and burns the topic.
+      // Age out the 7-day grounding cooldown so strike 2 fires, burns the topic, and skips gating.
       b2.state.groundingVerdicts["raku kiln glazing"].t = now - 10 * 86400e3;
+      gateCalls = 0;
       const secondRes = await b2.get("fetchVideosForTopic")("raku kiln glazing");
+      assert.strictEqual(gateCalls, 0, "strike 2 burn skips gateAndRankDiscoveryVideos");
       assert.deepStrictEqual([...secondRes], [], "second-strike burn returns empty array");
       assert.strictEqual(b2.get("isBurned")("raku kiln glazing"), true, "second-strike topic is burned");
     }
@@ -506,7 +514,7 @@ console.log("Running Video Filter Tests...\n");
       "pixar vs dreamworks", "rust vs. go", "rust-vs-go", "rust vs.go", "c++ vs rust", "日本 vs 韓国",
       "beatles queen mashup", "beatles queen mash-up", "seinfeld pilot clip", "seinfeld pilot clip hd",
       "seinfeld clip (hd)", "seinfeld pilot (clip)", "seinfeld [clip] hd", "seinfeld (clip) [hd]",
-      "seinfeld best clips", "twitch streamer clips",
+      "seinfeld best clips", "seinfeld pilot clips", "twitch streamer clips",
       "seinfeld part #2", "seinfeld episode #12", "seinfeld ep 12",
       "one piece s01e100", "short form", "solo track", "jazz standard",
       "90s anthem", "seinfeld bloopers", "alternate takes", "source code comments",

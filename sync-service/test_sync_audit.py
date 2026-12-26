@@ -642,6 +642,13 @@ def test_single_video_unengaged_spike_dampened_below_engaged_or_multi_like():
     assert by_multi["raku kiln reduction"]["score"] > by_multi["fidget spinner tricks"]["score"]
 
 
+def test_plural_show_clips_rejected():
+    for bad in ("seinfeld pilot clips", "sitcom scene clips", "standup clips", "late night monologue clips"):
+        assert is_broad_or_noisy_topic(bad) is True, bad
+    for good in ("vintage hair clips", "90s skate clips", "90s horror movie clips", "70s kung-fu movie clips"):
+        assert is_broad_or_noisy_topic(good) is False, good
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:
