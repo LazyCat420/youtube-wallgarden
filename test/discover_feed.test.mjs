@@ -584,7 +584,10 @@ assert.deepEqual(
 {
     WG.resetState();
     fetchImpl = defaultFetch;
-    await WG.loadCategory("music-videos", "nonexistent-sub");
+    WG.state.selectedCategory = "music-videos";
+    WG.state.selectedSub = "nonexistent-sub";
+    await WG.setEraRange({ after: "20100101", before: "20151231" });
+    eq(WG.getEraRange(), { after: "20100101", before: "20151231" });
     const callsBefore = fetchCalls.length;
     ids.get("discover-search-input").value = "old query";
     ids.get("discover-era-after").value = "2010";
@@ -593,6 +596,7 @@ assert.deepEqual(
     ids.get("discover-topic-status").textContent = "old status";
     WG.onProfileSwitch();
     assert.equal(fetchCalls.length, callsBefore, "onProfileSwitch does not trigger a fetch");
+    assert.equal(WG.getEraRange(), null, "activeRange cleared on profile switch");
     assert.equal(ids.get("discover-grid").children.length, 0, "grid cleared on profile switch");
     assert.equal(ids.get("discover-load-more").hidden, true, "load-more hidden on profile switch");
     assert.equal(ids.get("discover-search-input").value, "", "search input cleared on profile switch");
@@ -601,6 +605,12 @@ assert.deepEqual(
     assert.equal(ids.get("discover-era-status").textContent, "", "era status cleared on profile switch");
     assert.equal(ids.get("discover-topic-status").textContent, "", "status cleared on profile switch");
     assert.equal(WG.currentSub(), null, "invalid sub cleared on profile switch");
+
+    await WG.loadCategory("music-videos");
+    assert.ok(fetchCalls.length > callsBefore, "post-switch loadCategory issues fresh fetch");
+    const postBody = fetchCalls[fetchCalls.length - 1].body;
+    assert.equal("published_after" in postBody, false, "post-switch fetch omits published_after");
+    assert.equal("published_before" in postBody, false, "post-switch fetch omits published_before");
 }
 
 /* --- toggleActiveBoost falls back to [sub.label] when sub.queries is empty --- */

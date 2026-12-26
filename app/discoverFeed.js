@@ -1848,6 +1848,7 @@
         return loadCategory(state.selectedCategory, state.selectedSub, {});
     }
 
+    function getEraRange() { return activeRange; }
     function currentCategory() { return state.selectedCategory; }
     function currentSub() { return state.selectedSub; }
 
@@ -1871,7 +1872,7 @@
         buildCollectBody: buildCollectBody, dedupeVideos: dedupeVideos, mergeIntoSlate: mergeIntoSlate,
         mount: mount, render: render, refreshChrome: refreshChrome,
         loadCategory: loadCategory, loadMoreVideos: loadMoreVideos, searchDiscover: searchDiscover,
-        setEraRange: setEraRange, addCustomTopic: addCustomTopic, addCustomCategory: addCustomCategoryFromUI,
+        setEraRange: setEraRange, getEraRange: getEraRange, addCustomTopic: addCustomTopic, addCustomCategory: addCustomCategoryFromUI,
         toggleActiveBoost: toggleActiveBoost, onProfileSwitch: onProfileSwitch,
         currentCategory: currentCategory, currentSub: currentSub,
         categories: categoryList, resetState: resetState
