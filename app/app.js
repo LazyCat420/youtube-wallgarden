@@ -16131,11 +16131,15 @@ function markVideoWatched(videoId) {
 
 /** The subscription-cache copy of a video, or null. */
 function findCachedVideo(videoId) {
-    if (state.cache && state.cache.videos) {
-        for (const channelId in state.cache.videos) {
-            const v = state.cache.videos[channelId].find(vid => vid.id === videoId);
-            if (v) return v;
-        }
+    const videos = state.cache && state.cache.videos;
+    if (!videos || !videoId) return null;
+    const direct = videos[videoId];
+    if (direct && !Array.isArray(direct) && typeof direct === "object") return direct;
+    for (const channelId in videos) {
+        const entry = videos[channelId];
+        if (!Array.isArray(entry)) continue;
+        const v = entry.find(vid => vid && vid.id === videoId);
+        if (v) return v;
     }
     return null;
 }
@@ -16324,19 +16328,17 @@ const EXTENSION_SYNC_HANDLERS = {
         }
     },
     WALLGARDEN_SAVE(payload) {
-        const video = findVideoById(payload.videoId) ||
-            syncedVideoStub(payload, "Saved Video (Synced)", payload.playlistName
-                ? `Saved from YouTube to "${payload.playlistName}".`
-                : "Saved from YouTube via Wallgarden button.");
-        const targetPlaylist = payload.playlistId ? state.playlists[payload.playlistId] : null;
-        if (targetPlaylist) {
+        const video = findVideoById(payload.videoId) || syncedVideoStub(payload, "Saved Video (Synced)", payload.playlistName ? `Saved from YouTube to "${payload.playlistName}".` : "Saved from YouTube via Wallgarden button.");
+        if (payload.playlistId) {
+            const targetPlaylist = state.playlists && state.playlists[payload.playlistId];
+            if (!targetPlaylist) {
+                if (typeof pullRemoteState === "function") pullRemoteState();
+                showToast(`Syncing playlist "${payload.playlistName || payload.playlistId}"...`, "info");
+                return;
+            }
             if (!targetPlaylist.videos) targetPlaylist.videos = [];
             const already = targetPlaylist.videos.some(v => v && v.id === video.id);
-            if (!already) {
-                targetPlaylist.videos.push(video);
-                savePlaylists();
-                if (state.currentView === "playlists") renderPlaylistsView();
-            }
+            if (!already) { targetPlaylist.videos.push(video); savePlaylists(); if (state.currentView === "playlists") renderPlaylistsView(); }
             showToast(already ? `Already in "${targetPlaylist.name}"` : `🌿 Saved to "${targetPlaylist.name}" from YouTube`, already ? "info" : "success");
         } else {
             const already = !enqueueIfAbsent(video);

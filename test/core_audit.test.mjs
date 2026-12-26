@@ -373,4 +373,38 @@ console.log("Running Core Audit Tests...\n");
   console.log("✅ (j) seams, Unicode sig, non-music regex, short disliked boundary, watched migration, sw/html/css");
 }
 
+// (k) findCachedVideo handles direct video-id object entries alongside channel arrays,
+// and WALLGARDEN_SAVE with unknown playlistId triggers pullRemoteState instead of Watchlist fallback.
+{
+  const { get, state, ctx } = boot();
+  state.cache = {
+    videos: {
+      directVid: { id: "directVid", title: "Direct Object Entry" },
+      UCchan1: [{ id: "arrVid", title: "Channel Array Entry" }],
+    },
+  };
+  assert.strictEqual(get("findCachedVideo")("directVid").title, "Direct Object Entry",
+    "findCachedVideo must return direct non-array video-id entry without throwing");
+  assert.strictEqual(get("findCachedVideo")("arrVid").title, "Channel Array Entry",
+    "findCachedVideo must skip non-array entries and scan channel arrays");
+  assert.strictEqual(get("findCachedVideo")("missingVid"), null);
+
+  let pullCalls = 0;
+  ctx.pullRemoteState = () => { pullCalls++; };
+  state.playlists = {};
+  state.queue = [];
+  get("handleExtensionSyncEvent")({
+    action: "WALLGARDEN_SAVE",
+    videoId: "vidPL1",
+    title: "Saved To Remote Playlist",
+    playlistId: "pl_remote_123",
+    playlistName: "Remote PL",
+  });
+  assert.strictEqual(state.queue.length, 0,
+    "unknown playlistId must NOT fall back to Watchlist");
+  assert.strictEqual(pullCalls, 1,
+    "unknown playlistId must trigger pullRemoteState()");
+  console.log("✅ (k) findCachedVideo direct-object safety & WALLGARDEN_SAVE unknown-playlist sync");
+}
+
 console.log("\ncore_audit: all invariant checks passed");
