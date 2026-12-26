@@ -104,6 +104,96 @@ function initLayout(nodes, edges, width, height) {
     });
 }
 
+function applyNodePairRepulsion(nodeA, nodeB, indexA, indexB, repulsion, alpha) {
+    const deltaX = nodeB.x - nodeA.x;
+    const deltaY = nodeB.y - nodeA.y;
+    let distanceSquared = deltaX * deltaX + deltaY * deltaY;
+    let dirX;
+    let dirY;
+    let distance;
+    // Coincident nodes need a deterministic unit direction so repulsion separates them.
+    if (distanceSquared < 1e-6) {
+        const angle = ((indexA * 2654435761 + indexB * 40503) & 1023) * (2 * Math.PI / 1024);
+        dirX = Math.cos(angle);
+        dirY = Math.sin(angle);
+        distanceSquared = 1;
+        distance = 1;
+    } else {
+        if (distanceSquared < 1) distanceSquared = 1;
+        distance = Math.sqrt(distanceSquared);
+        dirX = deltaX / distance;
+        dirY = deltaY / distance;
+    }
+
+    let force = (repulsion / distanceSquared) * alpha;
+    force = Math.min(force, 50);
+    const forceX = dirX * force;
+    const forceY = dirY * force;
+    nodeA.vx -= forceX;
+    nodeA.vy -= forceY;
+    nodeB.vx += forceX;
+    nodeB.vy += forceY;
+
+    const minDist = nodeA.radius + nodeB.radius + 15;
+    if (distanceSquared < minDist * minDist) {
+        const overlap = minDist - distance;
+        const pushX = dirX * overlap * 0.4 * alpha;
+        const pushY = dirY * overlap * 0.4 * alpha;
+
+        if (!nodeA._dragging) {
+            nodeA.vx -= pushX;
+            nodeA.vy -= pushY;
+        }
+        if (!nodeB._dragging) {
+            nodeB.vx += pushX;
+            nodeB.vy += pushY;
+        }
+    }
+}
+
+function applySpatialGridRepulsion(nodes, repulsion, alpha) {
+    const cellSize = 120;
+    const maxCellPeers = 32;
+    const cells = new Map();
+    for (let i = 0; i < nodes.length; i++) {
+        const cx = Math.floor(nodes[i].x / cellSize);
+        const cy = Math.floor(nodes[i].y / cellSize);
+        const key = cx + "," + cy;
+        let bucket = cells.get(key);
+        if (!bucket) {
+            bucket = { cx, cy, indices: [] };
+            cells.set(key, bucket);
+        }
+        bucket.indices.push(i);
+    }
+
+    const neighborOffsets = [[1, 0], [-1, 1], [0, 1], [1, 1]];
+    cells.forEach(bucket => {
+        const list = bucket.indices;
+        for (let a = 0; a < list.length; a++) {
+            const idxA = list[a];
+            const limit = Math.min(list.length, a + 1 + maxCellPeers);
+            for (let b = a + 1; b < limit; b++) {
+                const idxB = list[b];
+                applyNodePairRepulsion(nodes[idxA], nodes[idxB], idxA, idxB, repulsion, alpha);
+            }
+        }
+        for (let n = 0; n < neighborOffsets.length; n++) {
+            const adj = cells.get((bucket.cx + neighborOffsets[n][0]) + "," + (bucket.cy + neighborOffsets[n][1]));
+            if (!adj) continue;
+            const other = adj.indices;
+            for (let a = 0; a < list.length; a++) {
+                const idxA = list[a];
+                const limit = Math.min(other.length, maxCellPeers);
+                for (let b = 0; b < limit; b++) {
+                    const idxB = other[b];
+                    applyNodePairRepulsion(nodes[idxA], nodes[idxB], idxA, idxB, repulsion, alpha);
+                }
+            }
+        }
+    });
+}
+
 function physicsTick(nodes, edges, nodeMapById, alpha) {
     if (nodes.length === 0) return;
 
@@ -144,47 +234,16 @@ function physicsTick(nodes, edges, nodeMapById, alpha) {
         typeCentroids[nodeType].y /= typeCounts[nodeType];
     }
 
-    // Repulsion + overlap resolving share one O(n²) pair sweep (the old code
-    // walked the same pairs twice). Positions only change after this loop.
+    // Small graphs use exact pairwise repulsion; large graphs use a spatial
+    // grid so local separation still prevents collapse without O(n²) stalls.
     if (nodeCount <= 500) {
         for (let i = 0; i < nodeCount; i++) {
             for (let j = i + 1; j < nodeCount; j++) {
-                const nodeA = nodes[i];
-                const nodeB = nodes[j];
-
-                // Coulomb-like repulsion
-                const deltaX = nodeB.x - nodeA.x;
-                const deltaY = nodeB.y - nodeA.y;
-                let distanceSquared = deltaX * deltaX + deltaY * deltaY;
-                if (distanceSquared < 1) distanceSquared = 1;
-                const distance = Math.sqrt(distanceSquared);
-                let force = (repulsion / distanceSquared) * alpha;
-                force = Math.min(force, 50);
-                const forceX = (deltaX / distance) * force;
-                const forceY = (deltaY / distance) * force;
-                nodeA.vx -= forceX;
-                nodeA.vy -= forceY;
-                nodeB.vx += forceX;
-                nodeB.vy += forceY;
-
-                // Hard-sphere overlap push
-                const minDist = nodeA.radius + nodeB.radius + 15;
-                if (distanceSquared < minDist * minDist) {
-                    const overlap = minDist - distance;
-                    const pushX = (deltaX / distance) * overlap * 0.4 * alpha;
-                    const pushY = (deltaY / distance) * overlap * 0.4 * alpha;
-
-                    if (!nodeA._dragging) {
-                        nodeA.vx -= pushX;
-                        nodeA.vy -= pushY;
-                    }
-                    if (!nodeB._dragging) {
-                        nodeB.vx += pushX;
-                        nodeB.vy += pushY;
-                    }
-                }
+                applyNodePairRepulsion(nodes[i], nodes[j], i, j, repulsion, alpha);
             }
         }
+    } else {
+        applySpatialGridRepulsion(nodes, repulsion, alpha);
     }
 
     edges.forEach(edge => {
@@ -340,7 +399,13 @@ class OntologyGraphCanvas {
     setData(graphNodes, graphEdges) {
         const canvasWidth = this.canvas.width;
         const canvasHeight = this.canvas.height;
-        
+        this.hoveredNodeId = null;
+        this.resetDragState();
+        if (this.selectedNodeId && !graphNodes.some(node => node.id === this.selectedNodeId)) {
+            this.selectedNodeId = null;
+            if (this.onNodeSelected) this.onNodeSelected(null);
+        }
+
         if (graphNodes.length === 0) {
             // Preserve a valid transform for the empty graph; without this the
             // min/max recenter math produces NaN offsets and the next update
@@ -348,11 +413,6 @@ class OntologyGraphCanvas {
             this.nodes = [];
             this.edges = [];
             this.nodeMapById = {};
-            const hadSelection = !!this.selectedNodeId;
-            this.selectedNodeId = null;
-            this.hoveredNodeId = null;
-            this.resetDragState();
-            if (hadSelection && this.onNodeSelected) this.onNodeSelected(null);
             this.transform = { scale: 1, offsetX: canvasWidth / 2, offsetY: canvasHeight / 2 };
             this.alpha = 0;
             this.requestRender();
@@ -398,6 +458,10 @@ class OntologyGraphCanvas {
     }
     
     updateData(graphNodes, graphEdges) {
+        if (this.nodes.length === 0 && graphNodes.length > 0) {
+            this.setData(graphNodes, graphEdges);
+            return;
+        }
         const incomingById = new Map(graphNodes.map(node => [node.id, node]));
         const incomingIds = new Set(incomingById.keys());
         const existingIds = new Set(this.nodes.map(node => node.id));
@@ -406,11 +470,11 @@ class OntologyGraphCanvas {
         const defaultCenter = this.screenToWorld(this.canvas.width / 2, this.canvas.height / 2);
 
         newNodes.forEach(node => {
-            let startX = defaultCenter.x;
-            let startY = defaultCenter.y;
+            let startX = defaultCenter.x + (Math.random() - 0.5) * 40;
+            let startY = defaultCenter.y + (Math.random() - 0.5) * 40;
             const connectedEdge = graphEdges.find(edge =>
-                (edge.source === node.id && incomingIds.has(edge.target)) ||
-                (edge.target === node.id && incomingIds.has(edge.source)));
+                (edge.source === node.id && this.nodeMapById[edge.target]) ||
+                (edge.target === node.id && this.nodeMapById[edge.source]));
             if (connectedEdge) {
                 const neighborId = connectedEdge.source === node.id ? connectedEdge.target : connectedEdge.source;
                 const neighborNode = this.nodeMapById[neighborId];
@@ -605,28 +669,153 @@ class OntologyGraphCanvas {
         this.ctx.textBaseline = 'alphabetic';
     }
 
+    isAnimating(addedAt, frameNow, durationMs) {
+        if (!addedAt) return false;
+        const elapsed = frameNow - addedAt;
+        return elapsed >= 0 && elapsed < durationMs;
+    }
+
+    drawEdge(edge, frameNow) {
+        const sourceNode = this.nodeMapById[edge.source];
+        const targetNode = this.nodeMapById[edge.target];
+        if (!sourceNode || !targetNode) return;
+
+        const deltaX = targetNode.x - sourceNode.x;
+        const deltaY = targetNode.y - sourceNode.y;
+        const distance = Math.sqrt(deltaX * deltaX + deltaY * deltaY);
+        if (distance < 1) return;
+
+        const rawWeight = typeof edge.weight === "number" ? edge.weight : 0;
+        const edgeWeight = Math.max(0.1, Math.min(10, Math.abs(rawWeight))) / 10;
+        const edgeRgb = rawWeight < 0 ? "198, 123, 92" : "140, 150, 140";
+        const targetRadius = targetNode.radius || 8;
+        const sourceRadius = sourceNode.radius || 8;
+        const rimTargetX = targetNode.x - (deltaX / distance) * targetRadius;
+        const rimTargetY = targetNode.y - (deltaY / distance) * targetRadius;
+        const rimSourceX = sourceNode.x + (deltaX / distance) * sourceRadius;
+        const rimSourceY = sourceNode.y + (deltaY / distance) * sourceRadius;
+
+        let edgeProgress = 1.0;
+        let edgeAlpha = 1.0;
+        if (this.isAnimating(edge._addedAt, frameNow, EDGE_ANIM_DURATION_MS)) {
+            edgeProgress = (frameNow - edge._addedAt) / EDGE_ANIM_DURATION_MS;
+            edgeAlpha = edgeProgress;
+        }
+
+        const drawnEndX = rimSourceX + (rimTargetX - rimSourceX) * edgeProgress;
+        const drawnEndY = rimSourceY + (rimTargetY - rimSourceY) * edgeProgress;
+        const baseOpacity = 0.1 + edgeWeight * 0.5;
+        this.ctx.globalAlpha = edgeAlpha;
+        this.ctx.beginPath();
+        this.ctx.moveTo(rimSourceX, rimSourceY);
+        this.ctx.lineTo(drawnEndX, drawnEndY);
+        this.ctx.strokeStyle = `rgba(${edgeRgb}, ${baseOpacity})`;
+        this.ctx.lineWidth = 0.3 + edgeWeight * 2.5;
+        this.ctx.stroke();
+
+        if (edgeProgress > 0.85 && distance > 30) {
+            const arrowLength = 4 + edgeWeight * 4;
+            const arrowAngle = Math.PI / 7;
+            const angle = Math.atan2(deltaY, deltaX);
+            this.ctx.beginPath();
+            this.ctx.moveTo(drawnEndX, drawnEndY);
+            this.ctx.lineTo(drawnEndX - arrowLength * Math.cos(angle - arrowAngle), drawnEndY - arrowLength * Math.sin(angle - arrowAngle));
+            this.ctx.lineTo(drawnEndX - arrowLength * Math.cos(angle + arrowAngle), drawnEndY - arrowLength * Math.sin(angle + arrowAngle));
+            this.ctx.closePath();
+            this.ctx.fillStyle = `rgba(${edgeRgb}, ${baseOpacity * 0.8})`;
+            this.ctx.fill();
+        }
+        this.ctx.globalAlpha = 1.0;
+    }
+
+    drawNode(node, frameNow) {
+        const nodeColor = TYPE_COLORS[nodeTypeKey(node)] || TYPE_COLORS.default;
+        const isHovered = this.hoveredNodeId === node.id;
+        const isSelected = this.selectedNodeId === node.id;
+        const baseRadius = node.radius || 8;
+        const activation = node.activation || 0;
+        const degree = node._degree || 0;
+
+        let computedRadius = baseRadius;
+        let nodeAlpha = 1.0;
+        if (this.isAnimating(node._addedAt, frameNow, NODE_SPRING_DURATION_MS)) {
+            const progressRatio = (frameNow - node._addedAt) / NODE_SPRING_DURATION_MS;
+            const springValue = 1 - Math.exp(-6 * progressRatio) * Math.cos(8 * progressRatio);
+            computedRadius = baseRadius * Math.max(0, springValue);
+            nodeAlpha = Math.min(1, progressRatio * 2);
+        }
+        if (computedRadius < 0.5) return;
+
+        if ((activation > 0.3 || isSelected) && this.transform.scale > 0.3) {
+            const glowRadius = computedRadius + 6 + activation * 8;
+            this.ctx.beginPath();
+            this.ctx.arc(node.x, node.y, glowRadius, 0, Math.PI * 2);
+            this.ctx.fillStyle = `rgba(127, 180, 139, ${0.04 + activation * 0.08})`;
+            this.ctx.fill();
+        }
+
+        this.ctx.globalAlpha = nodeAlpha;
+        this.ctx.beginPath();
+        this.ctx.arc(node.x, node.y, computedRadius, 0, Math.PI * 2);
+        this.ctx.fillStyle = nodeColor;
+        this.ctx.fill();
+
+        if (computedRadius > 4) {
+            this.ctx.beginPath();
+            this.ctx.arc(node.x - computedRadius * 0.2, node.y - computedRadius * 0.2, computedRadius * 0.4, 0, Math.PI * 2);
+            this.ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+            this.ctx.fill();
+        }
+        this.ctx.globalAlpha = 1.0;
+
+        if (activation > 0.5) {
+            const pulse = (Math.sin(frameNow / 200) + 1) / 2;
+            this.ctx.beginPath();
+            this.ctx.arc(node.x, node.y, computedRadius + 3 + pulse * 5, 0, Math.PI * 2);
+            this.ctx.strokeStyle = `rgba(255, 255, 255, ${0.3 - pulse * 0.3})`;
+            this.ctx.lineWidth = 1.5;
+            this.ctx.stroke();
+        }
+
+        if (isSelected || isHovered) {
+            this.ctx.beginPath();
+            this.ctx.arc(node.x, node.y, computedRadius + 2, 0, Math.PI * 2);
+            this.ctx.lineWidth = isSelected ? 2.5 : 1.5;
+            this.ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(255,255,255,0.6)';
+            this.ctx.stroke();
+        }
+
+        const isImportant = degree > 4 || activation > 0.3;
+        const isSemiImportant = degree > 1 || activation > 0.05;
+        const shouldShowLabel = isSelected || isHovered || (this.transform.scale > 1.2)
+            || (this.transform.scale > 0.8 && isSemiImportant)
+            || (this.transform.scale > 0.5 && isImportant)
+            || (degree > 6 || activation > 0.5);
+        if (shouldShowLabel) {
+            this.drawNodeLabel(node, computedRadius, degree, isSelected, isHovered);
+        }
+    }
+
     render() {
         this.renderRequested = false;
-        
+
         let needsPhysics = false;
         if (this.alpha > 0.005 && this.nodes.length > 0) {
             physicsTick(this.nodes, this.edges, this.nodeMapById, this.alpha);
             this.alpha *= 0.993;
             needsPhysics = this.alpha > 0.005;
         }
-        
+
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
         this.ctx.save();
         this.ctx.setTransform(this.transform.scale, 0, 0, this.transform.scale, this.transform.offsetX, this.transform.offsetY);
-        
-        // Draw grid
-        const gridSize = 40;
-        const startX = -this.transform.offsetX / this.transform.scale - 200;
-        const startY = -this.transform.offsetY / this.transform.scale - 200;
-        const endX = (this.canvas.width - this.transform.offsetX) / this.transform.scale + 200;
-        const endY = (this.canvas.height - this.transform.offsetY) / this.transform.scale + 200;
-        
+
         if (this.transform.scale > 0.3) {
+            const gridSize = 40;
+            const startX = -this.transform.offsetX / this.transform.scale - 200;
+            const startY = -this.transform.offsetY / this.transform.scale - 200;
+            const endX = (this.canvas.width - this.transform.offsetX) / this.transform.scale + 200;
+            const endY = (this.canvas.height - this.transform.offsetY) / this.transform.scale + 200;
             this.ctx.fillStyle = 'rgba(126, 135, 124, 0.12)';
             for (let x = Math.floor(startX / gridSize) * gridSize; x < endX; x += gridSize) {
                 for (let y = Math.floor(startY / gridSize) * gridSize; y < endY; y += gridSize) {
@@ -634,153 +823,18 @@ class OntologyGraphCanvas {
                 }
             }
         }
-        
+
         const frameNow = Date.now();
-        
-        this.edges.forEach(edge => {
-            const sourceNode = this.nodeMapById[edge.source];
-            const targetNode = this.nodeMapById[edge.target];
-            if (!sourceNode || !targetNode) return;
-            
-            const deltaX = targetNode.x - sourceNode.x;
-            const deltaY = targetNode.y - sourceNode.y;
-            const distance = Math.sqrt(deltaX * deltaX + deltaY * deltaY);
-            if (distance < 1) return;
-            
-            const edgeWeight = Math.max(0.1, Math.min(10, edge.weight)) / 10;
-            const targetRadius = targetNode.radius || 8;
-            const sourceRadius = sourceNode.radius || 8;
-            // Edge runs between the two node rims, not their centres
-            const rimTargetX = targetNode.x - (deltaX / distance) * targetRadius;
-            const rimTargetY = targetNode.y - (deltaY / distance) * targetRadius;
-            const rimSourceX = sourceNode.x + (deltaX / distance) * sourceRadius;
-            const rimSourceY = sourceNode.y + (deltaY / distance) * sourceRadius;
-            
-            let edgeProgress = 1.0;
-            let edgeAlpha = 1.0;
-            if (edge._addedAt) {
-                const elapsed = frameNow - edge._addedAt;
-                if (elapsed < EDGE_ANIM_DURATION_MS) {
-                    edgeProgress = elapsed / EDGE_ANIM_DURATION_MS;
-                    edgeAlpha = edgeProgress;
-                }
-            }
-            
-            // While the edge animates in, it grows from the source rim
-            const drawnEndX = rimSourceX + (rimTargetX - rimSourceX) * edgeProgress;
-            const drawnEndY = rimSourceY + (rimTargetY - rimSourceY) * edgeProgress;
-            
-            const baseOpacity = 0.1 + edgeWeight * 0.5;
-            this.ctx.globalAlpha = edgeAlpha;
-            this.ctx.beginPath();
-            this.ctx.moveTo(rimSourceX, rimSourceY);
-            this.ctx.lineTo(drawnEndX, drawnEndY);
-            this.ctx.strokeStyle = `rgba(140, 150, 140, ${baseOpacity})`;
-            this.ctx.lineWidth = 0.3 + edgeWeight * 2.5;
-            this.ctx.stroke();
-            
-            if (edgeProgress > 0.85 && distance > 30) {
-                const arrowLength = 4 + edgeWeight * 4;
-                const arrowAngle = Math.PI / 7;
-                const angle = Math.atan2(deltaY, deltaX);
-                this.ctx.beginPath();
-                this.ctx.moveTo(drawnEndX, drawnEndY);
-                this.ctx.lineTo(drawnEndX - arrowLength * Math.cos(angle - arrowAngle), drawnEndY - arrowLength * Math.sin(angle - arrowAngle));
-                this.ctx.lineTo(drawnEndX - arrowLength * Math.cos(angle + arrowAngle), drawnEndY - arrowLength * Math.sin(angle + arrowAngle));
-                this.ctx.closePath();
-                this.ctx.fillStyle = `rgba(140, 150, 140, ${baseOpacity * 0.8})`;
-                this.ctx.fill();
-            }
-            this.ctx.globalAlpha = 1.0;
-        });
-        
-        this.nodes.forEach(node => {
-            const nodeColor = TYPE_COLORS[nodeTypeKey(node)] || TYPE_COLORS.default;
-            const isHovered = this.hoveredNodeId === node.id;
-            const isSelected = this.selectedNodeId === node.id;
-            const baseRadius = node.radius || 8;
-            const activation = node.activation || 0;
-            const degree = node._degree || 0;
-            
-            let computedRadius = baseRadius;
-            let nodeAlpha = 1.0;
-            if (node._addedAt) {
-                const elapsed = frameNow - node._addedAt;
-                if (elapsed < NODE_SPRING_DURATION_MS) {
-                    const progressRatio = elapsed / NODE_SPRING_DURATION_MS;
-                    const springValue = 1 - Math.exp(-6 * progressRatio) * Math.cos(8 * progressRatio);
-                    computedRadius = baseRadius * Math.max(0, springValue);
-                    nodeAlpha = Math.min(1, progressRatio * 2);
-                }
-            }
-            if (computedRadius < 0.5) return;
-            
-            if ((activation > 0.3 || isSelected) && this.transform.scale > 0.3) {
-                const glowRadius = computedRadius + 6 + activation * 8;
-                const glowAlpha = 0.04 + activation * 0.08;
-                this.ctx.beginPath();
-                this.ctx.arc(node.x, node.y, glowRadius, 0, Math.PI * 2);
-                this.ctx.fillStyle = `rgba(127, 180, 139, ${glowAlpha})`;
-                this.ctx.fill();
-            }
-            
-            this.ctx.globalAlpha = nodeAlpha;
-            this.ctx.beginPath();
-            this.ctx.arc(node.x, node.y, computedRadius, 0, Math.PI * 2);
-            this.ctx.fillStyle = nodeColor;
-            this.ctx.fill();
-            
-            if (computedRadius > 4) {
-                this.ctx.beginPath();
-                this.ctx.arc(node.x - computedRadius * 0.2, node.y - computedRadius * 0.2, computedRadius * 0.4, 0, Math.PI * 2);
-                this.ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-                this.ctx.fill();
-            }
-            this.ctx.globalAlpha = 1.0;
-            
-            if (activation > 0.5) {
-                const pulse = (Math.sin(frameNow / 200) + 1) / 2;
-                this.ctx.beginPath();
-                this.ctx.arc(node.x, node.y, computedRadius + 3 + pulse * 5, 0, Math.PI * 2);
-                this.ctx.strokeStyle = `rgba(255, 255, 255, ${0.3 - pulse * 0.3})`;
-                this.ctx.lineWidth = 1.5;
-                this.ctx.stroke();
-            }
-            
-            if (isSelected) {
-                this.ctx.beginPath();
-                this.ctx.arc(node.x, node.y, computedRadius + 2, 0, Math.PI * 2);
-                this.ctx.lineWidth = 2.5;
-                this.ctx.strokeStyle = '#ffffff';
-                this.ctx.stroke();
-            } else if (isHovered) {
-                this.ctx.beginPath();
-                this.ctx.arc(node.x, node.y, computedRadius + 2, 0, Math.PI * 2);
-                this.ctx.lineWidth = 1.5;
-                this.ctx.strokeStyle = 'rgba(255,255,255,0.6)';
-                this.ctx.stroke();
-            }
-            
-            const isImportant = degree > 4 || activation > 0.3;
-            const isSemiImportant = degree > 1 || activation > 0.05;
-            const shouldShowLabel = isSelected || isHovered || (this.transform.scale > 1.2) || (this.transform.scale > 0.8 && isSemiImportant) || (this.transform.scale > 0.5 && isImportant) || (degree > 6 || activation > 0.5);
-            
-            if (shouldShowLabel) {
-                this.drawNodeLabel(node, computedRadius, degree, isSelected, isHovered);
-            }
-        });
-        
+        this.edges.forEach(edge => this.drawEdge(edge, frameNow));
+        this.nodes.forEach(node => this.drawNode(node, frameNow));
         this.ctx.restore();
-        
-        // Schedule next frame only if needed
-        const hasAnimatingNodes = this.nodes.some(node => node._addedAt && (frameNow - node._addedAt < NODE_SPRING_DURATION_MS));
-        const hasAnimatingEdges = this.edges.some(edge => edge._addedAt && (frameNow - edge._addedAt < EDGE_ANIM_DURATION_MS));
+
+        const hasAnimatingNodes = this.nodes.some(node => this.isAnimating(node._addedAt, frameNow, NODE_SPRING_DURATION_MS));
+        const hasAnimatingEdges = this.edges.some(edge => this.isAnimating(edge._addedAt, frameNow, EDGE_ANIM_DURATION_MS));
         const hasPulseNodes = this.nodes.some(node => (node.activation || 0) > 0.5);
         const isInteracting = this.dragState.dragging || this.dragState.isPan;
-        
-        const needNextFrame = needsPhysics || hasAnimatingNodes || hasAnimatingEdges || hasPulseNodes || isInteracting;
-        
-        if (needNextFrame) {
+
+        if (needsPhysics || hasAnimatingNodes || hasAnimatingEdges || hasPulseNodes || isInteracting) {
             this.requestRender();
         } else {
             this.animationFrameId = null;

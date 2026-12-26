@@ -111,15 +111,29 @@
         const input = typeof text === "string" ? text : (text == null ? "" : String(text));
         let after = null;
         let before = null;
+        let afterToken = null;
+        let beforeToken = null;
 
         const out = input.replace(TOKEN_RE, (whole, keyword, dateText) => {
             const bound = keyword.toLowerCase();
             const stamp = tokenToStamp(dateText, bound, nowMs);
             if (stamp === null) return whole; // invalid -> untouched
-            if (bound === "after") after = stamp;
-            else before = stamp;
+            if (bound === "after") {
+                after = stamp;
+                afterToken = dateText;
+            } else {
+                before = stamp;
+                beforeToken = dateText;
+            }
             return " ";
         });
+
+        // Re-expand swapped raw tokens under their swapped roles so bare-year
+        // or year-month inversions keep their full inclusive spans.
+        if (after && before && after > before) {
+            after = tokenToStamp(beforeToken, "after", nowMs);
+            before = tokenToStamp(afterToken, "before", nowMs);
+        }
 
         return {
             text: out.replace(/\s+/g, " ").trim(),
@@ -171,24 +185,13 @@
 
     // Date -> YYYYMMDD, or null when the value carries no usable date.
     function publishedStamp(value) {
-        if (typeof value === "number") {
-            if (!isFinite(value)) return null;
-            return utcStamp(value);
-        }
+        const normalized = normalizeStamp(value);
+        if (normalized !== null) return normalized;
         if (typeof value !== "string") return null;
         const s = value.trim();
-        if (!s) return null;
-        const plain = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-        if (plain) {
-            const y = Number(plain[1]);
-            const mo = Number(plain[2]);
-            const d = Number(plain[3]);
-            if (!validDate(y, mo, d)) return null;
-            return `${plain[1]}${plain[2]}${plain[3]}`;
-        }
+        if (!s || /^\d{4}-\d{2}-\d{2}/.test(s) || /^\d{8}$/.test(s)) return null;
         const t = Date.parse(s);
-        if (!isFinite(t)) return null;
-        return utcStamp(t);
+        return isFinite(t) ? utcStamp(t) : null;
     }
 
     function matches(publishedIso, range) {
