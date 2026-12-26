@@ -623,6 +623,19 @@ console.log("Running Core Audit Tests...\n");
     hPl.ctx.hydrateBootSettingsUI = () => {};
     hPl.get("loadState")();
     assert.ok(hPl.state.ontologyGraph.nodes[migratedId], "loadState must migrate legacy node_ucabcd via persisted playlists");
+
+    // Also migrate when channelId exists ONLY in persisted queue_states
+    const hQs = boot();
+    vm.runInContext(ontSrc, hQs.ctx, { filename: "ontology.js" });
+    hQs.store.set("wallgarden_default_channels", "[]");
+    hQs.store.set("wallgarden_default_topics", "[]");
+    hQs.store.set("wallgarden_default_blocked_channels", "[]");
+    hQs.store.set("wallgarden_default_queue_states", JSON.stringify({ qv1: { p: 1, t: 10, v: { id: "qv1", channelId: "UCab-cd" } } }));
+    hQs.store.set("wallgarden_default_ontology_graph", JSON.stringify(legacyGraph));
+    hQs.store.set("wallgarden_default_ontology_v2_migrated", "1");
+    hQs.ctx.hydrateBootSettingsUI = () => {};
+    hQs.get("loadState")();
+    assert.ok(hQs.state.ontologyGraph.nodes[migratedId], "loadState must migrate legacy node_ucabcd via persisted queue_states");
   }
 
   // 2. resetDiscoveryFeed releases in-flight preload & fallback loading flags
@@ -730,18 +743,23 @@ console.log("Running Core Audit Tests...\n");
       "_wgSlim must preserve contentPatterns in ratingStates");
     const topicId = h.get("makeNodeId")("optics");
     const patternId = h.get("makeNodeId")("all-caps");
+    const labChId = h.get("makeNodeId")("UClab");
     assert.ok(h.state.ontologyGraph.nodes[topicId].weight > 0);
     assert.ok(h.state.ontologyGraph.nodes[patternId].weight > 0);
+    // Newer sparse same-rating refresh must preserve applied ontology metadata for later tombstone revert
+    h.get("_wgApplyRemoteRatings")({ slimV1: { r: 5, t: Date.now() + 500, v: { id: "slimV1" } } });
     h.get("_wgApplyRemoteRatings")({ slimV1: { r: 0, t: Date.now() + 1000, v: { id: "slimV1" } } });
     assert.strictEqual(h.state.ontologyGraph.nodes[topicId].weight, 0,
-      "remote tombstone must revert optics node weight to 0");
+      "remote tombstone after sparse same-rating refresh must revert optics node weight to 0");
     assert.strictEqual(h.state.ontologyGraph.nodes[patternId].weight, 0,
-      "remote tombstone must revert all-caps ContentPattern node weight to 0");
+      "remote tombstone after sparse same-rating refresh must revert all-caps node weight to 0");
+    assert.strictEqual(h.state.ontologyGraph.nodes[labChId].weight, 0,
+      "remote tombstone after sparse same-rating refresh must revert channel node weight to 0");
     Object.values(h.state.ontologyGraph.edges).forEach(e => {
       assert.strictEqual(e.weight, 0, `incident edge ${e.id} must revert to 0`);
     });
 
-    // Discover-only disliked video (absent from feeds/likes/queue/cache) reverts cleanly on remote undislike
+    // Discover-only disliked video reverts cleanly on both remote undislike and live extension UNDISLIKE stub
     const hDisc = boot();
     vm.runInContext(ontSrc, hDisc.ctx, { filename: "ontology.js" });
     hDisc.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
@@ -754,6 +772,19 @@ console.log("Running Core Audit Tests...\n");
     hDisc.get("_wgApplyRemoteRatings")({ discOnly1: { r: 0, t: Date.now() + 1000, v: { id: "discOnly1" } } });
     assert.strictEqual(hDisc.state.ontologyGraph.nodes[cerId].weight, 0, "Discover-only topic weight reverts to 0");
     assert.strictEqual(hDisc.state.ontologyGraph.nodes[chId].weight, 0, "Discover-only channel weight reverts to 0");
+
+    // Live extension UNDISLIKE stub reverses stored Discover topic/channel/edges via ratingStates
+    const hExt = boot();
+    vm.runInContext(ontSrc, hExt.ctx, { filename: "ontology.js" });
+    hExt.ctx.showToast = () => {};
+    hExt.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+    hExt.get("applyVideoRating")(discVid, -5);
+    hExt.get("EXTENSION_SYNC_HANDLERS").UNDISLIKE({ action: "UNDISLIKE", videoId: "discOnly1", title: "Stub" });
+    assert.strictEqual(hExt.state.ontologyGraph.nodes[cerId].weight, 0, "extension UNDISLIKE stub reverts topic weight to 0");
+    assert.strictEqual(hExt.state.ontologyGraph.nodes[chId].weight, 0, "extension UNDISLIKE stub reverts channel weight to 0");
+    Object.values(hExt.state.ontologyGraph.edges).forEach(e => {
+      assert.strictEqual(e.weight, 0, `extension UNDISLIKE stub reverts edge ${e.id} to 0`);
+    });
   }
 
   // 6. Zero-result Google API search caches [] so renderSearchView does not re-fetch

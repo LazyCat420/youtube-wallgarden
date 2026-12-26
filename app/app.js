@@ -2574,6 +2574,8 @@ function collectKnownChannelIds() {
     (state.queue || []).forEach(v => add(v && v.channelId));
     Object.values(state.playlists || {}).forEach(pl => (pl && pl.videos || []).forEach(v => add(v && v.channelId)));
     Object.values(state.ratingStates || {}).forEach(st => add(st && st.v && st.v.channelId));
+    Object.values(state.queueStates || {}).forEach(st => add(st && st.v && st.v.channelId));
+    Object.values(state.playlistStates || {}).forEach(pl => Object.values((pl && pl.videos) || {}).forEach(vs => add(vs && vs.v && vs.v.channelId)));
     Object.entries(state.channelProfiles || {}).forEach(([k, p]) => { if (k && k.startsWith("UC")) ids.add(k); add(p && p.channelId); });
     Object.entries((state.cache && state.cache.videos) || {}).forEach(([k, entry]) => {
         if (k && k.startsWith("UC")) ids.add(k);
@@ -3924,12 +3926,9 @@ function applyOntologyRatingTransition(video, previousRating, targetRating, prev
     const toGraphVideo = (v) => ({ ...(v || {}), matchedTopics: (v && (v._matchedTopics || v.matchedTopics)) || [] });
     if (previousRating === 5 || previousRating === -5) {
         const rv = toGraphVideo(prevVideo || video);
-        if (typeof graphRevertRating === "function") graphRevertRating(state.ontologyGraph, rv, previousRating);
-        else graphProcessRating(state.ontologyGraph, rv, previousRating === 5 ? -1 : 1);
+        if (typeof graphRevertRating === "function") graphRevertRating(state.ontologyGraph, rv, previousRating); else graphProcessRating(state.ontologyGraph, rv, previousRating === 5 ? -1 : 1);
     }
-    if (targetRating === 5 || targetRating === -5) {
-        graphProcessRating(state.ontologyGraph, toGraphVideo(video), targetRating === 5 ? 1 : -1);
-    }
+    if (targetRating === 5 || targetRating === -5) graphProcessRating(state.ontologyGraph, toGraphVideo(video), targetRating === 5 ? 1 : -1);
     return true;
 }
 
@@ -4070,7 +4069,12 @@ function _wgApplyRemoteRatings(ratings) {
         const cur = nextStates[id];
         if (!cur || rec.t > (cur.t || 0)) {
             if (!cur || cur.r !== rec.r) changed.add(id);
-            nextStates[id] = rec;
+            if (cur && cur.r === rec.r && cur.v) {
+                const mv = { ...(rec.v || {}) };
+                ["discoveryTopic", "channelId", "channelName"].forEach(k => { if (!mv[k] && cur.v[k]) mv[k] = cur.v[k]; });
+                ["matchedTopics", "contentPatterns"].forEach(k => { if ((!Array.isArray(mv[k]) || !mv[k].length) && Array.isArray(cur.v[k]) && cur.v[k].length) mv[k] = cur.v[k]; });
+                nextStates[id] = { ...rec, v: mv };
+            } else nextStates[id] = rec;
             ratingStatesMutated = true;
         }
     });
@@ -4340,11 +4344,7 @@ async function pullRemoteState() {
     }
 }
 
-function seedSyncShadows() {
-    stampRatingStates();
-    stampQueueStates();
-    stampPlaylistStates();
-}
+function seedSyncShadows() { stampRatingStates(); stampQueueStates(); stampPlaylistStates(); }
 
 function startCrossBrowserSync() {
     if (!WG_SYNC_ENABLED) return;
@@ -7287,9 +7287,8 @@ function applyVideoRating(video, targetRating, opts) {
         recordChannelNegativeFromVideo(video, "dislike");
     }
 
-    if (applyOntologyRatingTransition(video, previousRating || 0, targetRating)) {
-        saveOntologyGraph();
-    }
+    const prevRatedVideo = (state.ratingStates && state.ratingStates[video.id] && state.ratingStates[video.id].v) || null;
+    if (applyOntologyRatingTransition(video, previousRating || 0, targetRating, prevRatedVideo)) saveOntologyGraph();
 
     saveLikedVideos();
     saveVideoRatings(video);
