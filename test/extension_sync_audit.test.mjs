@@ -79,179 +79,83 @@ function bootBackground({ fetchImpl, initialStore = {}, existingAlarm = null, ta
 }
 
 function bootBridge({ origin, stored = {} }) {
-  const posted = [];
-  const bgMessages = [];
+  const posted = [], bgMessages = [], winListeners = new Map();
   let runtimeOnMessage = null;
-  const winListeners = new Map();
   const ctx = {
-    console: { log() {}, warn() {}, error() {} },
-    URL, Set, Object, Array, String,
-    setTimeout: (fn) => { fn(); return 0; },
-    document: { readyState: "complete" },
+    console: { log() {}, warn() {}, error() {} }, URL, Set, Object, Array, String,
+    setTimeout: (fn) => { fn(); return 0; }, document: { readyState: "complete" },
     window: {
-      location: { origin },
-      postMessage: (msg, targetOrigin) => posted.push({ msg, targetOrigin }),
-      addEventListener: (type, fn) => {
-        if (!winListeners.has(type)) winListeners.set(type, []);
-        winListeners.get(type).push(fn);
-      }
+      location: { origin }, postMessage: (msg, targetOrigin) => posted.push({ msg, targetOrigin }),
+      addEventListener: (type, fn) => { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn); }
     },
     chrome: {
       storage: { local: { get: (_keys, cb) => cb && cb(clone(stored)) } },
-      runtime: {
-        id: "test-ext-id",
-        lastError: null,
-        sendMessage: (msg, cb) => { bgMessages.push(msg); if (cb) cb({ pending: [] }); },
-        onMessage: { addListener: (fn) => { runtimeOnMessage = fn; } }
-      }
+      runtime: { id: "test-ext-id", lastError: null, sendMessage: (msg, cb) => { bgMessages.push(msg); if (cb) cb({ pending: [] }); }, onMessage: { addListener: (fn) => { runtimeOnMessage = fn; } } }
     }
   };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(bridgeSrc, ctx);
+  ctx.globalThis = ctx; vm.createContext(ctx); vm.runInContext(bridgeSrc, ctx);
   return { posted, bgMessages, runtimeOnMessage: () => runtimeOnMessage, winListeners, win: ctx.window };
 }
 
 function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorImpl, querySelectorAllImpl } = {}) {
-  const intervals = [];
-  const timeouts = [];
-  const sent = [];
-  const docListeners = new Map();
-  let storageChangedListener = null;
-  const store = clone(initialStore) || {};
-  const deferredStorageGets = [];
-  const headChildren = [];
-  const bodyChildren = [];
-  const fypObserved = [];
-  let fypCallback = null;
-  let observerCallback = null;
-  let observerOpts = null;
-  const windowLocation = {
-    pathname: "/watch",
-    search: "?v=currentvid01",
-    hostname: "www.youtube.com",
-    href: "https://www.youtube.com/watch?v=currentvid01",
-    ...locationOverrides
-  };
-  let activeVideoEl = null;
-  const styleEls = new Map();
+  const intervals = [], timeouts = [], sent = [], docListeners = new Map(), deferredStorageGets = [];
+  const store = clone(initialStore) || {}, headChildren = [], bodyChildren = [], fypObserved = [], styleEls = new Map();
+  let storageChangedListener = null, fypCallback = null, observerCallback = null, observerOpts = null, activeVideoEl = null;
+  const windowLocation = { pathname: "/watch", search: "?v=currentvid01", hostname: "www.youtube.com", href: "https://www.youtube.com/watch?v=currentvid01", ...locationOverrides };
   const ctx = {
     console: { log() {}, warn() {}, error() {} },
-    Math, Date, JSON, Set, Map, WeakMap, WeakSet, Object, Array, Promise, Number, String, RegExp, Intl,
-    URLSearchParams, URL,
+    Math, Date, JSON, Set, Map, WeakMap, WeakSet, Object, Array, Promise, Number, String, RegExp, Intl, URLSearchParams, URL,
     requestAnimationFrame: (fn) => { fn(); return 0; },
-    setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; },
-    clearTimeout: () => {},
-    setInterval: (fn, ms) => { intervals.push(fn); return intervals.length; },
-    clearInterval: () => {},
-    window: {
-      location: windowLocation,
-      addEventListener() {},
-      removeEventListener() {},
-      postMessage() {},
-      open() {}
-    },
+    setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; }, clearTimeout: () => {},
+    setInterval: (fn) => { intervals.push(fn); return intervals.length; }, clearInterval: () => {},
+    window: { location: windowLocation, addEventListener() {}, removeEventListener() {}, postMessage() {}, open() {} },
     location: windowLocation,
     document: {
-      hidden: false,
-      visibilityState: "visible",
-      title: "Fallback Title - YouTube",
-      addEventListener: (type, fn) => {
-        if (!docListeners.has(type)) docListeners.set(type, []);
-        docListeners.get(type).push(fn);
-      },
-      removeEventListener() {},
-      dispatchEvent() {},
-      createElement: (tag) => makeFakeEl(tag),
+      hidden: false, visibilityState: "visible", title: "Fallback Title - YouTube",
+      addEventListener: (type, fn) => { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+      removeEventListener() {}, dispatchEvent() {}, createElement: (tag) => makeFakeEl(tag),
       querySelector: (sel) => {
-        if (querySelectorImpl) {
-          const r = querySelectorImpl(sel);
-          if (r !== undefined) return r;
-        }
-        if (sel === "video.html5-main-video") return activeVideoEl;
-        return null;
+        if (querySelectorImpl) { const r = querySelectorImpl(sel); if (r !== undefined) return r; }
+        return sel === "video.html5-main-video" ? activeVideoEl : null;
       },
       querySelectorAll: (sel) => (querySelectorAllImpl ? querySelectorAllImpl(sel) : []),
       getElementById: (id) => styleEls.get(id) || null,
       head: { appendChild: (el) => { if (el.id) styleEls.set(el.id, el); headChildren.push(el); return el; } },
       documentElement: { classList: { toggle() {}, add() {}, remove() {} }, style: {} },
-      body: {
-        classList: { toggle() {}, add() {}, remove() {} },
-        style: {},
-        appendChild: (el) => { bodyChildren.push(el); return el; }
-      }
+      body: { classList: { toggle() {}, add() {}, remove() {} }, style: {}, appendChild: (el) => { bodyChildren.push(el); return el; } }
     },
     chrome: {
       storage: {
-        local: {
-          get: (keys, cb) => {
-            if (!cb) return;
-            if (booted) cb(clone(store));
-            else deferredStorageGets.push(() => cb(clone(store)));
-          },
-          set: (obj) => { Object.assign(store, clone(obj)); }
-        },
+        local: { get: (_k, cb) => { if (!cb) return; if (booted) cb(clone(store)); else deferredStorageGets.push(() => cb(clone(store))); }, set: (obj) => { Object.assign(store, clone(obj)); } },
         onChanged: { addListener: (fn) => { storageChangedListener = fn; } }
       },
-      runtime: {
-        lastError: null,
-        sendMessage: (msg, cb) => { sent.push(msg); if (cb) cb(); },
-        onMessage: { addListener() {} },
-        getURL: (p) => p
-      }
+      runtime: { lastError: null, sendMessage: (msg, cb) => { sent.push(msg); if (cb) cb(); }, onMessage: { addListener() {} }, getURL: (p) => p }
     },
-    MutationObserver: class {
-      constructor(cb) { observerCallback = cb; }
-      observe(_t, opts) { observerOpts = opts; }
-      disconnect() {}
-    },
-    IntersectionObserver: class {
-      constructor(cb) { fypCallback = cb; }
-      observe(el) { fypObserved.push(el); }
-      unobserve() {}
-      disconnect() {}
-    },
-    Node: { ELEMENT_NODE: 1 },
-    KeyboardEvent: class {}
+    MutationObserver: class { constructor(cb) { observerCallback = cb; } observe(_t, opts) { observerOpts = opts; } disconnect() {} },
+    IntersectionObserver: class { constructor(cb) { fypCallback = cb; } observe(el) { fypObserved.push(el); } unobserve() {} disconnect() {} },
+    Node: { ELEMENT_NODE: 1 }, KeyboardEvent: class {}
   };
   let booted = false;
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(contentSrc, ctx);
-  booted = true;
-  deferredStorageGets.forEach(fn => fn());
+  ctx.globalThis = ctx; vm.createContext(ctx); vm.runInContext(contentSrc, ctx);
+  booted = true; deferredStorageGets.forEach(fn => fn());
 
   function makeVideoEl({ adClass = "" } = {}) {
-    const listeners = new Map();
-    const playerClasses = new Set(adClass ? [adClass] : []);
+    const listeners = new Map(), playerClasses = new Set(adClass ? [adClass] : []);
     return {
-      duration: 100,
-      currentTime: 0,
+      duration: 100, currentTime: 0,
       closest: (sel) => sel === ".html5-video-player" ? { classList: { contains: (c) => playerClasses.has(c) } } : null,
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        if (listeners.has(type)) listeners.get(type).delete(fn);
-      },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { if (listeners.has(type)) listeners.get(type).delete(fn); },
       listenerCount: (type) => (listeners.has(type) ? listeners.get(type).size : 0),
       emit(type) { for (const fn of Array.from(listeners.get(type) || [])) fn(); }
     };
   }
-
   return {
-    ctx, intervals, timeouts, sent, store, windowLocation, bodyChildren, styleEls,
-    fypObserved, getFypCallback: () => fypCallback, getObserverCallback: () => observerCallback,
-    getObserverOpts: () => observerOpts, docListeners,
-    getStorageChanged: () => storageChangedListener,
-    makeVideoEl,
-    setVideoEl(el) { activeVideoEl = el; },
+    ctx, intervals, timeouts, sent, store, windowLocation, bodyChildren, styleEls, fypObserved,
+    getFypCallback: () => fypCallback, getObserverCallback: () => observerCallback, getObserverOpts: () => observerOpts,
+    docListeners, getStorageChanged: () => storageChangedListener, makeVideoEl, setVideoEl(el) { activeVideoEl = el; },
     eval: (code) => vm.runInContext(code, ctx),
-    sendSyncEvent: (action, data) => vm.runInContext(
-      `sendSyncEvent(${JSON.stringify(action)}, ${JSON.stringify(data || {})})`,
-      ctx
-    )
+    sendSyncEvent: (action, data) => vm.runInContext(`sendSyncEvent(${JSON.stringify(action)}, ${JSON.stringify(data || {})})`, ctx)
   };
 }
 
@@ -509,29 +413,42 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   h.eval("tryInjectBlockItem()");
   assert.strictEqual(sheetPopup.children.length, 1, "hidden listbox must not block Path 2 sheet injection");
 
-  // Drive through real captured document click listener (menu button -> reused item, standalone tp-yt-paper-item, Remove from Watch later)
+  // Drive through real captured document click listener starting from lastMenuTarget = null
+  h.eval("lastMenuTarget = null");
   const docClicks = h.docListeners.get("click") || [];
+  assert.strictEqual(docClicks.length, 3, "exactly one click listener per subsystem (menu, watch, FYP)");
   const fireDocClick = (target) => docClicks.forEach(fn => fn({ target }));
   const menuBtn = makeFakeEl("button", {
     closest: (s) => s.includes("More actions") ? menuBtn : (s.includes("yt-lockup-view-model") ? card : null)
   });
   fireDocClick(menuBtn);
+  assert.strictEqual(h.eval("lastMenuTarget"), card, "menu button click populates lastMenuTarget");
   const menuItem = makeFakeEl("ytd-menu-service-item-renderer", { textContent: "Not interested" });
   const innerSpan = makeFakeEl("span", { closest: (s) => s.includes("ytd-menu-service-item-renderer") ? menuItem : null });
+  const beforeLogLen = h.eval("blocklist.rejectionLog.length");
   fireDocClick(innerSpan);
-  assert.strictEqual(h.sent.length, 1);
+  assert.strictEqual(h.eval("blocklist.rejectionLog.length"), beforeLogLen + 1, "rejection fires exactly once");
   assert.strictEqual(h.sent[0].data.action, "NOT_INTERESTED");
   assert.strictEqual(h.sent[0].data.videoId, "cardVid1234");
   menuItem.textContent = "Remove from Watch later";
   fireDocClick(innerSpan);
   assert.strictEqual(h.sent[1].data.action, "WATCHLIST_REMOVE");
-  const paperItem = makeFakeEl("tp-yt-paper-item", {
-    textContent: "Save to Watch later",
-    closest: (s) => s.includes("ytd-menu-popup-renderer") ? {} : null
-  });
-  const paperSpan = makeFakeEl("span", { closest: (s) => s === "tp-yt-paper-item" ? paperItem : null });
-  fireDocClick(paperSpan);
+  const paperItem = makeFakeEl("tp-yt-paper-item", { textContent: "Save to Watch later", closest: (s) => s.includes("ytd-menu-popup-renderer") ? {} : null });
+  fireDocClick(makeFakeEl("span", { closest: (s) => s === "tp-yt-paper-item" ? paperItem : null }));
   assert.strictEqual(h.sent[2].data.action, "WATCHLIST_ADD");
+
+  // Delegated "Remove from Watch later" on /playlist?list=WL (ytd-playlist-video-renderer, no ?v= in URL)
+  const wl = bootContent({ locationOverrides: { pathname: "/playlist", search: "?list=WL" } });
+  const wlRow = makeFakeEl("ytd-playlist-video-renderer", {
+    querySelector: (s) => s.includes("watch?v=") ? { getAttribute: () => "/watch?v=wlVideo0001&list=WL" } : null
+  });
+  const wlBtn = makeFakeEl("button", { closest: (s) => s.includes("More actions") ? wlBtn : (s.includes("ytd-playlist-video-renderer") ? wlRow : null) });
+  const wlClicks = wl.docListeners.get("click") || [];
+  wlClicks.forEach(fn => fn({ target: wlBtn }));
+  const wlRm = makeFakeEl("ytd-menu-service-item-renderer", { textContent: "Remove from Watch later" });
+  wlClicks.forEach(fn => fn({ target: makeFakeEl("span", { closest: (s) => s.includes("ytd-menu-service-item-renderer") ? wlRm : null }) }));
+  assert.strictEqual(wl.sent[0].data.action, "WATCHLIST_REMOVE");
+  assert.strictEqual(wl.sent[0].data.videoId, "wlVideo0001");
 
   // blockChannelAndHide syncs BLOCK_CHANNEL without substituting watch-page videoId
   h.eval("blockChannelAndHide")("DirectChan", null);
@@ -623,52 +540,64 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(section.style.display, "", "disabling blockBreakingNews must unhide previously hidden shelf");
   assert.strictEqual(section.dataset.wgHiddenShelf, undefined);
 
-  // Observer drives >500 visible overflow, text-only shelf hydration, recycled-card href mutation, and partial card hydration
+  // Observer drives: (a) menu mounting later, (b) staggered href + channel text, (c) hidden recycled href, (d) tooltip/badge refresh, (e) >500 overflow
   const obsCb = unblockH.getObserverCallback();
   assert.strictEqual(unblockH.getObserverOpts().characterData, true);
   assert.deepStrictEqual(clone(unblockH.getObserverOpts().attributeFilter), ["href"]);
-  let dynTitle = "";
-  let dynMenu = null;
-  let dynVid = "partVid0001";
+  let dynTitle = "", dynChan = "GoodChan", dynMenu = null, dynVid = "partVid0001";
   const partCard = makeFakeEl("yt-lockup-view-model", {
     matches: (s) => s.includes("yt-lockup-view-model"),
     querySelector: (sel) => {
       if (sel.includes("watch?v=")) return { getAttribute: () => `/watch?v=${dynVid}` };
       if (sel.includes("h3 a")) return { textContent: dynTitle, getAttribute: () => dynTitle };
-      if (sel.includes("metadata-text")) return { textContent: "GoodChan", getAttribute: () => "" };
+      if (sel.includes("metadata-text")) return { textContent: dynChan, getAttribute: () => "" };
       if (sel.includes("ytd-menu-renderer")) return dynMenu;
-      if (sel === ".wg-inline-block") return partCard.children.find(c => c.className === "wg-inline-block") || null;
-      if (sel === ".wg-inline-save") return partCard.children.find(c => c.className === "wg-inline-save") || null;
+      if (sel === ".wg-inline-block") return dynMenu && dynMenu.children.find(c => c.className === "wg-inline-block") || null;
+      if (sel === ".wg-inline-save") return dynMenu && dynMenu.children.find(c => c.className === "wg-inline-save") || null;
       return null;
     }
   });
   partCard.closest = (s) => s.includes("yt-lockup-view-model") ? partCard : null;
-  unblockH.eval("processVideos")([partCard]); // empty title must not cache
+  unblockH.eval("appState.savedVideoIds.add('partVid0001')");
+  unblockH.eval("processVideos")([partCard]); // empty title does not cache
   dynTitle = "Hydrated Title";
-  unblockH.eval("processVideos")([partCard]); // evaluated without menu yet
-  dynMenu = makeFakeEl("ytd-menu-renderer", { closest: () => dynMenu });
+  unblockH.eval("processVideos")([partCard]); // evaluated without menu
+  dynMenu = makeFakeEl("ytd-menu-renderer", { closest: (s) => s.includes("yt-lockup-view-model") ? partCard : dynMenu });
   partCard.appendChild(dynMenu);
-  unblockH.eval("processVideos")([partCard]); // retries inline controls when menu mounts
-  assert.ok(dynMenu.children.some(c => c.className === "wg-inline-save"), "partial card retries inline controls");
+  obsCb([{ type: "childList", target: partCard, addedNodes: [dynMenu] }]); // (a) menu mounts later via observer
+  assert.strictEqual(dynMenu.children.find(c => c.className === "wg-inline-save")?.textContent, "🌿");
+  // (d) recycle with retained buttons -> tooltip + save glyph update (🌿 -> ＋)
+  const inPartCard = (s) => s.includes("yt-lockup-view-model") ? partCard : null;
+  dynVid = "unsavedVid2"; dynChan = "NewChan";
+  obsCb([{ type: "attributes", target: makeFakeEl("a", { closest: inPartCard }), addedNodes: [] }]);
+  assert.strictEqual(dynMenu.children.find(c => c.className === "wg-inline-save")?.textContent, "＋");
+  assert.strictEqual(dynMenu.children.find(c => c.className === "wg-inline-block")?.title, 'Block "NewChan"');
+  // (b) staggered: frame 1 href changes, frame 2 channel text becomes blocked; (c) hidden recycled href restores
+  unblockH.eval("blocklist.channels.push('stagbad')");
+  dynVid = "stagVid0003";
+  obsCb([{ type: "attributes", target: makeFakeEl("a", { closest: inPartCard }), addedNodes: [] }]);
+  dynChan = "StagBad";
+  obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: makeFakeEl("span", { closest: inPartCard }) }, addedNodes: [] }]);
+  assert.strictEqual(partCard.style.display, "none", "staggered channel text hides card");
+  dynVid = "restored004"; dynChan = "GoodChan";
+  obsCb([{ type: "attributes", target: makeFakeEl("a", { closest: inPartCard }), addedNodes: [] }]);
+  assert.strictEqual(partCard.style.display, "", "hidden recycled card restores on href mutation");
 
-  // Text-only shelf hydration via observer characterData
   let lateShelfTitle = "";
   const lateShelf = makeFakeEl("ytd-rich-shelf-renderer", {
     matches: (s) => s.includes("ytd-rich-shelf-renderer"),
     querySelector: (sel) => sel === "#title-text" ? { textContent: lateShelfTitle } : null
   });
-  const shelfTextTarget = makeFakeEl("span", { closest: (s) => s.includes("ytd-rich-shelf-renderer") ? lateShelf : null });
   lateShelfTitle = "Trending";
-  obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: shelfTextTarget }, addedNodes: [] }]);
+  obsCb([{ type: "characterData", target: { nodeType: 3, parentElement: makeFakeEl("span", { closest: (s) => s.includes("ytd-rich-shelf-renderer") ? lateShelf : null }) }, addedNodes: [] }]);
   assert.strictEqual(lateShelf.style.display, "none", "text-only characterData mutation hydrates & hides shelf");
 
-  // >500 visible additions trigger full rescanVisiblePage()
-  const overflowNodes = Array.from({ length: 505 }, () => makeFakeEl("div"));
+  // (e) >500 visible additions trigger full rescanVisiblePage()
   mountedCards = [partCard];
   dynVid = "recycled505";
-  obsCb([{ type: "childList", target: makeFakeEl("div"), addedNodes: overflowNodes }]);
-  assert.strictEqual(unblockH.eval("evaluatedVideos").get(partCard), "recycled505", ">500 visible overflow rescans visible page");
-  console.log("✅ WeakMap Polymer recycling, observer overflow/text/partial hydration, and unblock/unhide verified");
+  obsCb([{ type: "childList", target: makeFakeEl("div"), addedNodes: Array.from({ length: 505 }, () => makeFakeEl("div")) }]);
+  assert.ok(unblockH.eval("evaluatedVideos").get(partCard).startsWith("recycled505|"), ">500 visible overflow rescans visible page");
+  console.log("✅ WeakMap Polymer recycling, observer staggered/menu/overflow hydration, and unblock/unhide verified");
 }
 
 // 10. Bug 7 & 8: serialized wg_probed_likes across concurrent tabs; cold-load list=LL retry scrape; exact list=LL in popup.
@@ -782,42 +711,59 @@ function bootContent({ locationOverrides = {}, initialStore = {}, querySelectorI
   assert.strictEqual(watchH.eval("_seenFypCards.get('relVid12345').clicked"), false, "right-click must not mark FYP clicked");
   auxListeners.forEach(fn => fn({ type: "auxclick", button: 1, target: relatedCard }));
   assert.strictEqual(watchH.eval("_seenFypCards.get('relVid12345').clicked"), true, "middle-click must mark FYP clicked");
-  // Recycled card reads live videoId on click
+  // Recycled card & second DOM card instance via real document click events
   relVid = "recVid99999";
   watchH.getFypCallback()([{ isIntersecting: true, intersectionRatio: 0.8, target: relatedCard }]);
-  watchH.eval("sendSaveEvent")({ videoId: "recVid99999" });
-  assert.strictEqual(watchH.eval("_seenFypCards.get('recVid99999').clicked"), true, "sendSaveEvent must mark FYP card clicked");
+  (watchH.docListeners.get("click") || []).forEach(fn => fn({ type: "click", button: 0, target: relatedCard }));
+  assert.strictEqual(watchH.eval("_seenFypCards.get('recVid99999').clicked"), true, "recycled card click marks live videoId");
+  const dupCard = makeFakeEl("yt-lockup-view-model", {
+    closest: (sel) => sel === "#related" ? {} : (sel.includes("yt-lockup-view-model") ? dupCard : null),
+    querySelector: (sel) => sel.includes("watch?v=") ? { getAttribute: () => "/watch?v=dupVid77777" } : null
+  });
+  watchH.getFypCallback()([{ isIntersecting: true, intersectionRatio: 0.8, target: dupCard }]);
+  (watchH.docListeners.get("click") || []).forEach(fn => fn({ type: "click", button: 0, target: dupCard }));
+  assert.strictEqual(watchH.eval("_seenFypCards.get('dupVid77777').clicked"), true, "second DOM card click marks clicked");
 
-  // Grapheme counting for ZWJ + flag emojis + comment allowlist reconciliation & removal mutation
-  assert.strictEqual(watchH.eval("countEmojiGraphemes('👨‍👩‍👧‍👦')"), 1, "ZWJ family emoji must count as 1 grapheme");
-  assert.strictEqual(watchH.eval("countEmojiGraphemes('🇺🇸🇨🇦🇫🇷🇬🇧🇯🇵🇧🇷')"), 6, "6 flag emojis must count as 6");
+  // Grapheme counting for ZWJ + flag emojis + comment allowlist, audit toggle, removal-only, hidden-tab & overflow refresh
+  assert.strictEqual(watchH.eval("countEmojiGraphemes('👨‍👩‍👧‍👦')"), 1);
+  assert.strictEqual(watchH.eval("countEmojiGraphemes('🇺🇸🇨🇦🇫🇷🇬🇧🇯🇵🇧🇷')"), 6);
   assert.strictEqual(watchH.eval("countEmojiGraphemes('😂😂🇺🇸🇺🇸')"), 4);
 
+  const mkThread = (id) => makeFakeEl("ytd-comment-thread-renderer", {
+    classes: ["wg-comment-filtered"], dataset: { wgCfRule: "scam" },
+    matches: (s) => s === "ytd-comment-thread-renderer",
+    querySelector: (s) => s.includes("#content-text") ? { textContent: "dm me on telegram" }
+      : (s.includes("#author-text") ? { textContent: "Bot" } : (s.includes("lc=") ? { getAttribute: () => `?lc=${id}` } : null))
+  });
   const cfBar = makeFakeEl("div", { dataset: {} });
   const cfHost = makeFakeEl("ytd-comments", { querySelector: (s) => s.includes(".wg-cf-bar") ? cfBar : null });
-  const thread1 = makeFakeEl("ytd-comment-thread-renderer", {
-    classes: ["wg-comment-filtered"],
-    dataset: { wgCfRule: "scam" },
-    matches: (s) => s === "ytd-comment-thread-renderer",
-    querySelector: (s) => {
-      if (s.includes("#content-text")) return { textContent: "dm me on telegram" };
-      if (s.includes("#author-text")) return { textContent: "Bot" };
-      if (s.includes("lc=")) return { getAttribute: () => "?lc=cid_allow" };
-      return null;
-    }
-  });
-  let filteredThreads = [thread1];
+  const t1 = mkThread("cid_allow"), t2 = mkThread("cid_keep");
+  let filteredThreads = [t1, t2];
   const cmH = bootContent({
+    initialStore: { filterComments: true, commentAuditMode: true },
     querySelectorImpl: (s) => s === "ytd-comments#comments" ? cfHost : undefined,
     querySelectorAllImpl: (sel) => sel === "ytd-comment-thread-renderer.wg-comment-filtered" ? filteredThreads : []
   });
-  assert.deepStrictEqual(clone(cmH.eval("collectCommentFilterCounts()")), { scam: 1 });
   cmH.getStorageChanged()({ commentAllowlist: { newValue: ["cid_allow"] } }, "local");
-  assert.strictEqual(thread1.classList.contains("wg-comment-filtered"), false, "allowlist change must unfilter mounted thread");
+  assert.strictEqual(t1.classList.contains("wg-comment-filtered"), false, "allowlist unfilters t1");
+  filteredThreads = [t2];
+  cmH.getStorageChanged()({ commentAuditMode: { newValue: false } }, "local");
+  assert.ok(cfBar.dataset.wgCfSig.includes("1|0|"), "audit-mode toggle refreshes bar");
+  // Standalone removal-only mutation while cfBar is still connected removes bar
   filteredThreads = [];
-  cmH.getObserverCallback()([{ type: "childList", target: cfHost, addedNodes: [], removedNodes: [thread1] }]);
-  assert.strictEqual(cfBar.isConnected, false, "removal-only comment thread mutation refreshes bar");
-  console.log("✅ delegated FYP auxclick/recycled, flag graphemes, and comment allowlist/removal reconciliation verified");
+  cmH.getObserverCallback()([{ type: "childList", target: cfHost, addedNodes: [], removedNodes: [t2] }]);
+  assert.strictEqual(cfBar.isConnected, false, "standalone removal-only mutation removes bar");
+  // Hidden-tab & >500 overflow comment removal refresh bar via rescanVisiblePage()
+  cfBar.isConnected = true;
+  cmH.ctx.document.hidden = true;
+  cmH.getObserverCallback()([{ type: "childList", target: cfHost, addedNodes: [], removedNodes: [t2] }]);
+  cmH.ctx.document.hidden = false;
+  (cmH.docListeners.get("visibilitychange") || []).forEach(fn => fn());
+  assert.strictEqual(cfBar.isConnected, false, "hidden-tab removal refreshes bar on visibilitychange");
+  cfBar.isConnected = true;
+  cmH.getObserverCallback()([{ type: "childList", target: cfHost, addedNodes: Array.from({ length: 505 }, () => makeFakeEl("div")), removedNodes: [t2] }]);
+  assert.strictEqual(cfBar.isConnected, false, ">500 overflow removal refreshes bar");
+  console.log("✅ delegated FYP auxclick/recycled/dup, flag graphemes, and comment allowlist/audit/removal/hidden/overflow verified");
 }
 
 console.log("\nAll extension sync audit tests passed!");

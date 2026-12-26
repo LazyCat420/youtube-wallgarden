@@ -128,18 +128,9 @@ function findCardMenuRenderer(cardEl) {
         || null;
 }
 
-/** Shared hover reveal for the inline block/save buttons on feed cards. */
 function attachCardHoverReveal(btn, cardEl) {
-    cardEl.addEventListener('mouseenter', () => {
-        btn.style.opacity = '1';
-        btn.style.transform = 'scale(1)';
-        btn.style.pointerEvents = 'auto';
-    });
-    cardEl.addEventListener('mouseleave', () => {
-        btn.style.opacity = '0';
-        btn.style.transform = 'scale(0.7)';
-        btn.style.pointerEvents = 'none';
-    });
+    cardEl.addEventListener('mouseenter', () => { btn.style.opacity = '1'; btn.style.transform = 'scale(1)'; btn.style.pointerEvents = 'auto'; });
+    cardEl.addEventListener('mouseleave', () => { btn.style.opacity = '0'; btn.style.transform = 'scale(0.7)'; btn.style.pointerEvents = 'none'; });
 }
 
 // Cache of the dashboard's state, mirrored back to us over the reverse channel
@@ -391,7 +382,7 @@ function startMenuInterceptor() {
         if (menuButton) {
             const videoCard = menuButton.closest(
                 'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ' +
-                'ytd-reel-item-renderer, yt-lockup-view-model'
+                'ytd-reel-item-renderer, yt-lockup-view-model, ytd-playlist-video-renderer'
             );
             lastMenuTarget = videoCard || null;
             if (videoCard) {
@@ -1281,10 +1272,29 @@ function extractCardVideoId(cardEl) {
     return '';
 }
 
+function readCardTitleText(cardEl) {
+    const titleEl = cardEl && cardEl.querySelector ? cardEl.querySelector(WG_CARD_TITLE_SELECTOR) : null;
+    return titleEl ? (titleEl.textContent || (titleEl.getAttribute && titleEl.getAttribute('title')) || '').trim() : '';
+}
+
+function cardEvalKey(cardEl) {
+    const channelText = readCardChannelName(cardEl);
+    const titleText = readCardTitleText(cardEl);
+    if (!titleText || !channelText) return '';
+    return `${extractCardVideoId(cardEl)}|${channelText.toLowerCase()}|${titleText}`;
+}
+
+function isCardMissingInlineControls(cardEl) {
+    if (!cardEl || (cardEl.style && cardEl.style.display === 'none')) return false;
+    if (settings.enableSmartBlock && !cardEl.querySelector('.wg-inline-block')) return true;
+    return !!(extractCardVideoId(cardEl) && !cardEl.querySelector('.wg-inline-save'));
+}
+
 function isCardAlreadyEvaluated(cardEl) {
     if (!evaluatedVideos.has(cardEl)) return false;
-    const currentId = extractCardVideoId(cardEl);
-    return !!(currentId && evaluatedVideos.get(cardEl) === currentId);
+    const key = cardEvalKey(cardEl);
+    if (!key || evaluatedVideos.get(cardEl) !== key) return false;
+    return !isCardMissingInlineControls(cardEl);
 }
 
 function processAddedObserverNodes(nodes, videoSelectors, fypCardSelectors, shelfSelectors) {
@@ -1389,6 +1399,7 @@ function rescanVisiblePage() {
         observeFypCardElements(document.querySelectorAll(WG_VIDEO_CARD_SELECTORS));
     }
     if (location.pathname.startsWith('/watch') || settings.filterComments) runWatchPageMaintenance();
+    if (settings.filterComments) renderCommentFilterBar();
 }
 
 function flushObserverFrame(state) {
@@ -1551,29 +1562,22 @@ function applyVideoCardBlocking(videoEl, titleText, channelText) {
 }
 
 function processSingleVideoCard(videoEl) {
-    const currentId = extractCardVideoId(videoEl);
     const hadPrevious = evaluatedVideos.has(videoEl);
-    const isVisible = !videoEl.style || videoEl.style.display !== 'none';
-    if (hadPrevious && currentId && evaluatedVideos.get(videoEl) === currentId) {
-        if (isVisible) { const ch = readCardChannelName(videoEl); if (ch) ensureCardInlineControls(videoEl, ch); }
-        return;
-    }
-    const titleEl = videoEl.querySelector(WG_CARD_TITLE_SELECTOR);
-    const channelEl = videoEl.querySelector(WG_CARD_CHANNEL_SELECTOR);
-    if (!titleEl || !channelEl) return;
-    const titleText = (titleEl.textContent || (titleEl.getAttribute && titleEl.getAttribute('title')) || '').trim();
+    const key = cardEvalKey(videoEl);
+    if (!key) return;
     const channelText = readCardChannelName(videoEl);
-    if (!titleText || !channelText) return;
-    const evalKey = currentId || `${channelText.toLowerCase()}::${titleText}`;
-    if (hadPrevious && evaluatedVideos.get(videoEl) === evalKey) {
-        if (isVisible) ensureCardInlineControls(videoEl, channelText);
+    const titleText = readCardTitleText(videoEl);
+    if (hadPrevious && evaluatedVideos.get(videoEl) === key) {
+        if (!videoEl.style || videoEl.style.display !== 'none') ensureCardInlineControls(videoEl, channelText);
         return;
     }
     if (shouldRestoreVideoCard(videoEl, hadPrevious)) restoreRecycledCard(videoEl);
     if (videoEl.style && videoEl.style.display === 'none') return;
-    evaluatedVideos.set(videoEl, evalKey);
+    evaluatedVideos.set(videoEl, key);
     if (applyVideoCardBlocking(videoEl, titleText, channelText)) return;
-    ensureCardInlineControls(videoEl, channelText);
+    if (settings.enableSmartBlock) injectInlineBlockIcon(videoEl, channelText);
+    const saveMeta = scrapeCardMetadata(videoEl);
+    if (saveMeta) injectInlineSaveIcon(videoEl, saveMeta);
 }
 
 function processVideos(videoElements) {
@@ -2237,7 +2241,6 @@ function startFypAvoidanceTracker() {
 //  WALLGARDEN: On-page Save button + playlist picker (Phase 1/2)
 // ============================================================
 
-/** Lightweight transient toast on the YouTube page itself. */
 function wgToast(message) {
     let container = document.getElementById('wg-toast-container');
     if (!container) {
@@ -2250,15 +2253,8 @@ function wgToast(message) {
     toast.textContent = message;
     toast.style.cssText = 'background:#0f1a12;color:#d7f5df;padding:10px 16px;border:1px solid #2e7d46;border-radius:10px;font-size:13px;font-family:"Roboto",Arial,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.4);opacity:0;transform:translateY(8px);transition:opacity .2s ease,transform .2s ease;';
     container.appendChild(toast);
-    requestAnimationFrame(() => {
-        toast.style.opacity = '1';
-        toast.style.transform = 'translateY(0)';
-    });
-    setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateY(8px)';
-        setTimeout(() => toast.remove(), 250);
-    }, 2600);
+    requestAnimationFrame(() => { toast.style.opacity = '1'; toast.style.transform = 'translateY(0)'; });
+    setTimeout(() => { toast.style.opacity = '0'; toast.style.transform = 'translateY(8px)'; setTimeout(() => toast.remove(), 250); }, 2600);
 }
 
 /**
@@ -2293,17 +2289,14 @@ function sendSaveEvent(ctx, playlist) {
 let wgSaveMenuEl = null;
 
 function closeSaveMenu() {
-    if (wgSaveMenuEl) {
-        wgSaveMenuEl.remove();
-        wgSaveMenuEl = null;
-        document.removeEventListener('click', onSaveMenuOutsideClick, true);
-    }
+    if (!wgSaveMenuEl) return;
+    wgSaveMenuEl.remove();
+    wgSaveMenuEl = null;
+    document.removeEventListener('click', onSaveMenuOutsideClick, true);
 }
 
 function onSaveMenuOutsideClick(e) {
-    if (wgSaveMenuEl && !wgSaveMenuEl.contains(e.target) && !e.target.closest('.wg-save-wrap')) {
-        closeSaveMenu();
-    }
+    if (wgSaveMenuEl && !wgSaveMenuEl.contains(e.target) && !e.target.closest('.wg-save-wrap')) closeSaveMenu();
 }
 
 function openSaveMenu(anchorBtn) {
@@ -2407,30 +2400,14 @@ function ensureWatchPageButton() {
     caret.textContent = '▾';
 
     [main, caret].forEach(b => {
-        b.addEventListener('mouseenter', () => b.style.filter = 'brightness(1.25)');
-        b.addEventListener('mouseleave', () => b.style.filter = '');
+        b.addEventListener('mouseenter', () => { b.style.filter = 'brightness(1.25)'; });
+        b.addEventListener('mouseleave', () => { b.style.filter = ''; });
     });
-
-    main.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        sendSaveEvent(getActionContext(true));
-    });
-    caret.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (wgSaveMenuEl) closeSaveMenu();
-        else openSaveMenu(caret);
-    });
-
-    wrap.appendChild(main);
-    wrap.appendChild(caret);
-
-    if (subscribe && subscribe.parentElement) {
-        subscribe.insertAdjacentElement('afterend', wrap);
-    } else {
-        owner.appendChild(wrap);
-    }
+    main.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); sendSaveEvent(getActionContext(true)); });
+    caret.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if (wgSaveMenuEl) closeSaveMenu(); else openSaveMenu(caret); });
+    wrap.append(main, caret);
+    if (subscribe && subscribe.parentElement) subscribe.insertAdjacentElement('afterend', wrap);
+    else owner.appendChild(wrap);
     refreshWatchButtonState();
     console.log('[Wallgarden] Injected Save button on watch page');
 }
