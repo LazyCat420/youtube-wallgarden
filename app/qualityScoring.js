@@ -58,7 +58,8 @@
     const LONGFORM_MUSIC_ALLOW_RE = /\b(full concert|live concert|live at|live on kexp|tiny desk|kexp|full album|documentary|making of|session|mix|hour|playlist)\b/i;
     const STANDALONE_MUSIC_RE = /\b(official (?:music )?video|official audio|lyric video|visualizer|freestyle|single|audio)\b/i;
 
-    const QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v1";
+    const QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v2";
+    const LEGACY_QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v1";
     const QUALITY_AUDIT_TTL_MS = 30 * 86400e3;
     const QUALITY_AUDIT_MAX_PER_FETCH = 5;
     const QUALITY_AUDIT_LABELS = new Set([
@@ -212,9 +213,18 @@
         return { drop: false, ambiguous, demote: cbRate >= 0.25 ? -4 : 0, reason: null, cbRate };
     }
 
+    function isValidQualityAuditEntry(entry, now) {
+        if (!entry || !entry.t || (now - entry.t) > QUALITY_AUDIT_TTL_MS) return false;
+        if (entry.mode !== "quality") return false;
+        const label = String(entry.label || "").trim().toUpperCase();
+        if (label && !QUALITY_AUDIT_LABELS.has(label)) return false;
+        return !(entry.verdict === "ABSTAIN" && entry.reason === "bad-output");
+    }
+
     function loadQualityAuditCache() {
         if (_qualityAuditCache) return _qualityAuditCache;
         try {
+            if (typeof localStorage !== "undefined") localStorage.removeItem(LEGACY_QUALITY_AUDIT_CACHE_KEY);
             const raw = typeof localStorage !== "undefined" ? localStorage.getItem(QUALITY_AUDIT_CACHE_KEY) : null;
             _qualityAuditCache = raw ? JSON.parse(raw) : {};
         } catch (_e) { _qualityAuditCache = {}; }
@@ -225,14 +235,11 @@
     function getCachedQualityAudit(profile) {
         if (!profile) return null;
         const cache = loadQualityAuditCache();
-        const keys = [
-            String(profile.name || "").trim().toLowerCase(),
-            String(profile.channelId || "").trim().toLowerCase()
-        ].filter(Boolean);
+        const keys = [String(profile.name || "").trim().toLowerCase(), String(profile.channelId || "").trim().toLowerCase()].filter(Boolean);
         const now = Date.now();
         for (let i = 0; i < keys.length; i += 1) {
             const entry = cache[keys[i]];
-            if (entry && entry.t && (now - entry.t) <= QUALITY_AUDIT_TTL_MS) return entry;
+            if (isValidQualityAuditEntry(entry, now)) return entry;
         }
         return null;
     }
@@ -249,15 +256,12 @@
             if (c.verdict === "ABSTAIN" && reason === "bad-output") return;
             const nameKey = String(c.name || "").trim().toLowerCase();
             if (!nameKey) return;
-            const rec = { verdict: c.verdict, label, reason, t: now };
+            const rec = { mode: "quality", verdict: c.verdict, label, reason, t: now };
             cache[nameKey] = rec;
             const matched = byLowerName.get(nameKey);
             const idKey = matched && matched.channelId ? matched.channelId.toLowerCase() : "";
             if (idKey) cache[idKey] = rec;
-            if (c.verdict === "DROP") {
-                droppedKeys.add(nameKey);
-                if (idKey) droppedKeys.add(idKey);
-            }
+            if (c.verdict === "DROP") { droppedKeys.add(nameKey); if (idKey) droppedKeys.add(idKey); }
         });
         try {
             if (typeof localStorage !== "undefined") localStorage.setItem(QUALITY_AUDIT_CACHE_KEY, JSON.stringify(cache));
@@ -298,7 +302,10 @@
         })
             .then((r) => (r && r.ok ? r.json() : null))
             .then((data) => {
-                if (!data || data.mode !== "quality") return;
+                if (!data || data.mode !== "quality") {
+                    if (data && typeof debug === "function") debug("[Quality Audit] Ignored non-quality classifier response");
+                    return;
+                }
                 const items = Array.isArray(data.classifications) ? data.classifications : [];
                 if (items.length) applyAuditClassifications(items, byLowerName, onDropKeys);
             })
@@ -390,6 +397,32 @@
         return Boolean(ev.existingHand || likes >= 2 || (likes >= 1 && (plays > 0 || opens > 0)) || plays >= 2);
     }
 
+    function isMinedTopicsCleared(minedEntry) {
+        return Boolean(minedEntry && Array.isArray(minedEntry.topics) && minedEntry.topics.length === 0);
+    }
+
+    function effectiveLikedVideoTopics(id, st, minedVideos, normFn, matchLabelFn, incomingId, incomingPhrase) {
+        const labels = new Set();
+        const v = (st && st.v) || {};
+        if (v.discoveryTopic) labels.add(normFn(v.discoveryTopic));
+        const minedEntry = (minedVideos || {})[id];
+        if (!isMinedTopicsCleared(minedEntry)) {
+            (v.matchedTopics || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
+        }
+        ((minedEntry && minedEntry.topics) || []).forEach((t) => labels.add(normFn(t)));
+        if (id === incomingId && incomingPhrase) labels.add(incomingPhrase);
+        return labels;
+    }
+
+    function labelsMatchTopic(labels, target, targetCluster, clusterFn) {
+        if (labels.has(target)) return true;
+        if (!targetCluster || targetCluster.startsWith("solo:") || typeof clusterFn !== "function") return false;
+        for (const lbl of labels) {
+            if (clusterFn(lbl) === targetCluster) return true;
+        }
+        return false;
+    }
+
     function countDistinctLikedVideosForTopic(ratingStates, minedVideos, phrase, opts) {
         const o = opts || {};
         const normFn = o.normalizeTopic || ((s) => String(s || "").trim().toLowerCase());
@@ -401,25 +434,10 @@
         const incomingId = o.incomingId || "";
         const incomingPhrase = o.incomingPhrase ? normFn(o.incomingPhrase) : "";
         let count = 0;
-
         Object.entries(ratingStates || {}).forEach(([id, st]) => {
             if (!st || st.r !== 5) return;
-            const labels = new Set();
-            if (st.v && st.v.discoveryTopic) labels.add(normFn(st.v.discoveryTopic));
-            const minedEntry = (minedVideos || {})[id];
-            const minedTopics = minedEntry && Array.isArray(minedEntry.topics) ? minedEntry.topics : null;
-            const clearedMined = Boolean(minedTopics && minedTopics.length === 0 && Number(minedEntry.t || 0) > Number(st.t || 0));
-            if (!clearedMined) {
-                ((st.v && st.v.matchedTopics) || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
-            }
-            (minedTopics || []).forEach((t) => labels.add(normFn(t)));
-            if (id === incomingId && incomingPhrase) labels.add(incomingPhrase);
-            if (labels.has(target)) { count += 1; return; }
-            if (targetCluster && !targetCluster.startsWith("solo:") && typeof clusterFn === "function") {
-                for (const lbl of labels) {
-                    if (clusterFn(lbl) === targetCluster) { count += 1; return; }
-                }
-            }
+            const labels = effectiveLikedVideoTopics(id, st, minedVideos, normFn, matchLabelFn, incomingId, incomingPhrase);
+            if (labelsMatchTopic(labels, target, targetCluster, clusterFn)) count += 1;
         });
         return count;
     }
@@ -709,6 +727,8 @@
         shouldRejectDiscoveryVideo,
         computeMinedWeightAndRole,
         isTopicCorroborated,
+        isMinedTopicsCleared,
+        effectiveLikedVideoTopics,
         countDistinctLikedVideosForTopic,
         applyOneMinedTopicPlacement,
         reconcileTopicCorroborationRecord,

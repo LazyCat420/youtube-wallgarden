@@ -1688,24 +1688,17 @@ function collectPositiveAnchorTokens(excludePhrase) {
     };
 
     (state.likedTopics || []).forEach(addWords);
-    (state.likedVideos || []).forEach(v => {
+    const addLikedVideoWords = (vid, v) => {
         if (!v) return;
         if (v.title && v.title !== "Liked Video (Synced)") addWords(v.title);
         if (v.discoveryTopic) addWords(v.discoveryTopic);
-        (v.matchedTopics || []).forEach(t => {
-            if (isTopicMatchLabel(t)) addWords(t);
-        });
-    });
+        const minedEntry = (state.minedVideos || {})[vid];
+        if (!wgIsMinedTopicsCleared(minedEntry)) (v.matchedTopics || []).forEach(t => { if (isTopicMatchLabel(t)) addWords(t); });
+        ((minedEntry && minedEntry.topics) || []).forEach(addWords);
+    };
+    (state.likedVideos || []).forEach(v => { if (v) addLikedVideoWords(v.id, v); });
     const likeCounts = typeof buildTopicLikeCounts === "function" ? buildTopicLikeCounts() : {};
-    Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
-        if (!st || st.r !== 5 || !st.v) return;
-        if (st.v.title && st.v.title !== "Liked Video (Synced)") addWords(st.v.title);
-        if (st.v.discoveryTopic) addWords(st.v.discoveryTopic);
-        (st.v.matchedTopics || []).forEach(t => {
-            if (isTopicMatchLabel(t)) addWords(t);
-        });
-        (((state.minedVideos || {})[id] || {}).topics || []).forEach(addWords);
-    });
+    Object.entries(state.ratingStates || {}).forEach(([id, st]) => { if (st && st.r === 5) addLikedVideoWords(id, st.v); });
     (state.topics || []).forEach(t => {
         if (!t || !t.phrase || t.weight <= 0) return;
         const p = normalizeTopic(t.phrase);
@@ -2663,7 +2656,8 @@ function loadState() {
     state.topicPolicies = loadStoredJson("topic_policies", {});
     state.candidateClassificationCache = loadStoredJson("candidate_classifications", {});
     state.groundingVerdicts = loadStoredJson("grounding_verdicts", {});
-    state.musicPlayerSeeds = loadStoredJson("music_player_seeds", null);
+    const loadedMusicSeeds = loadStoredJson("music_player_seeds", null);
+    state.musicPlayerSeeds = (loadedMusicSeeds && loadedMusicSeeds.v === 2) ? loadedMusicSeeds : null;
     state.cache = loadStoredJson("cache", { videos: {}, lastSync: 0 });
     resetBootDerivedCaches();
 
@@ -3139,13 +3133,11 @@ function earnedTopicPhrases(now) {
     Object.values(state.minedVideos || {}).forEach(m => {
         (m.topics || []).forEach(t => { const k = normalizeTopic(t); if (k) earned.add(k); });
     });
-    Object.values(state.ratingStates || {}).forEach(st => {
+    Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
         if (!st || st.r !== 5 || !st.v) return;
         const own = normalizeTopic(st.v.discoveryTopic || "");
         if (own) earned.add(own);
-        (st.v.matchedTopics || []).forEach(t => {
-            if (isTopicMatchLabel(t)) earned.add(normalizeTopic(t));
-        });
+        if (!wgIsMinedTopicsCleared((state.minedVideos || {})[id])) (st.v.matchedTopics || []).forEach(t => { if (isTopicMatchLabel(t)) earned.add(normalizeTopic(t)); });
     });
     (state.likedTopics || []).forEach(t => { const k = normalizeTopic(t); if (k) earned.add(k); });
     (state.topics || []).forEach(t => {
@@ -3376,6 +3368,7 @@ function reconcileClusterCorroboration(acceptedLabels, acceptedClasses) {
         signalTotal: topicSignalTotal, baseWeights: LIKE_MINE_BASE_WEIGHT, newlyAddedSet, primarySet
     });
 }
+const wgIsMinedTopicsCleared = (m) => (typeof WGQuality !== "undefined" && WGQuality.isMinedTopicsCleared) ? WGQuality.isMinedTopicsCleared(m) : Boolean(m && Array.isArray(m.topics) && m.topics.length === 0);
 const lookupVideoTrust = (v) => (typeof WGQuality !== "undefined" && WGQuality.resolveVideoTrust && typeof WGChannelTrust !== "undefined") ? WGQuality.resolveVideoTrust(WGChannelTrust, v) : null;
 
 function saveTopicSignals() { persistField("topic_signals", state.topicSignals); schedulePushRemoteState(); }
@@ -5520,14 +5513,12 @@ async function resolveAndAddChannel(query) {
     } 
     // Case 2: Handle style, e.g. @fireship
     else if (query.startsWith("@")) {
-        const cleanHandle = query.substring(1);
-        const resolveUrl = `/youtube/@${cleanHandle}`; // General proxy endpoint
-        
+        const handlePath = (typeof WGChannelTrust !== "undefined" && WGChannelTrust.encodeHandlePath) ? WGChannelTrust.encodeHandlePath(query) : query;
+        const resolveUrl = `/youtube/${handlePath}`;
         try {
             const resp = await fetch(resolveUrl);
             if (!resp.ok) throw new Error("Could not reach YouTube to resolve handle");
             const text = await resp.text();
-            
             const canonicalId = canonicalChannelIdFromHtml(text);
             if (canonicalId) {
                 channelId = canonicalId;
@@ -5596,14 +5587,21 @@ function parseYtInitialDataByRegex(html) {
 const CANONICAL_CHANNEL_LINK_RE = /<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/;
 
 /** The UC… id from a channel page's canonical link, or null. */
+function fetchYoutubeRssFeed(channelId) {
+    const rssUrl = `/youtube-feed/?channel_id=${channelId}`;
+    return (typeof WGChannelTrust !== "undefined" && WGChannelTrust.fetchRssWithRetry)
+        ? WGChannelTrust.fetchRssWithRetry(rssUrl, { timeoutMs: 8000 }) : fetch(rssUrl);
+}
 function canonicalChannelIdFromHtml(html) {
+    if (typeof WGChannelTrust !== "undefined" && WGChannelTrust.extractCanonicalChannelId) return WGChannelTrust.extractCanonicalChannelId(html);
     const match = html.match(CANONICAL_CHANNEL_LINK_RE);
     return match && match[1] ? match[1] : null;
 }
 
 /** Resolve "@handle" to its UC… channel id via the proxy; "" when unresolved. */
 async function fetchChannelIdForHandle(handle) {
-    const resp = await fetch(`/youtube/@${handle.substring(1)}`);
+    const path = (typeof WGChannelTrust !== "undefined" && WGChannelTrust.encodeHandlePath) ? WGChannelTrust.encodeHandlePath(handle) : `@${handle.substring(1)}`;
+    const resp = await fetch(`/youtube/${path}`);
     if (!resp.ok) return "";
     return canonicalChannelIdFromHtml(await resp.text()) || "";
 }
@@ -5814,10 +5812,7 @@ async function syncFeeds() {
             // Try RSS first if useYtdlp setting is not active
             else if (!state.settings.useYtdlp) {
                 try {
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 8000);
-                    const response = await fetch(`/youtube-feed/?channel_id=${channel.id}`, { signal: controller.signal });
-                    clearTimeout(timeoutId);
+                    const response = await fetchYoutubeRssFeed(channel.id);
                     if (response.ok) {
                         const xmlText = await response.text();
                         const parsed = parseYouTubeRssXml(xmlText, channel.id, channel.name, true);
@@ -7115,7 +7110,7 @@ async function resolveAndInspectChannelByName(channelName) {
 
 async function fetchChannelFeedOnDemand(channelId, channelName) {
     try {
-        const response = await fetch(`/youtube-feed/?channel_id=${channelId}`);
+        const response = await fetchYoutubeRssFeed(channelId);
         if (!response.ok) throw new Error("Failed to fetch RSS feed");
         const xmlText = await response.text();
         const { feedTitle, videos } = parseYouTubeRssXml(xmlText, channelId, channelName, false);
@@ -10289,7 +10284,7 @@ let _musicPlayerHydratePromise = null;
 
 async function hydrateMusicPlayerSeeds(force) {
     const cached = state.musicPlayerSeeds;
-    if (!force && cached && cached.updatedAt && (Date.now() - cached.updatedAt) < 5 * 60e3) return cached;
+    if (!force && cached && cached.v === 2 && cached.updatedAt && (Date.now() - cached.updatedAt) < 5 * 60e3) return cached;
     if (_musicPlayerHydratePromise) return _musicPlayerHydratePromise;
     const cleanArtist = (raw) => {
         if (!raw || typeof raw !== "string") return "";
@@ -11026,13 +11021,13 @@ function buildTopicLikeCounts(now) {
         const id = rKeys[i];
         const st = ratings[id];
         if (!st || st.r !== 5) continue;
-        const labels = new Set();
-        const v = st.v || {};
-        if (v.discoveryTopic) labels.add(normalizeTopic(v.discoveryTopic));
-        (v.matchedTopics || []).forEach(t => {
-            if (isTopicMatchLabel(t)) labels.add(normalizeTopic(t));
-        });
-        (mined[id] || {}).topics?.forEach(t => labels.add(normalizeTopic(t)));
+        const labels = (typeof WGQuality !== "undefined" && WGQuality.effectiveLikedVideoTopics)
+            ? WGQuality.effectiveLikedVideoTopics(id, st, mined, normalizeTopic, isTopicMatchLabel)
+            : new Set([
+                ...(st.v && st.v.discoveryTopic ? [normalizeTopic(st.v.discoveryTopic)] : []),
+                ...(!wgIsMinedTopicsCleared(mined[id]) ? ((st.v && st.v.matchedTopics) || []).filter(isTopicMatchLabel).map(normalizeTopic) : []),
+                ...((mined[id] && mined[id].topics) || []).map(normalizeTopic)
+            ]);
         let weight = 1;
         if (typeof st.t === "number" && st.t > 1e11) {
             const ageMs = Math.max(0, refNow - st.t);

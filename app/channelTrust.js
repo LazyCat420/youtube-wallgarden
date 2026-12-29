@@ -43,11 +43,23 @@
         return _activeProfile;
     }
 
+    const CANONICAL_LINK_RE = /<link[^>]+rel=["']canonical["'][^>]+href=["']https?:\/\/(?:www\.)?youtube\.com\/channel\/(UC[A-Za-z0-9_-]{20,})["']|<link[^>]+href=["']https?:\/\/(?:www\.)?youtube\.com\/channel\/(UC[A-Za-z0-9_-]{20,})["'][^>]+rel=["']canonical["']/i;
+    const META_IDENTIFIER_RE = /<meta[^>]+itemprop=["']identifier["'][^>]+content=["'](UC[A-Za-z0-9_-]{20,})["']|<meta[^>]+content=["'](UC[A-Za-z0-9_-]{20,})["'][^>]+itemprop=["']identifier["']/i;
+    const EXTERNAL_ID_RE = /"externalId"\s*:\s*"(UC[A-Za-z0-9_-]{20,})"/;
+    const FEATURED_RENDERER_RE = /"(?:gridChannelRenderer|channelRenderer)"\s*:\s*\{/g;
+    const FALLBACK_UC_RE = /"channelId"\s*:\s*"(UC[A-Za-z0-9_-]{20,})"/;
+    const RETRYABLE_RSS_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+    function normIdKey(raw) {
+        const s = String(raw || "").trim();
+        return s.startsWith("@") ? s.toLowerCase() : s;
+    }
+
     function indexChannelIds(map, rec) {
-        const keys = [rec.channelId, rec.handle, rec.key];
-        for (let i = 0; i < keys.length; i += 1) {
-            const k = String(keys[i] || "").trim();
-            if (k && (i < 2 || k.startsWith("UC") || k.startsWith("@"))) map[k] = rec;
+        const rawList = [rec.channelId, rec.handle, rec.key].concat(Array.isArray(rec.aliases) ? rec.aliases : []);
+        for (let i = 0; i < rawList.length; i += 1) {
+            const k = normIdKey(rawList[i]);
+            if (k && (i !== 2 || k.startsWith("UC") || k.startsWith("@"))) map[k] = rec;
         }
     }
 
@@ -126,8 +138,9 @@
     }
 
     function lookupRecord(cid, nm) {
-        if (cid) {
-            const exact = _graphCache.byId[cid] || _incidentalById[cid] || null;
+        const key = normIdKey(cid);
+        if (key) {
+            const exact = _graphCache.byId[key] || _incidentalById[key] || null;
             if (exact) return exact;
             if (nm) {
                 const byName = _graphCache.byName[nm] || _incidentalByName[nm] || null;
@@ -318,6 +331,90 @@
         _lastRefreshFailAt = 0;
     }
 
+    function stripFeaturedBlocks(html) {
+        let out = "";
+        let last = 0;
+        FEATURED_RENDERER_RE.lastIndex = 0;
+        let m;
+        while ((m = FEATURED_RENDERER_RE.exec(html)) !== null) {
+            if (m.index < last) continue;
+            out += html.slice(last, m.index);
+            let depth = 1;
+            let inStr = false;
+            let esc = false;
+            let pos = m.index + m[0].length;
+            while (pos < html.length && depth > 0) {
+                const ch = html[pos];
+                if (inStr) {
+                    if (esc) esc = false;
+                    else if (ch === "\\") esc = true;
+                    else if (ch === '"') inStr = false;
+                } else if (ch === '"') inStr = true;
+                else if (ch === "{") depth += 1;
+                else if (ch === "}") depth -= 1;
+                pos += 1;
+            }
+            last = pos;
+            FEATURED_RENDERER_RE.lastIndex = pos;
+        }
+        return last > 0 ? out + html.slice(last) : html;
+    }
+
+    function extractCanonicalChannelId(html) {
+        if (typeof html !== "string" || !html) return null;
+        const mLink = html.match(CANONICAL_LINK_RE);
+        if (mLink && (mLink[1] || mLink[2])) return mLink[1] || mLink[2];
+        const mMeta = html.match(META_IDENTIFIER_RE);
+        if (mMeta && (mMeta[1] || mMeta[2])) return mMeta[1] || mMeta[2];
+        const mExt = html.match(EXTERNAL_ID_RE);
+        if (mExt && mExt[1]) return mExt[1];
+        const mFb = stripFeaturedBlocks(html).match(FALLBACK_UC_RE);
+        return mFb && mFb[1] ? mFb[1] : null;
+    }
+
+    function encodeHandlePath(handle) {
+        const raw = String(handle || "").trim().replace(/^@/, "");
+        let decoded = raw;
+        try { decoded = decodeURIComponent(raw); } catch (_e) { /* keep raw */ }
+        return "@" + encodeURIComponent(decoded);
+    }
+
+    async function fetchRssOnce(fetchFn, url, externalSignal, timeoutMs) {
+        const controller = (!externalSignal && typeof AbortController !== "undefined") ? new AbortController() : null;
+        const tid = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+        try {
+            return await fetchFn(url, { signal: externalSignal || (controller ? controller.signal : undefined) });
+        } finally {
+            if (tid) clearTimeout(tid);
+        }
+    }
+
+    function shouldRetryRssStatus(resp) {
+        const status = resp ? Number(resp.status || 0) : 0;
+        return status !== 404 && status !== 410 && RETRYABLE_RSS_STATUSES.has(status);
+    }
+
+    async function fetchRssWithRetry(url, opts) {
+        const o = opts || {};
+        const fetchFn = typeof o.fetch === "function" ? o.fetch : ((u, init) => fetch(u, init));
+        const retryDelayMs = typeof o.retryDelayMs === "number" ? o.retryDelayMs : 250;
+        const timeoutMs = typeof o.timeoutMs === "number" ? o.timeoutMs : 8000;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (o.signal && o.signal.aborted) throw new Error("Aborted");
+            try {
+                const resp = await fetchRssOnce(fetchFn, url, o.signal, timeoutMs);
+                if ((resp && resp.ok) || attempt === 1 || !shouldRetryRssStatus(resp)) return resp;
+            } catch (err) {
+                if (attempt === 1 || (o.signal && o.signal.aborted)) throw err;
+            }
+            if (retryDelayMs > 0) {
+                const realTimer = typeof setTimeout === "function" && /\[native code\]/.test(String(setTimeout));
+                await (realTimer ? new Promise((r) => setTimeout(r, retryDelayMs)) : Promise.resolve());
+            }
+        }
+        throw new Error("Failed to fetch RSS feed");
+    }
+
     function needsRefresh(summary) {
         if (!summary || summary.incomplete || !summary.lastRefreshedAt) return true;
         return (Date.now() - summary.lastRefreshedAt) > REFRESH_INTERVAL_MS;
@@ -332,6 +429,9 @@
         triggerBackgroundRefresh,
         mergeTrustedVideos,
         mapDiscoveryScraperItems,
+        extractCanonicalChannelId,
+        encodeHandlePath,
+        fetchRssWithRetry,
         resetCache
     };
     if (typeof window !== "undefined") window.WGChannelTrust = api;

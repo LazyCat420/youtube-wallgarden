@@ -1,0 +1,186 @@
+"""Edge-case regression tests for sync-service/channel_trust.py and brain_graph.py."""
+
+from __future__ import annotations
+
+import sys
+import time
+import urllib.error
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import brain_graph as bg  # noqa: E402 — sibling module import after sys.path setup
+import channel_trust as ct  # noqa: E402 — sibling module import after sys.path setup
+from test_channel_trust import FakeCollection  # noqa: E402 — sibling test helper
+
+
+def test_canonical_id_rejects_featured_only_html():
+    featured_only = '{"gridChannelRenderer":{"channelId":"UC12345678901234567890ab","title":{"simpleText":"Peer"}}}'
+    assert ct.extract_canonical_uc_id(featured_only) == ""
+    channel_only = '{"channelRenderer":{"channelId":"UC12345678901234567890ab","title":{"simpleText":"Peer"}}}'
+    assert ct.extract_canonical_uc_id(channel_only) == ""
+
+
+def test_blocked_resolved_handle_excluded_both_directions():
+    now_ms = int(time.time() * 1000)
+    uc = "UC" + "1" * 22
+    row = {
+        "key": "@abc", "handle": "@abc", "channelId": uc, "name": "Maker",
+        "tier": "seed", "provenance": ["Subscribed channel"], "updatedAt": now_ms,
+    }
+    col = FakeCollection([row])
+    assert ct.build_trust_summary({"blocked_channels": {"@abc": {"id": "@abc", "blocked": True}}}, col=col)["seeds"] == 0
+    assert ct.build_trust_summary({"blocked_channels": {"@ABC": {"id": "@ABC", "blocked": True}}}, col=col)["seeds"] == 0
+    assert ct.build_trust_summary({"blocked_channels": {uc: {"id": uc, "blocked": True}}}, col=col)["seeds"] == 0
+
+
+def test_handle_and_uc_same_creator_merge_to_one_seed_and_endorser():
+    uc = "UC" + "1" * 22
+    peer_uc = "UC" + "2" * 22
+    doc = {"channels": [{"id": "@abc", "name": "Maker"}, {"id": uc, "name": "Maker"}]}
+    orig_http = ct._http_get_text
+    col = FakeCollection()
+    try:
+        def fake_http(url, timeout=5):
+            if "/feeds/videos.xml" in url:
+                return "<feed xmlns='http://www.w3.org/2005/Atom'><title>Maker</title></feed>"
+            return (
+                f'{{"externalId":"{uc}",'
+                f'"channelRenderer":{{"channelId":"{peer_uc}","title":{{"simpleText":"Peer"}}}}}}'
+            )
+
+        ct._http_get_text = fake_http
+        out = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=4.0)
+        assert out["seeds"] == 1
+        assert col.docs[peer_uc]["endorsements"] == 1
+        assert col.docs[peer_uc]["endorsedBy"] == [uc]
+        # Cached load also collapses duplicate handle + UC seeds cleanly.
+        summary = ct.build_trust_summary(doc, col=col)
+        assert summary["seeds"] == 1 and summary["endorsed1Hop"] == 1
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_unresolved_handle_and_reassigned_handle_and_malformed_rss():
+    now_ms = int(time.time() * 1000)
+    old_uc = "UC" + "3" * 22
+    new_uc = "UC" + "4" * 22
+    old_ts = now_ms - 500_000
+    col = FakeCollection([{
+        "key": "@creator", "handle": "@creator", "channelId": old_uc, "name": "Creator",
+        "tier": "seed", "joinedYear": 2014, "verified": True, "likes": 1,
+        "recentVideos": [{"id": "oldVid00001", "channelId": old_uc, "title": "Old"}],
+        "updatedAt": old_ts, "refreshedAt": old_ts,
+    }, {
+        "key": "UCpeerOld000000000000000", "channelId": "UCpeerOld000000000000000",
+        "name": "Old Peer", "tier": "endorsed_1hop", "trustScore": 0.78,
+        "endorsedBy": ["@creator"], "updatedAt": old_ts, "refreshedAt": old_ts,
+    }])
+    doc = {"ratings": {"v1": {"r": 5, "v": {"channelId": "@creator", "channelName": "Creator", "discoveryTopic": "rust"}}}}
+    orig_http = ct._http_get_text
+    try:
+        # 1. Interstitial /about with no canonical UC keeps cached UC + videos and stays partial.
+        ct._http_get_text = lambda url, timeout=5: "<html>interstitial</html>"
+        out_unres = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=4.0)
+        assert out_unres["partial"] is True
+        assert col.docs["@creator"]["channelId"] == old_uc
+        assert col.docs["@creator"]["recentVideos"][0]["id"] == "oldVid00001"
+        assert col.docs["@creator"].get("refreshPartial") is True
+
+        # 2. Malformed RSS (HTML 200) keeps cached videos and marks partial.
+        def html_rss(url, timeout=5):
+            if "/about" in url:
+                return f'<link rel="canonical" href="https://www.youtube.com/channel/{old_uc}">{{"joinedDateText":{{"content":"Joined Jan 1, 2014"}}}}'
+            return "<html>not atom</html>"
+
+        ct._http_get_text = html_rss
+        out_bad_rss = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=4.0)
+        assert out_bad_rss["partial"] is True
+        assert col.docs["@creator"]["recentVideos"][0]["id"] == "oldVid00001"
+
+        # 3. Reassigned handle (old_uc -> new_uc) whose new RSS fails must NOT inherit old_uc's videos or endorsements.
+        def reassigned_http(url, timeout=5):
+            if "/about" in url:
+                return f'<link rel="canonical" href="https://www.youtube.com/channel/{new_uc}">'
+            if old_uc in url:
+                return "<feed xmlns='http://www.w3.org/2005/Atom' xmlns:yt='http://www.youtube.com/xml/schemas/2015'><title>Old</title><entry><yt:videoId>staleOld001</yt:videoId><title>Stale</title></entry></feed>"
+            raise TimeoutError("new owner RSS timeout")
+
+        ct._http_get_text = reassigned_http
+        out_reassigned = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=0.35)
+        assert out_reassigned["partial"] is True
+        assert col.docs["@creator"]["channelId"] == new_uc
+        assert col.docs["@creator"]["recentVideos"] == []
+        assert "UCpeerOld000000000000000" not in col.docs
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_preserved_endorsement_keeps_original_updated_at():
+    old_ts = 1_700_000_000_000
+    cached = {
+        "UCp000000000000000000000": {
+            "key": "UCp000000000000000000000", "channelId": "UCp000000000000000000000",
+            "name": "Peer", "tier": "endorsed_1hop", "endorsedBy": ["UCs000000000000000000000"],
+            "updatedAt": old_ts, "refreshedAt": old_ts,
+        },
+    }
+    seeds = {"UCs000000000000000000000": {"key": "UCs000000000000000000000", "channelId": "UCs000000000000000000000", "topics": {"rust"}}}
+    preserved = ct._merge_incomplete_cached_endorsements(cached, seeds, {}, {"UCs000000000000000000000"})
+    assert len(preserved) == 1 and preserved[0]["updatedAt"] == old_ts
+
+
+def test_rss_retries_transport_timeout_and_skips_404_and_exhausted_deadline():
+    orig_http = ct._http_get_text
+    try:
+        calls = []
+
+        def timeout_then_ok(url, timeout=5):
+            calls.append(url)
+            if len(calls) == 1:
+                raise TimeoutError("transient timeout")
+            return "<feed xmlns='http://www.w3.org/2005/Atom'><title>OK</title></feed>"
+
+        ct._http_get_text = timeout_then_ok
+        st, xml = ct._safe_http_get_rss("https://www.youtube.com/feeds/videos.xml?channel_id=UC1", deadline=time.monotonic() + 3.0)
+        assert st == "ok" and "<feed" in (xml or "") and len(calls) == 2
+
+        calls.clear()
+
+        def not_found(url, timeout=5):
+            calls.append(url)
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+        ct._http_get_text = not_found
+        st404, _ = ct._safe_http_get_rss("https://www.youtube.com/feeds/videos.xml?channel_id=UC2", deadline=time.monotonic() + 3.0)
+        assert st404 == "missing" and len(calls) == 1
+
+        calls.clear()
+        ct._http_get_text = lambda url, timeout=5: calls.append(url) or (_ for _ in ()).throw(TimeoutError())
+        st_exp, _ = ct._safe_http_get_rss("https://www.youtube.com/feeds/videos.xml?channel_id=UC3", deadline=time.monotonic() + 0.1)
+        assert st_exp == "error" and len(calls) == 1
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_international_handle_url_encoding_and_reliked_cleared_mined():
+    url_ko = ct.encode_handle_about_url("@한국어")
+    assert url_ko == "https://www.youtube.com/@%ED%95%9C%EA%B5%AD%EC%96%B4/about"
+    assert ct.encode_handle_about_url("@%ED%95%9C%EA%B5%AD%EC%96%B4") == url_ko, "avoid double encoding"
+
+    # Re-liked video (rating.t > mined.t) with explicitly cleared mined topics=[] must stay cleared.
+    now_ms = int(time.time() * 1000)
+    rec = {"r": 5, "t": now_ms, "v": {"title": "Clip", "matchedTopics": ["k-pop animated parodies"], "discoveryTopic": "standup comedy"}}
+    cleared_mined = {"t": now_ms - 10_000, "topics": []}
+    assert bg._video_topic_labels(rec, cleared_mined) == ["standup comedy"]
+
+
+if __name__ == "__main__":
+    test_canonical_id_rejects_featured_only_html()
+    test_blocked_resolved_handle_excluded_both_directions()
+    test_handle_and_uc_same_creator_merge_to_one_seed_and_endorser()
+    test_unresolved_handle_and_reassigned_handle_and_malformed_rss()
+    test_preserved_endorsement_keeps_original_updated_at()
+    test_rss_retries_transport_timeout_and_skips_404_and_exhausted_deadline()
+    test_international_handle_url_encoding_and_reliked_cleared_mined()
+    print("All channel_trust edge tests passed!")

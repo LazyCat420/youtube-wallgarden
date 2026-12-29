@@ -141,8 +141,8 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   const { get, state, store } = boot();
   const Q = get("WGQuality");
   const now = Date.now();
-  store.set("wg_channel_quality_audit_v1", JSON.stringify({
-    "ai slop tube": { verdict: "DROP", label: "AI_SLOP", t: now },
+  store.set("wg_channel_quality_audit_v2", JSON.stringify({
+    "ai slop tube": { mode: "quality", verdict: "DROP", label: "AI_SLOP_FARM", t: now },
   }));
   state.videoRatings = { vDisliked: -5 };
   state.watchedHistory = { vWatched: now };
@@ -424,14 +424,47 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.ok(dropped.includes("ucslop1"), "valid quality DROP triggers eviction callback");
   assert.strictEqual(Q.getCachedQualityAudit({ name: "Malformed Chan", channelId: "UCbad1" }), null, "bad-output ABSTAIN must not be cached for 30 days");
 
-  // Cleared minedVideos entry suppresses stale matchedTopics in countDistinctLikedVideosForTopic.
+  // Cleared minedVideos entry suppresses stale matchedTopics across corroboration, like counts, earned set, anchors, and reset (even if re-liked later).
   const now = Date.now();
   const cnt = Q.countDistinctLikedVideosForTopic(
-    { v1: { r: 5, t: now - 5000, v: { matchedTopics: ["k-pop animated parodies"] } } },
-    { v1: { t: now, topics: [] } },
+    { v1: { r: 5, t: now, v: { matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } } },
+    { v1: { t: now - 5000, topics: [] } },
     "k-pop animated parodies",
   );
-  assert.strictEqual(cnt, 0, "cleared minedVideos entry suppresses stale matchedTopics in client corroboration count");
+  assert.strictEqual(cnt, 0, "cleared minedVideos entry suppresses stale matchedTopics even after re-like");
+
+  const bClr = boot();
+  bClr.state.ratingStates = {
+    v1: { r: 5, t: now, v: { id: "v1", title: "Comedy Clip", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+  };
+  bClr.state.likedVideos = [bClr.state.ratingStates.v1.v];
+  bClr.state.minedVideos = { v1: { t: now - 5000, topics: [] } };
+  assert.strictEqual(bClr.get("buildTopicLikeCounts")()["k-pop animated parodies"], undefined, "buildTopicLikeCounts ignores cleared matchedTopics");
+  assert.ok(bClr.get("buildTopicLikeCounts")()["standup comedy"] >= 0.9, "buildTopicLikeCounts keeps independent discoveryTopic");
+  assert.ok(!bClr.get("earnedTopicPhrases")(now).has("k-pop animated parodies"), "earnedTopicPhrases excludes cleared matchedTopics");
+  assert.ok(bClr.get("earnedTopicPhrases")(now).has("standup comedy"), "earnedTopicPhrases keeps independent discoveryTopic");
+  assert.ok(!bClr.get("collectPositiveAnchorTokens")().has("parodies"), "collectPositiveAnchorTokens excludes cleared matchedTopics");
+}
+
+// 15. Legacy v1 gossip DROP & bad-output ABSTAIN are purged on boot and allow fresh quality audit
+{
+  const { get, ctx, store } = boot();
+  const now = Date.now();
+  store.set("wg_channel_quality_audit_v1", JSON.stringify({
+    "legacy chan": { verdict: "DROP", label: "GOSSIP", t: now },
+  }));
+  store.set("wg_channel_quality_audit_v2", JSON.stringify({
+    "bad abstain": { mode: "quality", verdict: "ABSTAIN", label: "MIXED", reason: "bad-output", t: now },
+  }));
+  const Q = get("WGQuality");
+  assert.strictEqual(Q.evaluateChannelQualityGate({}, { name: "Legacy Chan" }, {}).drop, false, "legacy v1 gossip DROP is ignored");
+  assert.strictEqual(store.has("wg_channel_quality_audit_v1"), false, "legacy v1 audit cache key removed on load");
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Bad Abstain" }), null, "bad-output ABSTAIN is not honored from cache");
+  let audited = 0;
+  ctx.fetch = async () => { audited += 1; return { ok: true, json: async () => ({ mode: "quality", classifications: [] }) }; };
+  Q.scheduleQualityChannelAudit(new Map([["legacy chan", { name: "Legacy Chan", titles: ["a", "b", "c"] }]]));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(audited, 1, "legacy v1 entry does not block fresh quality audit");
 }
 
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");

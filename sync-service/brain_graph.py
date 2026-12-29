@@ -261,7 +261,7 @@ def _video_topic_labels(
     if isinstance(video_meta.get("discoveryTopic"), str):
         raw_labels.append(video_meta["discoveryTopic"])
     mined_topics = mined_entry.get("topics") if isinstance(mined_entry, dict) else None
-    cleared = isinstance(mined_topics, list) and not mined_topics and _as_int(mined_entry.get("t")) > _as_int(rec.get("t"))
+    cleared = isinstance(mined_topics, list) and not mined_topics
     matched = video_meta.get("matchedTopics")
     if isinstance(matched, list) and not cleared:
         for mt in matched:

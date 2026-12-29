@@ -6,6 +6,7 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
@@ -29,9 +30,10 @@ _INVISIBLE_NAME_RE = re.compile(r"[\u200B-\u200F\u2060\u3164\uFEFF\s]+")
 _REAL_CHAR_RE = re.compile(r"[^\W_]", re.UNICODE)
 _JOINED_YEAR_RE = re.compile(r"Joined\s+[A-Z][a-z]{2}\s+\d{1,2},\s*(\d{4})")
 _YOUTUBE_HANDLE_OR_ID_RE = re.compile(
-    r"youtube\.com/(@[A-Za-z0-9_.-]{2,40}|channel/(UC[A-Za-z0-9_-]{20,}))",
+    r"youtube\.com/(@[^\s/?#\"'<>]{2,60}|channel/(UC[A-Za-z0-9_-]{20,}))",
     re.IGNORECASE,
 )
+_HANDLE_TRAIL_PUNCT_RE = re.compile(r"[.,;:!?)}\]]+$")
 _YOUTUBE_VIDEO_ID_RE = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})")
 _CANONICAL_LINK_RE = re.compile(
     r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']https?://(?:www\.)?youtube\.com/channel/(UC[A-Za-z0-9_-]{20,})["\']'
@@ -83,27 +85,80 @@ def _iter_blocked_records(blocked_map: dict | list | None):
                 yield str(rec.get("id") or rec.get("name") or ""), rec
 
 
+def _norm_channel_id(cid: str) -> str:
+    clean = str(cid or "").strip()
+    return clean.lower() if clean.startswith("@") else clean
+
+
+def encode_handle_about_url(handle: str) -> str:
+    """Percent-encode international YouTube @handles without double encoding."""
+    clean = urllib.parse.unquote(str(handle or "").strip())
+    encoded = urllib.parse.quote(clean, safe="@A-Za-z0-9_.-")
+    return f"https://www.youtube.com/{encoded}/about"
+
+
 def is_blocked_channel(channel_id: str, channel_name: str, blocked_map: dict | list | None) -> bool:
     if not blocked_map:
         return False
-    cid = str(channel_id or "").strip()
+    cid = _norm_channel_id(channel_id)
     cname = normalize_channel_name(channel_name)
     for key, rec in _iter_blocked_records(blocked_map):
         if rec.get("blocked") is False or rec.get("deleted") is True:
             continue
-        rid = str(rec.get("id") or "").strip()
-        if not rid and key.startswith("UC"):
-            rid = key
-        rname = normalize_channel_name(rec.get("name") or ("" if key.startswith("UC") else key))
+        rid = _norm_channel_id(rec.get("id") or "")
+        key_norm = _norm_channel_id(key)
+        if not rid and (key.startswith("UC") or key.startswith("@")):
+            rid = key_norm
+        rname = normalize_channel_name(rec.get("name") or ("" if (key.startswith("UC") or key.startswith("@")) else key))
         if cid and rid:
             if cid == rid:
                 return True
             continue
-        if cid and cid == key:
+        if cid and cid == key_norm:
             return True
         if cname and rname and cname == rname:
             return True
     return False
+
+
+def is_record_blocked(rec: dict, blocked_map: dict | list | None) -> bool:
+    """Check canonical UC ID, retained @handle aliases, key, and display name against blocked_map."""
+    if not blocked_map or not isinstance(rec, dict):
+        return False
+    cname = str(rec.get("name") or "")
+    candidates: list[str] = []
+    for raw in (rec.get("channelId"), rec.get("handle"), *(rec.get("aliases") or ())):
+        val = str(raw or "").strip()
+        if val and val not in candidates:
+            candidates.append(val)
+    key = str(rec.get("key") or "").strip()
+    if (key.startswith("UC") or key.startswith("@")) and key not in candidates:
+        candidates.append(key)
+    if not candidates:
+        return is_blocked_channel("", cname, blocked_map)
+    return any(is_blocked_channel(cid, cname, blocked_map) for cid in candidates)
+
+
+def _strip_featured_renderer_spans(html: str) -> str:
+    decoder = json.JSONDecoder()
+    spans: list[tuple[int, int]] = []
+    for m in _FEATURED_RENDERER_RE.finditer(html):
+        try:
+            _, end = decoder.raw_decode(html, m.end())
+            spans.append((m.start(), end))
+        except json.JSONDecodeError:
+            continue
+    if not spans:
+        return html
+    parts: list[str] = []
+    pos = 0
+    for start, end in spans:
+        if start > pos:
+            parts.append(html[pos:start])
+        pos = max(pos, end)
+    if pos < len(html):
+        parts.append(html[pos:])
+    return "".join(parts)
 
 
 def extract_canonical_uc_id(html: str) -> str:
@@ -114,11 +169,23 @@ def extract_canonical_uc_id(html: str) -> str:
         m = pattern.search(html)
         if m:
             return m.group(1) or m.group(2) or ""
-    for pattern in (_EXTERNAL_ID_RE, _CANONICAL_UC_RE):
-        m = pattern.search(html)
-        if m:
-            return m.group(1)
-    return ""
+    m_ext = _EXTERNAL_ID_RE.search(html)
+    if m_ext:
+        return m_ext.group(1)
+    owner_only = _strip_featured_renderer_spans(html)
+    m_fb = _CANONICAL_UC_RE.search(owner_only)
+    return m_fb.group(1) if m_fb else ""
+
+
+def is_valid_atom_feed(rss_xml: str) -> bool:
+    """Return True only when `rss_xml` parses as a valid Atom `<feed>` document."""
+    if not isinstance(rss_xml, str) or not rss_xml.strip():
+        return False
+    try:
+        root = ET.fromstring(rss_xml)
+    except ET.ParseError:
+        return False
+    return root.tag == "feed" or root.tag.endswith("}feed")
 
 
 def parse_channel_about_html(html: str) -> dict:
@@ -182,8 +249,8 @@ def extract_description_channel_refs(rss_xml: str, self_channel_id: str = "") ->
     refs: list[str] = []
     seen: set[str] = set()
     for m in _YOUTUBE_HANDLE_OR_ID_RE.finditer(rss_xml):
-        raw = m.group(2) if m.group(2) else m.group(1)
-        if not raw or raw == self_channel_id:
+        raw = m.group(2) if m.group(2) else _HANDLE_TRAIL_PUNCT_RE.sub("", m.group(1) or "")
+        if not raw or len(raw) < 3 or raw == self_channel_id:
             continue
         key = raw.lower()
         if key in seen:
@@ -346,7 +413,32 @@ def seed_trusted_channels(doc: dict, subscribed_channels: list | None = None) ->
     return by_key
 
 
-def compute_channel_trust_record(entry: dict) -> dict:
+def _merge_seed_pair(dst: dict, src: dict) -> dict:
+    """Merge duplicate seed entry `src` into canonical survivor `dst`."""
+    dst["likes"] = int(dst.get("likes") or 0) + int(src.get("likes") or 0)
+    topics = set(dst.get("topics") or ()) | set(src.get("topics") or ())
+    dst["topics"] = topics if isinstance(dst.get("topics"), set) else sorted(topics)[:15]
+    dst["provenance"] = list(dict.fromkeys(list(dst.get("provenance") or ()) + list(src.get("provenance") or ())))
+    aliases = set(dst.get("aliases") or ()) | set(src.get("aliases") or ())
+    for raw in (dst.get("handle"), src.get("handle"), dst.get("key"), src.get("key"), dst.get("channelId"), src.get("channelId")):
+        val = str(raw or "").strip()
+        if val.startswith(("@", "UC")) and val != dst.get("key"):
+            aliases.add(val)
+    if not dst.get("handle") and src.get("handle"):
+        dst["handle"] = src["handle"]
+    if aliases:
+        dst["aliases"] = sorted(aliases)
+    if dst.get("joinedYear") is None and src.get("joinedYear") is not None:
+        dst["joinedYear"] = src["joinedYear"]
+    dst["verified"] = bool(dst.get("verified") or src.get("verified"))
+    if not dst.get("recentVideos") and src.get("recentVideos"):
+        dst["recentVideos"] = src["recentVideos"]
+    if not dst.get("refreshedAt") and src.get("refreshedAt"):
+        dst["refreshedAt"] = src["refreshedAt"]
+    return dst
+
+
+def compute_channel_trust_record(entry: dict, preserve_updated_at: bool = False) -> dict:
     """Compute bounded [0, 1] trustScore for one channel record."""
     tier = entry.get("tier") or "seed"
     base = {"seed": 0.85, "endorsed_1hop": 0.70, "community_vetted": 0.72, "cold_start": 0.55}.get(tier, 0.50)
@@ -364,15 +456,19 @@ def compute_channel_trust_record(entry: dict) -> dict:
     prov = list(dict.fromkeys(entry.get("provenance") or []))
     if isinstance(joined_year, int) and joined_year <= 2022 and f"Since {joined_year}" not in prov:
         prov.append(f"Since {joined_year}")
+    updated_at = int(entry["updatedAt"]) if (preserve_updated_at and entry.get("updatedAt")) else int(time.time() * 1000)
     rec = {
         "key": entry["key"], "channelId": entry.get("channelId") or "", "name": name, "tier": tier,
         "trustScore": round(max(0.0, min(1.0, score)), 3), "joinedYear": joined_year,
         "verified": bool(entry.get("verified")), "likes": likes, "endorsements": endorsements,
         "topics": topic_list[:15], "provenance": prov[:5],
-        "recentVideos": (entry.get("recentVideos") or [])[:6], "updatedAt": int(time.time() * 1000),
+        "recentVideos": (entry.get("recentVideos") or [])[:6], "updatedAt": updated_at,
     }
     if entry.get("handle"):
         rec["handle"] = str(entry["handle"])
+    aliases = sorted({str(a).strip() for a in (entry.get("aliases") or ()) if str(a or "").strip()})
+    if aliases:
+        rec["aliases"] = aliases
     if entry.get("refreshedAt"):
         rec["refreshedAt"] = int(entry["refreshedAt"])
     if entry.get("refreshPartial"):
@@ -380,3 +476,81 @@ def compute_channel_trust_record(entry: dict) -> dict:
     if entry.get("endorsedBy"):
         rec["endorsedBy"] = sorted(set(entry["endorsedBy"]))
     return rec
+
+
+def same_cache_owner(seed: dict, prev_seed: dict | None) -> bool:
+    if not prev_seed:
+        return False
+    cur_uc, prev_uc = str(seed.get("channelId") or ""), str(prev_seed.get("channelId") or "")
+    return not (cur_uc.startswith("UC") and prev_uc.startswith("UC") and cur_uc != prev_uc)
+
+
+def merge_cached_seed_row(live_seed: dict, row: dict) -> dict:
+    merged_seed = dict(live_seed)
+    if str(merged_seed.get("channelId") or "").startswith("@") and str(row.get("channelId") or "").startswith("UC"):
+        merged_seed["handle"] = merged_seed["channelId"]
+        merged_seed["channelId"] = row["channelId"]
+    if row.get("handle") and not merged_seed.get("handle"):
+        merged_seed["handle"] = row["handle"]
+    if row.get("aliases"):
+        merged_seed["aliases"] = list(row["aliases"])
+    prov = list(live_seed.get("provenance") or [])
+    for tag in (row.get("provenance") or []):
+        if tag not in prov and (tag == "Subscribed channel" or str(tag).startswith(("Featured by ", "Mentioned by "))):
+            prov.append(tag)
+    merged_seed["provenance"] = prov
+    if row.get("endorsements"):
+        merged_seed["endorsements"] = int(row.get("endorsements") or 0)
+    if row.get("endorsedBy"):
+        merged_seed["endorsedBy"] = list(row.get("endorsedBy") or [])
+    if merged_seed.get("joinedYear") is None:
+        merged_seed["joinedYear"] = row.get("joinedYear")
+    merged_seed["verified"] = bool(merged_seed.get("verified") or row.get("verified"))
+    if row.get("recentVideos"):
+        merged_seed["recentVideos"] = row["recentVideos"]
+    if row.get("refreshedAt"):
+        merged_seed["refreshedAt"] = row["refreshedAt"]
+    if row.get("refreshPartial"):
+        merged_seed["refreshPartial"] = True
+    return compute_channel_trust_record(merged_seed)
+
+
+def is_preserved_subscribed_seed(row: dict) -> bool:
+    return row.get("tier") == "seed" and "Subscribed channel" in (row.get("provenance") or [])
+
+
+def rebuild_preserved_subscribed_seed(row: dict) -> dict:
+    rec = {
+        "key": str(row["key"]), "channelId": str(row.get("channelId") or ""), "name": str(row.get("name") or ""),
+        "likes": 0, "topics": [], "tier": "seed", "provenance": ["Subscribed channel"],
+        "joinedYear": row.get("joinedYear"), "verified": bool(row.get("verified")),
+        "recentVideos": row.get("recentVideos") or [], "refreshedAt": row.get("refreshedAt"),
+        "refreshPartial": bool(row.get("refreshPartial")),
+    }
+    if row.get("handle"):
+        rec["handle"] = row["handle"]
+    if row.get("aliases"):
+        rec["aliases"] = list(row["aliases"])
+    return compute_channel_trust_record(rec)
+
+
+def dedupe_loaded_seeds_by_uc(by_key: dict[str, dict], active_seed_keys: set[str]) -> dict[str, str]:
+    """Collapse handle+UC duplicates into one canonical UC seed and return alias->survivor map."""
+    by_uc: dict[str, list[str]] = {}
+    for k in active_seed_keys:
+        cid = str((by_key.get(k) or {}).get("channelId") or "")
+        if cid.startswith("UC"):
+            by_uc.setdefault(cid, []).append(k)
+    remap: dict[str, str] = {}
+    for cid, keys in by_uc.items():
+        if len(keys) < 2:
+            continue
+        primary = cid if cid in keys else keys[0]
+        for dup in keys:
+            if dup == primary:
+                continue
+            merged = _merge_seed_pair(dict(by_key[primary]), by_key.pop(dup))
+            by_key[primary] = compute_channel_trust_record(merged, preserve_updated_at=True)
+            active_seed_keys.discard(dup)
+            remap[dup] = primary
+    return remap

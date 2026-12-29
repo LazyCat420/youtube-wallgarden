@@ -300,19 +300,25 @@ console.log("Running Channel Trust Client Tests...\n");
   assert.strictEqual(refreshCount, 1, "Home skips refresh when summary is complete and fresh");
 }
 
-// 6. Resolved @handle seed indexes both handle and canonical UC channelId
+// 6. Case-insensitive @handle lookup, server-shaped unresolved handle row, canonical UC extractor, and RSS retry
 {
-  const { get } = boot({
+  const { get, ctx } = boot({
     fetch: async (url) => {
       if (String(url).includes("/sync/trust/graph")) {
         return {
           ok: true,
           json: async () => ({
-            totalTrusted: 1, seeds: 1, endorsed1Hop: 0, lastRefreshedAt: Date.now(), incomplete: false,
-            topChannels: [{
-              key: "@Asianometry", handle: "@Asianometry", channelId: "UC1LpsuAUaKoMzzJSEt5WImw",
-              name: "Asianometry", tier: "seed", trustScore: 0.94, joinedYear: 2017, provenance: ["Liked channel"],
-            }],
+            totalTrusted: 2, seeds: 2, endorsed1Hop: 0, lastRefreshedAt: Date.now(), incomplete: false,
+            topChannels: [
+              {
+                key: "UC1LpsuAUaKoMzzJSEt5WImw", handle: "@Asianometry", aliases: ["@Asianometry"],
+                channelId: "UC1LpsuAUaKoMzzJSEt5WImw", name: "Asianometry", tier: "seed", trustScore: 0.94,
+              },
+              {
+                key: "@UnresolvedMaker", channelId: "@UnresolvedMaker",
+                name: "Unresolved Maker", tier: "seed", trustScore: 0.85,
+              },
+            ],
           }),
         };
       }
@@ -322,8 +328,34 @@ console.log("Running Channel Trust Client Tests...\n");
   const CT = get("WGChannelTrust");
   CT.resetCache();
   await CT.loadTrustGraph(true);
-  assert.strictEqual(CT.getChannelTrust("@Asianometry", "").trustScore, 0.94, "lookup by @handle hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("@Asianometry", "").trustScore, 0.94, "lookup by exact @handle hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("@asianometry", "").trustScore, 0.94, "case-insensitive @handle hits resolved seed");
   assert.strictEqual(CT.getChannelTrust("UC1LpsuAUaKoMzzJSEt5WImw", "").trustScore, 0.94, "lookup by canonical UC hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("@unresolvedmaker", "").trustScore, 0.85, "server-shaped handle-only seed hits case-insensitively");
+
+  // Browser canonical ID extraction handles reversed link attributes, externalId, and ignores featured-only HTML.
+  const canFn = get("canonicalChannelIdFromHtml");
+  assert.strictEqual(canFn("<link href='https://www.youtube.com/channel/UC12345678901234567890ab' rel='canonical'>"), "UC12345678901234567890ab");
+  assert.strictEqual(canFn('{"gridChannelRenderer":{"channelId":"UCfeat000000000000000000","title":{"simpleText":"F"}}}{"externalId":"UCown0000000000000000000"}'), "UCown0000000000000000000");
+  assert.strictEqual(canFn('{"gridChannelRenderer":{"channelId":"UCfeat000000000000000000","title":{"simpleText":"F"}}}'), null);
+  assert.strictEqual(CT.encodeHandlePath("@한국어"), "@%ED%95%9C%EA%B5%AD%EC%96%B4");
+
+  // Browser RSS helper retries initial 503 once and does not retry terminal 404.
+  let calls = 0;
+  const r503 = await CT.fetchRssWithRetry("/youtube-feed/?channel_id=UC1", {
+    retryDelayMs: 0,
+    fetch: async () => { calls += 1; return calls === 1 ? { ok: false, status: 503 } : { ok: true, status: 200, text: async () => "<feed/>" }; },
+  });
+  assert.strictEqual(r503.ok, true);
+  assert.strictEqual(calls, 2, "503 retried once and succeeded");
+
+  calls = 0;
+  const r404 = await CT.fetchRssWithRetry("/youtube-feed/?channel_id=UC2", {
+    retryDelayMs: 0,
+    fetch: async () => { calls += 1; return { ok: false, status: 404 }; },
+  });
+  assert.strictEqual(r404.status, 404);
+  assert.strictEqual(calls, 1, "404 terminal absence not retried");
 }
 
 console.log("All Channel Trust Client Tests passed!");
