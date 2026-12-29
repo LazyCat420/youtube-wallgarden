@@ -438,6 +438,7 @@ def extract_discriminating_facets(
         doc or {}, extra_positive_phrases, now, exclude_phrase=norm
     )
 
+    protected = [w for w in tokens if w in pos_tokens]
     unprotected = [w for w in tokens if w not in pos_tokens]
     extracted: dict[str, dict] = {}
     for w in unprotected:
