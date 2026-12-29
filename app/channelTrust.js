@@ -311,8 +311,14 @@
         _lastRefreshFailAt = 0;
     }
 
+    function needsRefresh(summary) {
+        if (!summary || summary.incomplete || !summary.lastRefreshedAt) return true;
+        return (Date.now() - summary.lastRefreshedAt) > REFRESH_INTERVAL_MS;
+    }
+
     const api = {
         loadTrustGraph,
+        needsRefresh,
         getChannelTrust,
         getVideoTrust,
         fetchTrustedSupplyForTopic,

@@ -253,4 +253,51 @@ console.log("Running Channel Trust Client Tests...\n");
   }
 }
 
+// 5. Home initSmartFeed retries when graph summary reports incomplete despite fresh lastRefreshedAt
+{
+  const scheduled = [];
+  let refreshCount = 0;
+  let incompleteFlag = true;
+  const { get, state, ctx } = boot({
+    setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; },
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/sync/trust/graph")) {
+        return {
+          ok: true,
+          json: async () => ({
+            totalTrusted: 2, seeds: 2, endorsed1Hop: 0,
+            lastRefreshedAt: Date.now(), incomplete: incompleteFlag, topChannels: [],
+          }),
+        };
+      }
+      if (u.includes("/sync/trust/refresh")) {
+        refreshCount += 1;
+        incompleteFlag = false;
+        return { ok: true, json: async () => ({ seeds: 2, crawled: 2, partial: false }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  get("WGChannelTrust").resetCache();
+  state.channels = [{ id: "UCsubHome000000000000000", name: "Home Specialist" }];
+  state.topics = [{ phrase: "kiln firing", weight: 10, role: "core" }];
+  ctx.fillSmartFeedPreloadBuffer = () => {};
+
+  get("initSmartFeed")();
+  const trustTimer = scheduled.find(t => t.ms === 500);
+  await trustTimer.fn();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(refreshCount, 1, "Home retries refresh when summary.incomplete is true despite fresh lastRefreshedAt");
+
+  // After refresh completes and updates cached summary to incomplete:false, Home skips refresh.
+  scheduled.length = 0;
+  get("WGChannelTrust").resetCache();
+  get("initSmartFeed")();
+  const trustTimer2 = scheduled.find(t => t.ms === 500);
+  await trustTimer2.fn();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(refreshCount, 1, "Home skips refresh when summary is complete and fresh");
+}
+
 console.log("All Channel Trust Client Tests passed!");

@@ -350,6 +350,7 @@ def test_unliking_last_video_preserves_continuing_subscription_and_endorsement()
             "name": "Endorsed Peer",
             "tier": "endorsed_1hop",
             "trustScore": 0.78,
+            "topics": ["woodworking"],
             "endorsedBy": ["UCsublike000000000000000"],
             "provenance": ["Featured by Subscribed Maker"],
             "updatedAt": now_ms,
@@ -365,8 +366,9 @@ def test_unliking_last_video_preserves_continuing_subscription_and_endorsement()
     assert "Liked channel" not in by_id["UCsublike000000000000000"]["provenance"]
     assert "Subscribed channel" in by_id["UCsublike000000000000000"]["provenance"]
     assert "UCendorsed00000000000000" in by_id, "1-hop endorsement from continuing subscription survives"
+    assert by_id["UCendorsed00000000000000"]["topics"] == [], "endorsed peer must drop stale topics inherited from removed likes"
     q_wood = ct.query_trusted_channels(empty_doc, topic="woodworking", include_hn=False, col=col)
-    assert q_wood["channels"] == [] and q_wood["videos"] == [], "removed-like topic must not match subscription-only seed"
+    assert q_wood["channels"] == [] and q_wood["videos"] == [], "removed-like topic must not match subscription-only seed or endorsed peer"
 
 
 def test_partial_crawl_preserves_valid_cache_and_prunes_inactive():
@@ -435,6 +437,59 @@ def test_partial_crawl_preserves_valid_cache_and_prunes_inactive():
         assert col.docs["UCslow000000000000000000"]["refreshedAt"] == old_ts, "unfinished seed keeps prior refreshedAt"
         assert "UCendSlow000000000000000" in col.docs, "valid cached endorsement of unfinished seed preserved"
         assert col.docs["UCfast000000000000000000"]["recentVideos"][0]["id"] == "freshFast01", "completed seed updated"
+        summary = ct.build_trust_summary(doc, col=col)
+        assert summary["lastRefreshedAt"] > old_ts, "completed seed updates lastRefreshedAt"
+        assert summary["incomplete"] is True, "summary reports incomplete while unfinished seed has refreshPartial"
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_failed_handle_lookup_before_deadline_preserves_cached_endorsement():
+    now_ms = int(time.time() * 1000)
+    col = FakeCollection([
+        {
+            "key": "UCseedH00000000000000000", "channelId": "UCseedH00000000000000000",
+            "name": "Seed With Handle", "tier": "seed", "trustScore": 0.9, "likes": 1,
+            "topics": ["gardening"], "updatedAt": now_ms, "refreshedAt": now_ms,
+        },
+        {
+            "key": "UCpeerH00000000000000000", "channelId": "UCpeerH00000000000000000",
+            "name": "Cached Handle Peer", "tier": "endorsed_1hop", "trustScore": 0.78,
+            "topics": ["gardening"], "endorsedBy": ["UCseedH00000000000000000"],
+            "updatedAt": now_ms, "refreshedAt": now_ms,
+        },
+    ])
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "UCseedH00000000000000000", "channelName": "Seed With Handle", "discoveryTopic": "gardening"}},
+        },
+        "blocked_channels": {},
+    }
+    orig_http = ct._http_get_text
+    ct._last_refresh_ms = 0
+    try:
+        def failing_handle_http(url, timeout=5):
+            if "@PeerHandle/about" in url:
+                raise TimeoutError("simulated early handle timeout")
+            if "UCseedH00000000000000000/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2015"}}'
+            if "feeds/videos.xml" in url:
+                return """<?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+                  <title>Seed With Handle</title>
+                  <entry>
+                    <yt:videoId>vidH0000001</yt:videoId><title>Soil</title><published>2026-06-01T00:00:00Z</published>
+                    <media:group><media:description>Check https://youtube.com/@PeerHandle</media:description></media:group>
+                  </entry>
+                </feed>"""
+            return ""
+
+        ct._http_get_text = failing_handle_http
+        out = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=2.0)
+        assert out["partial"] is True, "early handle failure marks refresh partial"
+        assert ct._last_refresh_ms == 0, "early handle failure does not stamp server cooldown"
+        assert "UCpeerH00000000000000000" in col.docs, "cached endorsement preserved when handle lookup fails before deadline"
+        assert ct.build_trust_summary(doc, col=col)["incomplete"] is True
     finally:
         ct._http_get_text = orig_http
 
@@ -534,6 +589,7 @@ if __name__ == "__main__":
     test_placeholder_channels_excluded_from_seeds_and_cache()
     test_unliking_last_video_preserves_continuing_subscription_and_endorsement()
     test_partial_crawl_preserves_valid_cache_and_prunes_inactive()
+    test_failed_handle_lookup_before_deadline_preserves_cached_endorsement()
     test_handle_and_hn_requests_respect_wall_clock_deadline()
     test_refresh_respects_wall_clock_budget()
     print("All channel_trust and brain_graph tests passed!")

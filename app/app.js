@@ -1297,7 +1297,7 @@ function initSmartFeed() {
     // Load Channel Web-of-Trust cache and hydrate music-player seeds off the render path.
     if (typeof WGChannelTrust !== "undefined" && WGChannelTrust.loadTrustGraph) {
         setTimeout(() => WGChannelTrust.loadTrustGraph(false, state.currentProfile).then(s => {
-            const stale = !s || !s.lastRefreshedAt || (Date.now() - s.lastRefreshedAt) > 6 * 3600e3;
+            const stale = WGChannelTrust.needsRefresh ? WGChannelTrust.needsRefresh(s) : (!s || s.incomplete || !s.lastRefreshedAt || (Date.now() - s.lastRefreshedAt) > 6 * 3600e3);
             if (stale && WGChannelTrust.triggerBackgroundRefresh && ((state.channels && state.channels.length) || Object.values(state.ratingStates || {}).some(st => st && st.r === 5))) {
                 WGChannelTrust.triggerBackgroundRefresh((state.topics || []).filter(t => t && t.weight > 0).slice(0, 8).map(t => t.phrase), state.channels || []);
             }
