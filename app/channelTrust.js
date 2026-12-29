@@ -38,16 +38,7 @@
         const next = String(profile || _activeProfile || "global");
         if (next !== _activeProfile) {
             _activeProfile = next;
-            _graphEpoch += 1;
-            _graphReqSeq += 1;
-            _graphCache = { at: 0, byId: Object.create(null), byName: Object.create(null), summary: null };
-            _incidentalById = Object.create(null);
-            _incidentalByName = Object.create(null);
-            _topicCache.clear();
-            _graphInFlight = null;
-            _refreshInFlight = null;
-            _lastRefreshOkAt = 0;
-            _lastRefreshFailAt = 0;
+            resetCache();
         }
         return _activeProfile;
     }
