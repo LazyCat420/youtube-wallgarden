@@ -41,9 +41,19 @@ console.log("Running Discovery Reset Tests...\n");
 
   const raku = state.topics.find(t => t.phrase === "raku firing");
   assert.strictEqual(raku.origin, "like-mined");
-  assert.strictEqual(raku.role, "core");
-  assert.ok(raku.weight >= 10, `like-mined reset weight must stay in the like band, got ${raku.weight}`);
+  assert.strictEqual(raku.role, "adjacent", "single-like reset topic stays adjacent under two-evidence rule");
+  assert.strictEqual(raku.uncorroborated, true, "single-like reset topic keeps uncorroborated flag");
+  assert.ok(raku.weight <= 7, `single-like reset weight must stay <= 7, got ${raku.weight}`);
   assert.strictEqual(state.topics.find(t => t.phrase === "hand pick").origin, "hand");
+
+  // 2-like corroborated topic stays core across reset.
+  state.ratingStates.v2 = like("v2", { matchedTopics: ["raku firing"] });
+  state.minedVideos.v2 = { t: now, topics: ["raku firing"], tiers: { "raku firing": "A" } };
+  get("resetDiscoveryFeed")({ keepLikes: true });
+  const raku2 = state.topics.find(t => t.phrase === "raku firing");
+  assert.strictEqual(raku2.role, "core", "two-like corroborated reset topic stays core");
+  assert.ok(!raku2.uncorroborated, "two-like corroborated reset topic clears uncorroborated");
+  assert.ok(raku2.weight >= 10, `corroborated reset weight must stay >= 10, got ${raku2.weight}`);
 
   assert.deepStrictEqual(plain(state.topicSignals), {}, "signal ledger is cleared");
   assert.deepStrictEqual(plain(state.smartFeedSuggestionPool), [], "pool is cleared");

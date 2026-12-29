@@ -82,6 +82,7 @@ if not MONGO_URI:
 _client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
 _db = _client[DB_NAME]
 _state = _db["state"]
+_trust_collection = _db["trusted_channels"]
 
 app = FastAPI(title="Wallgarden Sync", version="2.0.0")
 
@@ -485,24 +486,37 @@ def post_brain_reject_facet(body: dict = Body(default={})):
 @app.get("/sync/trust/graph")
 def get_trust_graph():
     """Return cached Channel Web-of-Trust summary + top trusted channels."""
-    doc = _load_state_doc()
-    return build_trust_summary(doc)
+    with _state_lock:
+        doc = _load_state_doc()
+    return build_trust_summary(doc, col=_trust_collection)
 
 
 @app.get("/sync/trust/channels")
 def get_trust_channels(topic: str = "", limit: int = 12, hn: bool = True):
     """Return trusted channels and cached/HN high-signal videos for `topic`."""
-    doc = _load_state_doc()
-    return query_trusted_channels(doc, topic=topic, limit=limit, include_hn=hn)
+    with _state_lock:
+        doc = _load_state_doc()
+    return query_trusted_channels(doc, topic=topic, limit=limit, include_hn=hn, col=_trust_collection)
 
 
 @app.post("/sync/trust/refresh")
 def post_trust_refresh(body: dict = Body(default={})):
     """Trigger a bounded refresh of the Channel Web-of-Trust cache."""
-    doc = _load_state_doc()
-    raw_topics = (body or {}).get("topics")
+    with _state_lock:
+        doc = _load_state_doc()
+    payload = body if isinstance(body, dict) else {}
+    raw_topics = payload.get("topics")
     topics = [t for t in raw_topics if isinstance(t, str)] if isinstance(raw_topics, list) else []
-    return refresh_trust_graph(doc, topic_hints=topics)
+    raw_subs = payload.get("subscribedChannels")
+    subscribed = [c for c in raw_subs if isinstance(c, dict)] if isinstance(raw_subs, list) else None
+    force = bool(payload.get("force"))
+    return refresh_trust_graph(
+        doc,
+        topic_hints=topics,
+        subscribed_channels=subscribed,
+        col=_trust_collection,
+        force=force,
+    )
 
 
 # Discovery-feed candidate ledger. The dashboard posts one row per candidate

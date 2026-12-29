@@ -1,129 +1,320 @@
-"""Unit tests for sync-service/channel_trust.py (pure parsers & scoring, no network/Mongo)."""
+"""Unit tests for sync-service/channel_trust.py and brain_graph.py corroboration (no network/Mongo)."""
 
+from __future__ import annotations
+
+import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from channel_trust import (
-    build_trust_summary,
-    compute_channel_trust_record,
-    extract_description_channel_refs,
-    extract_hn_youtube_videos,
-    extract_reddit_youtube_channels,
-    is_blocked_channel,
-    is_promo_badge_channel,
-    longevity_bonus,
-    parse_channel_about_html,
-    parse_featured_channels_html,
-    parse_rss_videos,
-    query_trusted_channels,
-    seed_trusted_channels,
-)
+import brain_graph as bg  # noqa: E402 — sibling module import after sys.path setup
+import channel_trust as ct  # noqa: E402 — sibling module import after sys.path setup
 
 
-def test_parse_channel_about_html():
-    html = '{"joinedDateText":{"runs":[{"text":"Joined Mar 14, 2011"}]},"tooltip":"Verified"}'
-    info = parse_channel_about_html(html)
-    assert info["joinedYear"] == 2011
-    assert info["verified"] is True
-    assert parse_channel_about_html("no date here") == {"joinedYear": None, "verified": False}
+class FakeCollection:
+    """In-memory Mongo collection stub so tests never touch a real database."""
+
+    def __init__(self, initial: list[dict] | None = None):
+        self.docs: dict[str, dict] = {d["key"]: dict(d) for d in (initial or []) if d.get("key")}
+
+    def find(self, query=None, _proj=None):
+        cutoff = 0
+        if isinstance(query, dict) and isinstance(query.get("updatedAt"), dict):
+            cutoff = int(query["updatedAt"].get("$gte") or 0)
+        return [dict(d) for d in self.docs.values() if int(d.get("updatedAt") or 0) >= cutoff]
+
+    def bulk_write(self, ops, ordered=False):
+        for op in ops:
+            key = op._filter["key"]
+            self.docs[key] = dict(op._doc["$set"])
+
+    def delete_many(self, flt):
+        if not flt:
+            self.docs.clear()
+            return
+        nin = set(((flt.get("key") or {}).get("$nin")) or [])
+        for k in list(self.docs.keys()):
+            if k not in nin:
+                del self.docs[k]
 
 
-def test_parse_featured_channels_html():
+def test_parse_about_and_featured():
     html = (
-        '"gridChannelRenderer":{"channelId":"UCaaaaaaaaaaaaaaaaaaaaaa","title":{"simpleText":"Self"}}'
-        '"channelRenderer":{"channelId":"UCbbbbbbbbbbbbbbbbbbbbbb","title":{"simpleText":"Charles Dowding"}}'
-        '"channelRenderer":{"channelId":"UCcccccccccccccccccccccc","title":{"simpleText":"HBO Max • S1 E1"}}'
+        '{"aboutChannelViewModel":{"joinedDateText":{"content":"Joined Apr 14, 2010"}}}'
+        '{"tooltip":"Verified"}'
+        '{"gridChannelRenderer":{"channelId":"UC12345678901234567890ab","title":{"simpleText":"Charles Dowding"}}}'
+        '{"gridChannelRenderer":{"channelId":"UCself000000000000000000","title":{"simpleText":"Self"}}}'
     )
-    found = parse_featured_channels_html(html, self_channel_id="UCaaaaaaaaaaaaaaaaaaaaaa")
-    assert found == [{"id": "UCbbbbbbbbbbbbbbbbbbbbbb", "name": "Charles Dowding"}]
+    info = ct.parse_channel_about_html(html)
+    assert info["joinedYear"] == 2010
+    assert info["verified"] is True
+    featured = ct.parse_featured_channels_html(html, self_channel_id="UCself000000000000000000")
+    assert len(featured) == 1
+    assert featured[0]["id"] == "UC12345678901234567890ab"
+    assert featured[0]["name"] == "Charles Dowding"
 
 
-def test_extract_description_channel_refs():
-    xml = (
-        "<entry><media:description>Check out https://www.youtube.com/@CharlesDowding and "
-        "https://www.youtube.com/channel/UC1234567890123456789012 for more!</media:description></entry>"
-    )
-    refs = extract_description_channel_refs(xml)
-    assert "@CharlesDowding" in refs
-    assert "UC1234567890123456789012" in refs
+def test_promo_badge_narrowing_and_blocked_polarity():
+    assert ct.is_promo_badge_channel("Comedy Central") is False
+    assert ct.is_promo_badge_channel("Drama") is False
+    assert ct.is_promo_badge_channel("Kurzgesagt · In a Nutshell") is False
+    assert ct.is_promo_badge_channel("Drama • S1 E2") is True
+    assert ct.is_promo_badge_channel("HBO Max • Drama") is True
+    assert ct.is_promo_badge_channel("STARZ") is True
+
+    blocked = {
+        "jack": {"id": "", "name": "Jack", "blocked": True},
+        "UCunblk00000000000000000": {"id": "UCunblk00000000000000000", "name": "Unblocked Chan", "blocked": False},
+        "UCblk0000000000000000000": {"id": "UCblk0000000000000000000", "name": "Blocked Real", "blocked": True},
+    }
+    assert ct.is_blocked_channel("", "Jack and Jill Gardening", blocked) is False
+    assert ct.is_blocked_channel("", "Jack", blocked) is True
+    assert ct.is_blocked_channel("UCunblk00000000000000000", "Unblocked Chan", blocked) is False
+    assert ct.is_blocked_channel("UCblk0000000000000000000", "Blocked Real", blocked) is True
 
 
-def test_parse_rss_videos():
-    xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
-      <title>Charles Dowding</title>
+def test_parse_rss_skips_incomplete_before_limit():
+    rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+          xmlns:media="http://search.yahoo.com/mrss/"
+          xmlns="http://www.w3.org/2005/Atom">
+      <title>Living Soil Lab</title>
+      <entry><title>Scheduled item without videoId</title></entry>
       <entry>
-        <yt:videoId>abc12345678</yt:videoId>
-        <title>No Dig Composting</title>
-        <published>2026-01-10T12:00:00Z</published>
-        <media:group><media:description>Compost bed prep</media:description></media:group>
+        <yt:videoId>dQw4w9WgXcQ</yt:videoId>
+        <title>No-Till Compost Bed Walkthrough</title>
+        <published>2026-05-01T12:00:00+00:00</published>
+        <media:group><media:description>Check https://youtube.com/@CharlesDowding and https://youtube.com/channel/UC99999999999999999999ab</media:description></media:group>
       </entry>
     </feed>"""
-    vids = parse_rss_videos(xml, "UCgardener1", "Charles Dowding")
+    vids = ct.parse_rss_videos(rss, "UCsoil000000000000000000", "Living Soil Lab", limit=1)
     assert len(vids) == 1
-    assert vids[0]["id"] == "abc12345678"
-    assert vids[0]["channelName"] == "Charles Dowding"
+    assert vids[0]["id"] == "dQw4w9WgXcQ"
+    refs = ct.extract_description_channel_refs(rss, self_channel_id="UCsoil000000000000000000")
+    assert "@CharlesDowding" in refs
+    assert "UC99999999999999999999ab" in refs
 
 
-def test_extract_hn_and_reddit_youtube_links():
-    hits = [
-        {"objectID": "101", "title": "Deep Rust Talk", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "points": 180, "created_at_i": 1700000000},
-        {"objectID": "102", "title": "Low score", "url": "https://youtu.be/abc12345678", "points": 12},
-        {"objectID": "103", "title": "Non YT", "url": "https://example.com/blog", "points": 300},
-    ]
-    parsed = extract_hn_youtube_videos(hits, min_points=30)
-    assert len(parsed) == 1
-    assert parsed[0]["id"] == "dQw4w9WgXcQ"
-    assert parsed[0]["points"] == 180
-
+def test_reddit_zero_score_rejected():
     posts = [
-        {"title": "Good talk", "url": "https://youtu.be/abcdefghijk", "subreddit": "rust", "score": 55},
-        {"title": "Low score", "url": "https://youtu.be/zzzzzzzzzzz", "subreddit": "rust", "score": 2},
+        {"title": "Zero point spam", "score": 0, "url": "https://youtube.com/watch?v=zzzzzzzzzzz", "subreddit": "gardening"},
+        {"title": "Good guide", "score": 25, "url": "https://youtu.be/aaaaaaaaaaa", "subreddit": "gardening"},
     ]
-    reddit = extract_reddit_youtube_channels(posts, min_score=10)
-    assert len(reddit) == 1
-    assert reddit[0]["id"] == "abcdefghijk"
+    res = ct.extract_reddit_youtube_channels(posts, min_score=10)
+    assert [r["id"] for r in res] == ["aaaaaaaaaaa"]
 
 
-def test_longevity_and_trust_scoring_and_blocking():
-    assert longevity_bonus(2015, True) == 0.20
-    assert longevity_bonus(2025, False) == -0.15
-    assert is_promo_badge_channel("HBO Max • S1 E1") is True
-    assert is_promo_badge_channel("Charles Dowding") is False
-
-    blocked = {"jack": {"name": "Jack's Dining Room ", "id": "", "blocked": True}}
-    assert is_blocked_channel("", "Jack's Dining Room", blocked) is True
-    assert is_blocked_channel("", "Clean Channel", blocked) is False
-
+def test_seed_extraction_uses_discovery_topic_subscriptions_and_rejected_facets():
     doc = {
         "ratings": {
-            "v1": {"r": 5, "v": {"channelId": "UCseed111111111111111111", "channelName": "Charles Dowding"}},
-            "v2": {"r": 5, "v": {"channelId": "UCseed111111111111111111", "channelName": "Charles Dowding"}},
-            "v3": {"r": 5, "v": {"channelId": "", "channelName": "Jack's Dining Room"}},
-            "v4": {"r": 5, "v": {"channelId": "", "channelName": "HBO Max • S1 E1"}},
+            "v1": {
+                "r": 5,
+                "v": {
+                    "channelId": "UCpotter0000000000000000",
+                    "channelName": "Stoneware Studio",
+                    "discoveryTopic": "kiln firing",
+                    "matchedTopics": ["wood ash glaze"],
+                },
+            },
+            "v2": {"r": 5, "v": {"channelId": "", "channelName": "Drama • S1 E2"}},
         },
-        "mined": {"v1": {"topics": ["no till gardening"]}},
-        "blocked_channels": blocked,
+        "mined": {"v1": {"topics": ["vegan pottery"]}},
+        "rejectedFacets": {"vegan": {"facet": "vegan", "aliases": ["vegan"]}},
+        "channels": [{"id": "UCsub0000000000000000000", "name": "Subscribed Specialist"}],
+        "blocked_channels": {},
     }
-    seeds = seed_trusted_channels(doc)
-    assert len(seeds) == 1
-    rec = compute_channel_trust_record(next(iter(seeds.values())))
-    assert rec["trustScore"] >= 0.85
-    assert "no till gardening" in rec["topics"]
+    seeds = ct.seed_trusted_channels(doc)
+    assert "UCpotter0000000000000000" in seeds
+    assert "kiln firing" in seeds["UCpotter0000000000000000"]["topics"]
+    assert "wood ash glaze" in seeds["UCpotter0000000000000000"]["topics"]
+    assert "vegan pottery" not in seeds["UCpotter0000000000000000"]["topics"]
+    assert "UCsub0000000000000000000" in seeds
+    assert "Subscribed channel" in seeds["UCsub0000000000000000000"]["provenance"]
 
-    summary = build_trust_summary(doc, col=None)
+
+def test_cache_merge_blocks_stale_seeds_and_preserves_live_updates():
+    now_ms = int(time.time() * 1000)
+    col = FakeCollection([
+        {
+            "key": "UCpotter0000000000000000",
+            "channelId": "UCpotter0000000000000000",
+            "name": "Stoneware Studio",
+            "tier": "seed",
+            "trustScore": 0.90,
+            "joinedYear": 2012,
+            "verified": True,
+            "likes": 1,
+            "topics": ["old topic"],
+            "recentVideos": [{"id": "rv1", "title": "Kiln Build", "channelId": "UCpotter0000000000000000", "channelName": "Stoneware Studio"}],
+            "updatedAt": now_ms,
+            "refreshedAt": now_ms,
+        },
+        {
+            "key": "UCremoved000000000000000",
+            "channelId": "UCremoved000000000000000",
+            "name": "Unliked Seed",
+            "tier": "seed",
+            "trustScore": 0.85,
+            "updatedAt": now_ms,
+        },
+        {
+            "key": "UCblocked000000000000000",
+            "channelId": "UCblocked000000000000000",
+            "name": "Blocked Slop",
+            "tier": "endorsed_1hop",
+            "trustScore": 0.70,
+            "updatedAt": now_ms,
+        },
+    ])
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "UCpotter0000000000000000", "channelName": "Stoneware Studio", "discoveryTopic": "kiln firing"}},
+            "v2": {"r": 5, "v": {"channelId": "UCpotter0000000000000000", "channelName": "Stoneware Studio", "discoveryTopic": "glaze chemistry"}},
+        },
+        "blocked_channels": {"UCblocked000000000000000": {"id": "UCblocked000000000000000", "name": "Blocked Slop", "blocked": True}},
+    }
+    summary = ct.build_trust_summary(doc, col=col)
     assert summary["totalTrusted"] == 1
-    q = query_trusted_channels(doc, topic="no till gardening", include_hn=False, col=None)
-    assert len(q["channels"]) == 1
+    assert summary["lastRefreshedAt"] == now_ms
+    top = summary["topChannels"][0]
+    assert top["likes"] == 2
+    assert top["joinedYear"] == 2012
+    assert "glaze chemistry" in top["topics"]
+
+
+def test_query_short_and_non_latin_topics_and_oembed_hn():
+    col = FakeCollection()
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "UCpotter0000000000000000", "channelName": "Stoneware Studio", "discoveryTopic": "керамика"}},
+        },
+        "blocked_channels": {"blocked_hn": {"id": "", "name": "Blocked Tech", "blocked": True}},
+    }
+    res_ai = ct.query_trusted_channels(doc, topic="AI", include_hn=False, col=col)
+    assert res_ai["channels"] == [], "short topic AI must not match unrelated potter seed"
+
+    res_cyr = ct.query_trusted_channels(doc, topic="керамика", include_hn=False, col=col)
+    assert len(res_cyr["channels"]) == 1
+
+    orig_http = ct._http_get_text
+    ct._hn_cache.clear()
+    ct._oembed_cache.clear()
+    try:
+        def fake_http(url, timeout=6):
+            if "hn.algolia.com" in url:
+                assert "numericFilters=points%3E30" in url
+                return json.dumps({
+                    "hits": [
+                        {"title": "Rust GPU Talk", "url": "https://youtube.com/watch?v=rustTalk001", "points": 180, "created_at_i": 1700000000},
+                        {"title": "Blocked Video", "url": "https://youtube.com/watch?v=blkVid00001", "points": 90, "created_at_i": 1700000000},
+                    ]
+                })
+            if "rustTalk001" in url:
+                return json.dumps({"author_name": "Jon Gjengset", "author_url": "https://www.youtube.com/channel/UCjon0000000000000000000"})
+            if "blkVid00001" in url:
+                return json.dumps({"author_name": "Blocked Tech", "author_url": "https://www.youtube.com/@blockedtech"})
+            return "{}"
+
+        ct._http_get_text = fake_http
+        res_hn = ct.query_trusted_channels(doc, topic="rust gpu", include_hn=True, col=col)
+        assert len(res_hn["videos"]) == 1
+        assert res_hn["videos"][0]["channelName"] == "Jon Gjengset"
+        assert res_hn["videos"][0]["channelId"] == "UCjon0000000000000000000"
+        assert res_hn["videos"][0]["trustProvenance"] == ["HN 180pts"]
+    finally:
+        ct._http_get_text = orig_http
+        ct._hn_cache.clear()
+        ct._oembed_cache.clear()
+
+
+def test_refresh_resolves_handle_endorsements_and_prunes_stale():
+    col = FakeCollection([{"key": "UCstale00000000000000000", "tier": "seed", "updatedAt": int(time.time() * 1000)}])
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "UCseed000000000000000000", "channelName": "Seed Gardener", "discoveryTopic": "no till"}},
+        },
+        "blocked_channels": {},
+    }
+    orig_http = ct._http_get_text
+    try:
+        def fake_http(url, timeout=6):
+            if "UCseed000000000000000000/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2014"}}'
+            if "feeds/videos.xml" in url:
+                return """<?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+                  <title>Seed Gardener</title>
+                  <entry>
+                    <yt:videoId>seedVid0001</yt:videoId>
+                    <title>Bed Prep</title>
+                    <published>2026-06-01T00:00:00Z</published>
+                    <media:group><media:description>Inspired by https://youtube.com/@CharlesDowding</media:description></media:group>
+                  </entry>
+                </feed>"""
+            if "@CharlesDowding/about" in url:
+                return '<meta property="og:title" content="Charles Dowding">{"channelId":"UCcdowd00000000000000000","joinedDateText":{"content":"Joined Apr 14, 2010"}}'
+            return ""
+
+        ct._http_get_text = fake_http
+        out = ct.refresh_trust_graph(doc, col=col, force=True)
+        assert out["endorsed1Hop"] == 1
+        assert "UCcdowd00000000000000000" in col.docs
+        assert col.docs["UCcdowd00000000000000000"]["name"] == "Charles Dowding"
+        assert "UCstale00000000000000000" not in col.docs
+
+        # Subscribed-only channel survives subsequent GET summary without doc['channels'] and drops if blocked.
+        ct.refresh_trust_graph(
+            {"ratings": {}, "blocked_channels": {}},
+            subscribed_channels=[{"id": "UCsubonly000000000000000", "name": "Subscribed Only"}],
+            col=col,
+            force=True,
+        )
+        summary_sub = ct.build_trust_summary({"ratings": {}, "blocked_channels": {}}, col=col)
+        assert any(c["channelId"] == "UCsubonly000000000000000" for c in summary_sub["topChannels"])
+        summary_blk = ct.build_trust_summary(
+            {"ratings": {}, "blocked_channels": {"UCsubonly000000000000000": {"id": "UCsubonly000000000000000", "name": "Subscribed Only", "blocked": True}}},
+            col=col,
+        )
+        assert summary_blk["totalTrusted"] == 0
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_brain_graph_corroboration_and_long_topic():
+    now_ms = int(time.time() * 1000)
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "wood ash ceramic glaze chemistry"}},
+            "v2": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "wood ash ceramic glaze chemistry"}},
+            "v3": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "kefir grains"}},
+            "v4": {"r": 5, "t": now_ms, "v": {"discoveryTopic": "raku firing"}},
+        },
+        "topicSignals": {
+            "kiln building": {"t": now_ms, "c": {"c1": {"imp": 2, "play": 1}}},
+            "wheel throwing": {"t": now_ms, "c": {"c1": {"imp": 3, "play": 2}}},
+            "raku firing": {"t": now_ms, "c": {"c1": {"imp": 2, "play": 1}}},
+        },
+    }
+    res = bg.rank_brain_topics(doc, n=20, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    assert "wood ash ceramic glaze chemistry" in by_topic
+    assert by_topic["wood ash ceramic glaze chemistry"]["role"] == "core"
+    assert by_topic["kefir grains"]["role"] == "adjacent"
+    assert by_topic["raku firing"]["role"] == "core"
+    assert by_topic["kiln building"]["role"] == "adjacent", "0 likes + 1 play must not be core"
+    assert by_topic["wheel throwing"]["role"] == "core", "0 likes + 2 plays is core"
 
 
 if __name__ == "__main__":
-    test_parse_channel_about_html()
-    test_parse_featured_channels_html()
-    test_extract_description_channel_refs()
-    test_parse_rss_videos()
-    test_extract_hn_and_reddit_youtube_links()
-    test_longevity_and_trust_scoring_and_blocking()
-    print("All channel_trust.py tests passed!")
+    test_parse_about_and_featured()
+    test_promo_badge_narrowing_and_blocked_polarity()
+    test_parse_rss_skips_incomplete_before_limit()
+    test_reddit_zero_score_rejected()
+    test_seed_extraction_uses_discovery_topic_subscriptions_and_rejected_facets()
+    test_cache_merge_blocks_stale_seeds_and_preserves_live_updates()
+    test_query_short_and_non_latin_topics_and_oembed_hn()
+    test_refresh_resolves_handle_endorsements_and_prunes_stale()
+    test_brain_graph_corroboration_and_long_topic()
+    print("All channel_trust and brain_graph tests passed!")

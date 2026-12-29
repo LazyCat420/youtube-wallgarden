@@ -38,7 +38,7 @@ export function boot(overrides = {}) {
     requestIdleCallback: overrides.requestIdleCallback || ((fn) => { fn({ didTimeout: false, timeRemaining: () => 50 }); return 1; }),
     fetch: overrides.fetch || (async (url, opts) => { fetchCalls.push({ url, opts }); return { ok: true, json: async () => ({}) }; }),
     IntersectionObserver: class { observe(){} unobserve(){} disconnect(){} },
-    AbortSignal: { timeout: () => null },
+    AbortSignal: overrides.AbortSignal || (typeof AbortSignal !== "undefined" ? AbortSignal : { timeout: () => undefined }),
     AbortController: overrides.AbortController || AbortController,
     localStorage: overrides.localStorage || {
       getItem: k => (store.has(k) ? store.get(k) : null),

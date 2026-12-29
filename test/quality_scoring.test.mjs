@@ -1,9 +1,11 @@
 import assert from "node:assert";
+import fs from "node:fs";
+import vm from "node:vm";
 import { boot } from "./_boot.mjs";
 
 console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
 
-// 1. Clickbait vs Practitioner scoring + hardReject
+// 1. Clickbait vs Practitioner scoring + multi-signal hardReject
 {
   const { get } = boot();
   const Q = get("WGQuality");
@@ -17,6 +19,14 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   });
   assert.ok(slop.score >= 0.75, `expected high clickbait score, got ${slop.score}`);
   assert.strictEqual(slop.hardReject, true, "stacked clickbait + clip farm should hard-reject");
+
+  const singlePattern = Q.analyzeClickbait({
+    title: "Top 10 Woodworking Chisels",
+    channelName: "Craft Insight",
+    duration: 900,
+    viewCount: 80000,
+  });
+  assert.strictEqual(singlePattern.hardReject, false, "single listicle pattern must not hard-reject");
 
   const practitioner = Q.analyzeClickbait({
     title: "Building a Zero-Allocation ECS in Rust — Memory Layout & Benchmarks",
@@ -84,16 +94,145 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.strictEqual(slopGate.reason, "channel-clickbait");
 
   const trustedGate = Q.channelClickbaitGate(
-    {
-      name: "Trusted Clips",
-      titles: ["STOP Using This!!", "INSANE Secret!!", "SHOCKING!!"],
-    },
+    { name: "Trusted Clips", titles: ["STOP Using This!!", "INSANE Secret!!", "SHOCKING!!"] },
     { trustedExempt: true }
   );
   assert.strictEqual(trustedGate.drop, false, "trusted channel is exempt from hard drop");
 }
 
-// 4. isChannelBlocked trims trailing whitespace and splits collab names
+// 4. Two-evidence corroboration: brainstorm near-dup, post-mining play/open, replay after unlike, discoveryTopic
+{
+  const { get, state } = boot();
+  const now = Date.now();
+  state.topics = [
+    { phrase: "woodworking hand tools", weight: 5, addedAt: now, origin: "brainstorm", role: "adjacent" },
+  ];
+  state.ratingStates = {
+    v1: { r: 5, t: now, v: { id: "v1", title: "Hand Plane Tuning", channelName: "Paul Sellers" } },
+  };
+  get("applyMinedTopics")("v1", [{ topic: "hand woodworking tools", tier: "A" }], { title: "Hand Plane Tuning" });
+  const ww = state.topics.find(t => t.phrase === "woodworking hand tools");
+  assert.strictEqual(ww.role, "adjacent", "first like on existing brainstorm near-dup stays adjacent");
+  assert.strictEqual(ww.uncorroborated, true, "first like on existing brainstorm near-dup marks uncorroborated");
+
+  // Post-mining play clears uncorroborated and promotes to core.
+  get("recordTopicSignal")("woodworking hand tools", "play", "vPlay1", "smart-feed");
+  assert.strictEqual(ww.role, "core", "post-mining play promotes singleton to core");
+  assert.ok(!ww.uncorroborated, "post-mining play clears uncorroborated flag");
+
+  // Replay after unlike must NOT corroborate; prior discoveryTopic like DOES corroborate.
+  state.topics = [];
+  state.minedVideos = {};
+  state.ratingStates = {
+    u1: { r: 0, t: now, v: { id: "u1", title: "Unliked Ceramic" } },
+    u2: { r: 5, t: now, v: { id: "u2", title: "Liked Ceramic", discoveryTopic: "slip casting" } },
+  };
+  get("applyMinedTopics")("u1", [{ topic: "slip casting", tier: "A" }], { title: "Unliked Ceramic" });
+  const sc = state.topics.find(t => t.phrase === "slip casting");
+  assert.strictEqual(sc.uncorroborated, true, "unliked video replay does not corroborate with 1 remaining like");
+
+  state.ratingStates.u3 = { r: 5, t: now, v: { id: "u3", title: "Second Ceramic" } };
+  get("applyMinedTopics")("u3", [{ topic: "slip casting", tier: "A" }], { title: "Second Ceramic" });
+  assert.ok(!sc.uncorroborated && sc.role === "core", "prior discoveryTopic like + second like corroborates to core");
+}
+
+// 5. Discover quality context (dislikes, watched, muteShorts, cached DROP audit) + fast-fan DROP gate
+{
+  const { get, state, store } = boot();
+  const Q = get("WGQuality");
+  const now = Date.now();
+  store.set("wg_channel_quality_audit_v1", JSON.stringify({
+    "ai slop tube": { verdict: "DROP", label: "AI_SLOP", t: now },
+  }));
+  state.videoRatings = { vDisliked: -5 };
+  state.watchedHistory = { vWatched: now };
+  state.settings = { muteShorts: false };
+  const qctx = get("window.wgGetQualityContext")();
+  const res = Q.filterAndRankDiscoverVideos([
+    { id: "vDisliked", title: "Good Talk", channelName: "Creator", duration: 600 },
+    { id: "vWatched", title: "Good Talk 2", channelName: "Creator", duration: 600 },
+    { id: "vDrop", title: "Normal Looking Title", channelName: "AI Slop Tube", duration: 600 },
+    { id: "vShort75", title: "75s Demo", channelName: "Creator", duration: 75 },
+  ], { qualityContext: qctx });
+  assert.deepStrictEqual(res.map(v => v.id), ["vShort75"], "Discover respects wgGetQualityContext dislikes, watched, DROP audit, and muteShorts=false");
+
+  // Fast-fan hydration also enforces cached DROP audit & hard clickbait.
+  const cache = {
+    "pottery": {
+      at: now,
+      videos: [
+        { id: "ffDrop", title: "Normal Title", channelName: "AI Slop Tube", duration: 600, viewCount: 5000 },
+        { id: "ffKeep", title: "Kiln Firing Teardown", channelName: "Real Potter", duration: 600, viewCount: 5000 },
+      ],
+    },
+  };
+  const hydrated = get("hydrateFastFanTopic")(cache, "pottery", new Set(), new Set());
+  assert.deepStrictEqual(hydrated.videos.map(v => v.id), ["ffKeep"], "fast-fan hydration drops cached DROP-audited channel");
+}
+
+// 6. wgTopicMix separates earned from generated; wgGetDiscoverySignals includes burned/unshown ignored;
+//    dashboard burn records new gossip/drama facets; default muteShorts=true on startup loadState.
+{
+  const { get, state, ctx, store } = boot();
+  const now = Date.now();
+  state.topics = [
+    { phrase: "hand topic", weight: 8, origin: "hand", role: "core" },
+    { phrase: "gen topic", weight: 5, origin: "brainstorm", role: "adjacent" },
+    { phrase: "mined topic", weight: 7, origin: "like-mined", role: "adjacent", uncorroborated: true },
+  ];
+  state.topicSignals = {
+    "hand topic": { t: now, c: { c1: { imp: 4, play: 2 } }, f: {} },
+    "gen topic": { t: now, c: { c1: { imp: 3, play: 0 } }, f: {} },
+  };
+  const mix = get("window.wgTopicMix")();
+  assert.strictEqual(mix.byOrigin.earned.played, 2, "wgTopicMix puts hand topic plays in earned bucket");
+  assert.strictEqual(mix.byOrigin.generated.shown, 3, "wgTopicMix keeps generated separate from earned");
+
+  state.burnedQueries = [{ q: "celebrity gossip", t: now, strikes: 1 }];
+  const sigs = get("window.wgGetDiscoverySignals")();
+  assert.ok(sigs.ignoredTopics.includes("celebrity gossip"), "wgGetDiscoverySignals ignoredTopics includes burned topic without signals row");
+
+  const facets = get("extractRejectedFacets")("celebrity gossip drama");
+  assert.ok(facets && facets.extracted && (facets.extracted.gossip || facets.extracted.drama), "dashboard burn records new gossip/drama facet clusters");
+
+  store.set("wallgarden_default_channels", "[]");
+  store.set("wallgarden_default_topics", "[]");
+  store.set("wallgarden_default_blocked_channels", "[]");
+  ctx.hydrateBootSettingsUI = () => {};
+  ctx.migrateTopicsToGraph = () => {};
+  get("loadState")();
+  assert.strictEqual(state.settings.muteShorts, true, "loadState preserves default muteShorts=true for new profiles");
+}
+
+// 7. Extension scrapeWatchPageChannel prefers canonical UC ID over @handle and preserves Comedy Central
+{
+  const contentSrc = fs.readFileSync(new URL("../extension/scripts/content.js", import.meta.url), "utf8");
+  const mPromo = contentSrc.match(/const PROMO_BADGE_CHANNEL_RE =[\s\S]*?function scrapeWatchPageChannel[\s\S]*?\n\}/);
+  assert.ok(mPromo, "found scrapeWatchPageChannel in extension/scripts/content.js");
+  const extCtx = {
+    URLSearchParams,
+    window: { location: { search: "?v=abc12345678" } },
+    channelIdFromHref: (h) => (h.startsWith("/@") ? h.slice(1) : ""),
+    queryFirstMatching: (root) => root._ownerLink,
+    document: {
+      querySelector: (sel) => {
+        if (sel === 'meta[itemprop="channelId"]') return { getAttribute: () => "UC12345678901234567890ab" };
+        if (sel === 'meta[itemprop="identifier"]') return { getAttribute: () => "abc12345678" };
+        return null;
+      },
+    },
+  };
+  vm.createContext(extCtx);
+  vm.runInContext(mPromo[0], extCtx);
+  const res = extCtx.scrapeWatchPageChannel({
+    _ownerLink: { textContent: "Comedy Central", getAttribute: () => "/@ComedyCentral" },
+  }, "watch");
+  assert.strictEqual(res.channelName, "Comedy Central", "extension preserves Comedy Central owner name");
+  assert.strictEqual(res.channelId, "UC12345678901234567890ab", "extension prefers canonical UC ID over @handle");
+  assert.strictEqual(vm.runInContext('isPromoBadgeChannelName("Drama • S1 E2")', extCtx), true, "extension still filters Drama S1 E2 promo badge");
+}
+
+// 8. isChannelBlocked trims trailing whitespace and splits collab names
 {
   const { get, state } = boot();
   const isChannelBlocked = get("isChannelBlocked");
@@ -104,6 +243,30 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.strictEqual(isChannelBlocked("", "Jack's Dining Room"), true, "trimmed whitespace matches blocked channel");
   assert.strictEqual(isChannelBlocked("", "Other Creator and Blocked Creator"), true, "collab name matches blocked channel");
   assert.strictEqual(isChannelBlocked("", "Clean Channel"), false, "unrelated channel not blocked");
+}
+
+// 9. Your Clusters requires corroborated evidence (>=2) and renders after Picked for You
+{
+  const persSrc = fs.readFileSync(new URL("../app/discoverPersonalize.js", import.meta.url), "utf8");
+  const pCtx = { window: {} };
+  pCtx.globalThis = pCtx;
+  vm.createContext(pCtx);
+  vm.runInContext(persSrc, pCtx);
+  const grouped = pCtx.WGDiscoverPersonalize.rankCategoriesForProfile([], {
+    tasteProfile: {
+      clusters: [
+        { name: "Unverified Guess", evidence: ["only one video"] },
+        { name: "Corroborated Ceramics", evidence: ["kiln firing video", "wood ash glaze video"] },
+      ],
+    },
+  });
+  assert.deepStrictEqual(Array.from(grouped.dynamicClusters, c => c.label), ["Corroborated Ceramics"],
+    "Your Clusters filters out single-evidence clusters");
+
+  const feedSrc = fs.readFileSync(new URL("../app/discoverFeed.js", import.meta.url), "utf8");
+  const idxPicked = feedSrc.indexOf('appendCategorySection(host, "Picked for You"');
+  const idxClusters = feedSrc.indexOf('appendCategorySection(host, "Your Clusters"');
+  assert.ok(idxPicked > 0 && idxClusters > idxPicked, "Discover rail renders Picked for You before Your Clusters");
 }
 
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");

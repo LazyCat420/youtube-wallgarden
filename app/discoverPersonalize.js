@@ -1,10 +1,8 @@
 /**
  * Personalization, custom categories, and Home-Discovery boost state for
  * YouTube Wallgarden's Discover view.
- *
- * Classic script (no build step, no DOM access, no top-level side effects),
- * publishing `window.WGDiscoverPersonalize` so `node:vm` tests can boot it
- * bare alongside `app/taxonomy.js` and `app/discoverFeed.js`.
+ * Publishes `WGDiscoverPersonalize` onto `window` and `globalThis` so both
+ * browser classic scripts and `node:vm` tests can consume it.
  */
 {
     "use strict";
@@ -373,12 +371,13 @@
         for (var i = 0; i < clusters.length && out.length < 6; i += 1) {
             var cl = clusters[i];
             if (!cl || typeof cl.name !== "string" || !cl.name.trim()) continue;
+            var evidence = Array.isArray(cl.evidence) ? cl.evidence : [];
+            if (evidence.length < 2 && cl.corroborated !== true) continue;
             var label = cl.name.trim();
             var id = "cluster-" + slugify(label);
             if (seen[id]) continue;
             seen[id] = 1;
             var query = label.toLowerCase().replace(/[&/]+/g, " ").replace(/\s+/g, " ").trim();
-            var evidence = Array.isArray(cl.evidence) ? cl.evidence : [];
             var subs = [];
             if (query) subs.push({ id: "core", label: label, queries: [query] });
             evidence.slice(0, 3).forEach(function (ev, idx) {

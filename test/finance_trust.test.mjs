@@ -87,10 +87,10 @@ console.log("Running Finance Trust Tests...\n");
   console.log("✅ q lift: +0.10*trust, ±1 cap respected, non-finance unchanged");
 }
 
-// 3. Supply: finance channels get 5 channels x 8 uploads; others stay 3 x 6.
+// 3. Supply: finance channels get 5 channels x 8 uploads; others get 5 x 6.
 {
   const fin = ["UCf1", "UCf2", "UCf3", "UCf4", "UCf5", "UCf6"];
-  const wood = ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5"];
+  const wood = ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5", "UCw6"];
   const nameOf = id => (id.startsWith("UCf") ? "Fin " + id.slice(3) : "Wood " + id.slice(3));
   const calls = [];
   const { get, state } = boot({ fetch: async (url, opts) => {
@@ -124,7 +124,7 @@ console.log("Running Finance Trust Tests...\n");
   get("recordFeedShown")([finRow], "slate");
   assert.strictEqual(state.feedMix.shown[state.feedMix.shown.length - 1].form, "liked-channel-finance",
     "ledger separates the finance arm");
-  console.log("✅ supply: finance 5x8, non-finance 3x6, _form tag reaches the ledger");
+  console.log("✅ supply: finance 5x8, non-finance 5x6, _form tag reaches the ledger");
 }
 
 // 4. A channel shown >= 3 times in the last 7 days is skipped; older rows and
@@ -160,7 +160,7 @@ console.log("Running Finance Trust Tests...\n");
   console.log("✅ 7-day shown cap: >=3 skips the channel, stale rows ignored");
 }
 
-// 5. Non-finance path unchanged: no finance likes -> 3 channels x 6 uploads.
+// 5. Non-finance path: no finance likes -> 5 channels x 6 uploads (6 eligible exercises cap).
 {
   const calls = [];
   const { get, state } = boot({ fetch: async (url, opts) => {
@@ -174,7 +174,7 @@ console.log("Running Finance Trust Tests...\n");
   } });
   state.ratingStates = {};
   state.minedVideos = {};
-  ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5"].forEach((cid, i) => {
+  ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5", "UCw6"].forEach((cid, i) => {
     state.ratingStates["l" + i] = like(cid, "Wood " + cid.slice(3));
     state.minedVideos["l" + i] = { t: now, topics: ["woodworking hand tools"] };
   });
@@ -184,7 +184,7 @@ console.log("Running Finance Trust Tests...\n");
   collect.forEach(c => assert.strictEqual(c.body.limit, 6, "still 6 uploads"));
   assert.strictEqual(added.length, 5);
   added.forEach(v => assert.strictEqual(v._form, "liked-channel", "non-finance form unchanged"));
-  console.log("✅ non-finance path: 3x6, form unchanged");
+  console.log("✅ non-finance path: 5x6, form unchanged");
 }
 
 console.log("\nAll Finance Trust tests passed!\n");

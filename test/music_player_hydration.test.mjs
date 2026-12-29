@@ -3,6 +3,7 @@ import { boot } from "./_boot.mjs";
 
 console.log("Running Music Player Hydration Tests...\n");
 
+// 1. Exclusive artistStats + exclusive graph link + track ordering with missing avg_completion
 {
   const { get, state, ctx } = boot();
   const hydrateMusicPlayerSeeds = get("hydrateMusicPlayerSeeds");
@@ -16,8 +17,8 @@ console.log("Running Music Player Hydration Tests...\n");
         ok: true,
         json: async () => ({
           artists: [
-            { artist: "Boards of Canada", track_count: 14, tasteScore: 0.92, youtubeLikes: 5 },
-            { artist: "Aphex Twin", track_count: 9, tasteScore: 0.85, youtubeLikes: 3 },
+            { artist: "StatsOnlyArtist", track_count: 14, tasteScore: 0.92, youtubeLikes: 5 },
+            { artist: "Boards of Canada", track_count: 9, tasteScore: 0.85, youtubeLikes: 3 },
           ],
         }),
       };
@@ -26,11 +27,8 @@ console.log("Running Music Player Hydration Tests...\n");
       return {
         ok: true,
         json: async () => ({
-          nodes: [
-            { id: "n1", name: "Autechre", genre: "IDM" },
-            { id: "n2", name: "Squarepusher", genre: "Electronic" },
-          ],
-          links: [{ source: "Autechre", target: "Squarepusher" }],
+          nodes: [{ id: "n1", name: "Autechre", genre: "IDM" }],
+          links: [{ source: "Autechre", target: "LinkedOnlyArtist" }],
         }),
       };
     }
@@ -46,7 +44,8 @@ console.log("Running Music Player Hydration Tests...\n");
       return {
         ok: true,
         json: async () => ([
-          { youtube_id: "ytPop001", artist: "Aphex Twin", title: "Xtal", play_count: 18, avg_completion: 0.95 },
+          { youtube_id: "ytPopLow", artist: "Aphex Twin", title: "Pulsewidth", play_count: 2 },
+          { youtube_id: "ytPopHigh", artist: "Aphex Twin", title: "Xtal", play_count: 20 },
         ]),
       };
     }
@@ -62,13 +61,43 @@ console.log("Running Music Player Hydration Tests...\n");
   const seeds = state.musicPlayerSeeds;
   assert.ok(seeds, "musicPlayerSeeds populated");
   const artistNames = (seeds.artists || []).map(a => String(a).toLowerCase());
-  assert.ok(artistNames.includes("boards of canada"), "parsed artists/stats wrapper object");
-  assert.ok(artistNames.includes("aphex twin"), "parsed second artists/stats entry");
-  assert.ok(artistNames.includes("autechre"), "parsed graph/discovered nodes");
-  assert.ok(artistNames.includes("squarepusher"), "parsed graph/discovered linked artist");
+  assert.ok(artistNames.includes("statsonlyartist"), "exclusive artists/stats entry hydrated");
+  assert.ok(artistNames.includes("linkedonlyartist"), "exclusive graph link target hydrated");
+  assert.ok(artistNames.includes("autechre"), "graph node hydrated");
   const trackIds = (seeds.tracks || []).map(t => t.videoId);
-  assert.ok(trackIds.includes("ytFav001"), "parsed favorites youtube_id into videoId");
-  assert.ok(trackIds.includes("ytPop001"), "parsed popular track youtube_id into videoId");
+  assert.strictEqual(trackIds[0], "ytPopHigh", "omitted avg_completion still sorts higher play_count first");
+  assert.ok(trackIds.includes("ytFav001"), "favorite youtube_id preserved");
+}
+
+// 2. Blocked-only authoritative music response clears stale positive seeds
+{
+  const { get, state, ctx } = boot();
+  state.musicPlayerSeeds = {
+    artists: ["Stale Artist"],
+    tracks: [{ artist: "Stale Artist", title: "Old Track", videoId: "old1" }],
+    blockedArtists: [],
+    updatedAt: 1,
+  };
+  const origFetch = ctx.fetch;
+  ctx.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/music-api/artists/stats")) {
+      return {
+        ok: true,
+        json: async () => ({
+          artists: [{ artist: "Stale Artist", is_blocked: true }],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ([]) };
+  };
+
+  await get("hydrateMusicPlayerSeeds")(true);
+  ctx.fetch = origFetch;
+
+  assert.deepStrictEqual(Array.from(state.musicPlayerSeeds.artists), [], "blocked-only response clears stale positive artists");
+  assert.deepStrictEqual(Array.from(state.musicPlayerSeeds.tracks), [], "blocked-only response clears stale positive tracks");
+  assert.ok(state.musicPlayerSeeds.blockedArtists.includes("stale artist"), "blocked-only response records blocked artist");
 }
 
 console.log("All Music Player Hydration Tests passed!");

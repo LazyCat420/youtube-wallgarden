@@ -200,9 +200,9 @@ def _build_rating_graph(ratings: dict, mined: dict, signals: dict, rejected_face
         else:
             for t in topics:
                 topic_dislikes[t] += 1.0
-    # Dampen 1-video unengaged spikes (0.6x vs 2.0x for corroborated multi-like or engaged topics).
+    # Single unengaged likes get 0.6x; >=2 likes or >=1 like plus play/open get 2.0x.
     seed_weights = {
-        t: tw * (0.6 if topic_like_count[t] <= 1 and sum(_signal_counts(signals.get(t) or {})[1:]) == 0 else 2.0)
+        t: tw * (2.0 if (topic_like_count[t] >= 2 or (topic_like_count[t] >= 1 and sum(_signal_counts(signals.get(t) or {})[1:]) >= 1)) else 0.6)
         for t, tw in topic_likes.items()
     }
     _add_channel_cooccurrence_edges(adj, ch_counts, ch_weights)
@@ -505,7 +505,7 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
     signals = _merged_topic_signals(doc)
 
     adj, seed_weights, topic_likes, topic_dislikes, topic_like_count = _build_rating_graph(ratings, mined, signals, rejected_facets, now)
-    all_topics = {normalize_phrase(t) for t in (set(seed_weights) | set(signals) | set(adj)) if t and len(normalize_phrase(t).split()) <= 4 and not is_rejected_by_facets(t, rejected_facets) and not is_broad_or_noisy_topic(t)}
+    all_topics = {normalize_phrase(t) for t in (set(seed_weights) | set(signals) | set(adj)) if t and not is_rejected_by_facets(t, rejected_facets) and not is_broad_or_noisy_topic(t)}
     all_topics.discard("")
     _add_token_overlap_edges(adj, all_topics)
     ppr = _run_ppr(all_topics, adj, seed_weights)
@@ -524,10 +524,12 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
         ts_draw = mean_post if deterministic else rng.betavariate(alpha_post, beta_post)
         ppr_score = ppr.get(topic, 0.0)
         combined = 0.55 * ts_draw + 0.45 * min(1.0, ppr_score * 15.0)
-        corroborated = topic_like_count.get(topic, 0) >= 2 or play >= 1 or (likes >= 0.5 and open_c >= 1)
+        like_cnt = int(topic_like_count.get(topic, 0))
+        corroborated = like_cnt >= 2 or play >= 2 or (like_cnt >= 1 and (play >= 1 or open_c >= 1))
         item = {
             "topic": topic, "score": round(combined, 4), "ppr": round(ppr_score, 5),
             "posteriorMean": round(mean_post, 4), "likes": round(likes, 3),
+            "likeCount": like_cnt, "corroborated": bool(corroborated),
             "plays": int(play), "impressions": int(imp),
             "role": "core" if corroborated else ("explore" if imp == 0 and likes < 0.5 else "adjacent"),
         }

@@ -1,7 +1,7 @@
 /**
- * Unified clickbait, AI-slop, mining-hygiene, quality audit, and usefulness
- * scoring for YouTube Wallgarden (shared by Home Smart Feed and Discover Feed).
- * Classic script (zero DOM access at load), publishing `WGQuality`.
+ * Unified clickbait, AI-slop, mining-hygiene, quality audit, corroboration,
+ * facet association, and usefulness scoring for YouTube Wallgarden.
+ * Publishes `WGQuality` onto `window` and `globalThis`.
  */
 {
     "use strict";
@@ -19,6 +19,33 @@
         "VHS", "DVD", "NES", "SNES", "PS1", "PS2", "GTA", "TF2", "CS2", "UFC",
         "NBA", "NFL", "MLB", "NHL", "NORD", "NPR"
     ]);
+
+    const FACET_ASSOCIATION_GRAPH = {
+        "vegan": ["vegan", "plant-based", "plant based", "meatless", "seitan", "tofu", "tempeh", "veganism", "dairy-free"],
+        "plant-based": ["plant-based", "plant based", "vegan", "meatless", "seitan", "tofu", "tempeh"],
+        "vegetarian": ["vegetarian", "meatless", "ovo-lacto", "plant-based"],
+        "meatless": ["meatless", "vegan", "plant-based", "plant based", "seitan"],
+        "keto": ["keto", "ketogenic", "carnivore diet", "low carb keto"],
+        "asmr": ["asmr", "whispering", "tingles", "mukbang asmr"],
+        "mukbang": ["mukbang", "eating show", "food challenge"],
+        "prank": ["prank", "pranks", "social experiment prank"],
+        "reaction": ["reaction", "reacts to", "first time reacting"],
+        "reacts": ["reacts", "reaction", "reacts to"],
+        "unboxing": ["unboxing", "haul", "mystery box"],
+        "crypto": ["crypto", "cryptocurrency", "bitcoin", "altcoin", "web3", "memecoin", "nft"],
+        "nft": ["nft", "nfts", "web3", "crypto art", "metaverse"],
+        "forex": ["forex", "day trading", "binary options", "scalping signals"],
+        "astrology": ["astrology", "horoscope", "zodiac sign", "natal chart", "tarot"],
+        "tarot": ["tarot", "tarot reading", "astrology", "horoscope", "manifestation"],
+        "manifestation": ["manifestation", "law of attraction", "subliminal", "chakra"],
+        "chakra": ["chakra", "chakras", "reiki", "crystal healing", "aura cleansing"],
+        "roblox": ["roblox", "brookhaven", "robux", "blox fruits"],
+        "fortnite": ["fortnite", "vbucks", "battle royale montage"],
+        "kpop": ["kpop", "k-pop", "bts", "blackpink"],
+        "creepypasta": ["creepypasta", "backrooms", "scp foundation"],
+        "gossip": ["gossip", "celebrity gossip", "shade room"],
+        "drama": ["drama", "youtube drama", "streamer drama"]
+    };
 
     const URGENCY_GRIFT_RE = /\b(learn \d+% of|build\s*&\s*sell|full course \d+ hours?|right now!|everything you need to know|just killed|is dead|changed (?:everything )?forever|viral (?:ai )?(?:tool|shorts?|tutorials?)|nobody talks about|nobody tells you|stop (?:doing|using|eating)|before it'?s too late|turned down \$\d+|they hid|ultimate beginner'?s guide|for dummies|step by step roadmap|emergency episode|doctors are shocked|will be replaced|financial freedom|make \$\d+)\b/i;
     const CURIOSITY_OUTRAGE_RE = /\b(you won'?t believe|gone wrong|shocking|insane|the (?:ugly |dark |hidden )?truth (?:about|behind)|i finally tried|i tested (?:the )?(?:viral|\d+)|is it that bad|tragic mistake|mind-bending|ruined my life|just keeps getting worse|finally being honest|is unhinged|what happens when you|the untold (?:story|truth) (?:of|about)|secretly solved|secretly works|terrifying (?:warning|pattern|reality)|how one line of .+ ruined)\b/i;
@@ -91,21 +118,23 @@
         const channel = String((video && video.channelName) || "");
         const desc = String((video && video.description) || "");
         const signals = [];
+        let contentSignals = 0;
         let score = 0;
 
-        if (URGENCY_GRIFT_RE.test(title)) { score += 0.45; signals.push("urgency-grift"); }
-        if (CURIOSITY_OUTRAGE_RE.test(title)) { score += 0.35; signals.push("curiosity-outrage"); }
-        if (LISTICLE_RE.test(title)) { score += 0.25; signals.push("listicle-punct"); }
-        if (countShoutyWords(title) >= 2) { score += 0.25; signals.push("shouty-caps"); }
-        if (AI_DESC_BOILERPLATE_RE.test(desc)) { score += 0.30; signals.push("ai-desc-boilerplate"); }
+        if (URGENCY_GRIFT_RE.test(title)) { score += 0.45; signals.push("urgency-grift"); contentSignals += 1; }
+        if (CURIOSITY_OUTRAGE_RE.test(title)) { score += 0.35; signals.push("curiosity-outrage"); contentSignals += 1; }
+        if (LISTICLE_RE.test(title)) { score += 0.25; signals.push("listicle-punct"); contentSignals += 1; }
+        if (countShoutyWords(title) >= 2) { score += 0.25; signals.push("shouty-caps"); contentSignals += 1; }
+        if (AI_DESC_BOILERPLATE_RE.test(desc)) { score += 0.30; signals.push("ai-desc-boilerplate"); contentSignals += 1; }
 
         const isClipFarm = !exempt && CLIP_FARM_RE.test(channel);
         if (isClipFarm) { score += 0.50; signals.push("clip-farm"); }
         const isFaceless = !exempt && FACELESS_NAME_RE.test(channel);
-        if (isFaceless && score > 0) { score += 0.20; signals.push("faceless-template"); }
+        if (isFaceless && contentSignals > 0) { score += 0.20; signals.push("faceless-template"); }
 
         const clamped = Math.min(1, Math.round(score * 100) / 100);
-        return { score: clamped, hardReject: !exempt && (isClipFarm || clamped >= 0.75), isClipFarm, isFaceless, signals };
+        const hardReject = !exempt && (isClipFarm || (contentSignals >= 2 && clamped >= 0.75));
+        return { score: clamped, hardReject, isClipFarm, isFaceless, signals };
     }
 
     function specialistViewScore(views, likedOrTrusted) {
@@ -283,6 +312,18 @@
         return { drop: false, reason: null };
     }
 
+    function passesHardQualityGates(v, opts) {
+        if (!v || typeof v !== "object") return { ok: false, reason: "invalid" };
+        const o = opts || {};
+        const exempt = Boolean(o.likedExempt || (o.trust && o.trust.trustScore >= 0.5));
+        if (exempt) return { ok: true, reason: null };
+        const cachedAudit = getCachedQualityAudit({ name: v.channelName, channelId: v.channelId });
+        if (cachedAudit && cachedAudit.verdict === "DROP") return { ok: false, reason: "ai-slop-audit" };
+        const cb = analyzeClickbait(v, { likedExempt: false, trustedExempt: false });
+        if (cb && cb.hardReject) return { ok: false, reason: "clickbait" };
+        return { ok: true, reason: null };
+    }
+
     function attributeDislikeTopicFromTitle(video, topics, tokenizeFn) {
         if (!video || !video.title || !Array.isArray(topics) || !topics.length || typeof tokenizeFn !== "function") return "";
         const titleToks = new Set(tokenizeFn(video.title));
@@ -320,9 +361,7 @@
     }
 
     function shouldRejectDiscoveryVideo(v, likedExempt, trustObj) {
-        if (likedExempt || (trustObj && trustObj.trustScore >= 0.5)) return false;
-        const cb = analyzeClickbait(v, { likedExempt: false, trustedExempt: false });
-        return Boolean(cb && cb.hardReject);
+        return !passesHardQualityGates(v, { likedExempt, trust: trustObj }).ok;
     }
 
     function computeMinedWeightAndRole(tier, primary, corroborated, likeCount, baseWeights) {
@@ -334,37 +373,246 @@
         return { weight, role };
     }
 
+    function isTopicCorroborated(ev) {
+        if (!ev) return false;
+        const likes = Number(ev.distinctLikes || 0);
+        const plays = Number(ev.plays || 0);
+        const opens = Number(ev.opens || 0);
+        return Boolean(ev.existingHand || likes >= 2 || (likes >= 1 && (plays > 0 || opens > 0)) || plays >= 2);
+    }
+
+    function countDistinctLikedVideosForTopic(ratingStates, minedVideos, phrase, opts) {
+        const o = opts || {};
+        const normFn = o.normalizeTopic || ((s) => String(s || "").trim().toLowerCase());
+        const target = normFn(phrase);
+        if (!target) return 0;
+        const clusterFn = o.topicClusterOf;
+        const targetCluster = typeof clusterFn === "function" ? clusterFn(target) : "";
+        const matchLabelFn = o.isTopicMatchLabel || (() => true);
+        const incomingId = o.incomingId || "";
+        const incomingPhrase = o.incomingPhrase ? normFn(o.incomingPhrase) : "";
+        let count = 0;
+
+        Object.entries(ratingStates || {}).forEach(([id, st]) => {
+            if (!st || st.r !== 5) return;
+            const labels = new Set();
+            if (st.v && st.v.discoveryTopic) labels.add(normFn(st.v.discoveryTopic));
+            ((st.v && st.v.matchedTopics) || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
+            (((minedVideos || {})[id] || {}).topics || []).forEach((t) => labels.add(normFn(t)));
+            if (id === incomingId && incomingPhrase) labels.add(incomingPhrase);
+            if (labels.has(target)) { count += 1; return; }
+            if (targetCluster && !targetCluster.startsWith("solo:") && typeof clusterFn === "function") {
+                for (const lbl of labels) {
+                    if (clusterFn(lbl) === targetCluster) { count += 1; return; }
+                }
+            }
+        });
+        return count;
+    }
+
+    function applyOneMinedTopicPlacement(ctx) {
+        const existing = ctx.exact || ctx.nearDup || null;
+        const storedPhrase = existing ? existing.phrase : ctx.phrase;
+        const normStored = ctx.normalizeTopic(storedPhrase);
+        const existingHand = Boolean(existing && existing.origin === "hand");
+        const distinctLikes = Math.max(
+            countDistinctLikedVideosForTopic(ctx.ratingStates, ctx.minedVideos, normStored, {
+                normalizeTopic: ctx.normalizeTopic, topicClusterOf: ctx.topicClusterOf,
+                isTopicMatchLabel: ctx.isTopicMatchLabel, incomingId: ctx.videoId, incomingPhrase: normStored
+            }),
+            ctx.phrase !== normStored ? countDistinctLikedVideosForTopic(ctx.ratingStates, ctx.minedVideos, ctx.phrase, {
+                normalizeTopic: ctx.normalizeTopic, topicClusterOf: ctx.topicClusterOf,
+                isTopicMatchLabel: ctx.isTopicMatchLabel, incomingId: ctx.videoId, incomingPhrase: ctx.phrase
+            }) : 0
+        );
+        const plays = Math.max(ctx.signalTotal(normStored, "play"), ctx.signalTotal(ctx.phrase, "play"));
+        const opens = Math.max(ctx.signalTotal(normStored, "open"), ctx.signalTotal(ctx.phrase, "open"));
+        const corroborated = isTopicCorroborated({ existingHand, distinctLikes, plays, opens });
+        let primary = ctx.rawPrimary || corroborated;
+        if (!ctx.exact && ctx.nearDup && ctx.sameSignature) primary = true;
+        const placed = computeMinedWeightAndRole(ctx.tier, primary, corroborated, ctx.likeCount, ctx.baseWeights);
+
+        let added = 0;
+        if (!existing) {
+            ctx.topics.push({
+                phrase: ctx.phrase, weight: placed.weight, addedAt: Date.now(), src: ctx.src, origin: "like-mined",
+                ...(ctx.intakeEarned && ctx.isTooBroad ? { earnedAt: Date.now() } : {}),
+                ...(corroborated ? {} : { uncorroborated: true }),
+                role: placed.role, bornRole: placed.role
+            });
+            added = 1;
+        } else if (existing.weight > 0) {
+            if (corroborated) {
+                if (existing.weight < placed.weight) existing.weight = placed.weight;
+                if (!ctx.earnedOrigins.includes(existing.origin)) existing.origin = "like-mined";
+                delete existing.uncorroborated;
+                if (placed.role === "core") {
+                    existing.role = "core";
+                    if (!existing.bornRole) existing.bornRole = "core";
+                    existing.graduatedAt = existing.graduatedAt || Date.now();
+                    ctx.clearRetirement(existing);
+                }
+            } else {
+                if (!ctx.earnedOrigins.includes(existing.origin)) existing.origin = "like-mined";
+                existing.uncorroborated = true;
+                if (!existingHand) {
+                    existing.weight = Math.min(Math.max(existing.weight, placed.weight), 7);
+                    existing.role = "adjacent";
+                    if (!existing.bornRole) existing.bornRole = "adjacent";
+                }
+            }
+        }
+        return { storedPhrase, corroborated, primary, weight: placed.weight, role: placed.role, added, mergedNearDup: Boolean(!ctx.exact && ctx.nearDup) };
+    }
+
+    function reconcileTopicCorroborationRecord(topicObj, ctx) {
+        if (!topicObj || topicObj.origin === "hand") return false;
+        const k = ctx.normalizeTopic(topicObj.phrase);
+        const distinctLikes = countDistinctLikedVideosForTopic(ctx.ratingStates, ctx.minedVideos, k, ctx);
+        const plays = ctx.signalTotal(k, "play");
+        const opens = ctx.signalTotal(k, "open");
+        const corroborated = isTopicCorroborated({ existingHand: false, distinctLikes, plays, opens });
+        if (corroborated) {
+            if (!topicObj.uncorroborated) return false;
+            delete topicObj.uncorroborated;
+            const minCoreW = (ctx.baseWeights && ctx.baseWeights.A) || 10;
+            if (topicObj.weight > 0 && topicObj.weight < minCoreW) topicObj.weight = minCoreW;
+            topicObj.role = "core";
+            topicObj.graduatedAt = topicObj.graduatedAt || Date.now();
+            return true;
+        }
+        if (topicObj.origin === "like-mined" && distinctLikes <= 1 && !topicObj.uncorroborated) {
+            topicObj.uncorroborated = true;
+            topicObj.role = "adjacent";
+            if (topicObj.bornRole === "core") topicObj.bornRole = "adjacent";
+            if (topicObj.weight > 7) topicObj.weight = 7;
+            return true;
+        }
+        return false;
+    }
+
+    function computeTopicOriginMix(topics, normalizeFn, totalsFn, isGeneratedFn, openFn) {
+        const list = Array.isArray(topics) ? topics : [];
+        const minedAll = list.filter((t) => t && t.origin === "like-mined");
+        const singletons = minedAll.filter((t) => t.uncorroborated).length;
+        const byOrigin = {
+            likeMined: { shown: 0, played: 0, opens: 0 },
+            generated: { shown: 0, played: 0, opens: 0 },
+            earned: { shown: 0, played: 0, opens: 0 }
+        };
+        list.forEach((t) => {
+            if (!t) return;
+            const k = normalizeFn(t.phrase);
+            const { imp, plays } = totalsFn(k);
+            const bucket = t.origin === "like-mined"
+                ? byOrigin.likeMined
+                : (isGeneratedFn(t) ? byOrigin.generated : byOrigin.earned);
+            bucket.shown += imp;
+            bucket.played += plays;
+            bucket.opens += openFn(k);
+        });
+        return {
+            byOrigin,
+            singletonShare: minedAll.length ? Math.round(100 * singletons / minedAll.length) : 0
+        };
+    }
+
+    function resolveVideoTrust(trustMod, video) {
+        if (!trustMod) return null;
+        if (typeof trustMod.getVideoTrust === "function") return trustMod.getVideoTrust(video);
+        if (typeof trustMod.getChannelTrust === "function") return trustMod.getChannelTrust(video.channelId, video.channelName);
+        return null;
+    }
+
     function filterAndRankDiscoverVideos(videos, opts) {
         const o = opts || {};
         const eraMatches = o.eraMatches;
-        const isBlocked = o.isBlocked;
-        const appState = o.appState || {};
+        const qctx = o.qualityContext || o.appState || {};
+        const isBlocked = o.isBlocked || qctx.isChannelBlocked;
+        const videoRatings = qctx.videoRatings || {};
+        const watchedHistory = qctx.watchedHistory || {};
+        const likedChannels = qctx.likedChannels instanceof Set ? qctx.likedChannels : null;
+        const muteShorts = typeof qctx.muteShorts === "boolean"
+            ? qctx.muteShorts
+            : Boolean(qctx.settings && qctx.settings.muteShorts);
+        const isShortFn = typeof qctx.isShortVideo === "function"
+            ? qctx.isShortVideo
+            : ((v) => (Number(v.duration) > 0 && Number(v.duration) < 60) || /#shorts\b/i.test(String(v.title || "")));
         const trustMod = o.trustMod;
-        const muteShorts = !(appState.settings && appState.settings.muteShorts === false);
+
         const filtered = (videos || []).filter((video) => {
             if (!video || (eraMatches && !eraMatches(video))) return false;
             if (isBlocked) {
                 try { if (isBlocked(video.channelId || "", video.channelName || "")) return false; } catch (_e) { /* ignore */ }
             }
-            if (appState.videoRatings && appState.videoRatings[video.id] < 0) return false;
-            if (appState.watchedHistory && appState.watchedHistory[video.id]) return false;
-            if (muteShorts && Number(video.duration) > 0 && Number(video.duration) < 90) return false;
-            const trust = trustMod && typeof trustMod.getChannelTrust === "function"
-                ? trustMod.getChannelTrust(video.channelId, video.channelName) : null;
-            const cb = analyzeClickbait(video, { trustedExempt: !!(trust && trust.trustScore >= 0.5) });
-            return !(cb && cb.hardReject);
+            if (videoRatings[video.id] < 0) return false;
+            if (watchedHistory[video.id]) return false;
+            if (muteShorts && isShortFn(video)) return false;
+            const trust = resolveVideoTrust(trustMod, video);
+            const likedExempt = Boolean(likedChannels && likedChannels.has(String(video.channelName || "").toLowerCase()));
+            return passesHardQualityGates(video, { likedExempt, trust }).ok;
         });
+
         return filtered.sort((a, b) => {
             const scoreOf = (v) => {
-                const trust = trustMod && typeof trustMod.getChannelTrust === "function"
-                    ? trustMod.getChannelTrust(v.channelId, v.channelName) : null;
-                const trustedExempt = !!(trust && trust.trustScore >= 0.5);
-                const cb = analyzeClickbait(v, { trustedExempt });
-                const u = scoreUsefulness(v, { trust, trustedExempt });
+                const trust = resolveVideoTrust(trustMod, v);
+                const likedExempt = Boolean(likedChannels && likedChannels.has(String(v.channelName || "").toLowerCase()));
+                const trustedExempt = Boolean(trust && trust.trustScore >= 0.5);
+                const cb = analyzeClickbait(v, { likedExempt, trustedExempt });
+                const u = scoreUsefulness(v, { trust, likedExempt, trustedExempt });
                 return u.bonus * 2 + (trust ? trust.trustScore : 0) - cb.score * 2;
             };
             return scoreOf(b) - scoreOf(a);
         });
+    }
+
+    function buildResetTopicRecord(k, prev, ctx) {
+        const isHand = Boolean(prev && prev.origin === "hand");
+        const distinctLikes = countDistinctLikedVideosForTopic(ctx.ratingStates, ctx.minedVideos, k, ctx);
+        const corroborated = isTopicCorroborated({ existingHand: isHand, distinctLikes, plays: ctx.plays, opens: ctx.opens });
+        let weight = (prev && typeof prev.weight === "number")
+            ? prev.weight : Math.max(2, Math.min(16, Math.round(2 + 4 * ctx.likes)));
+        let role = (corroborated && !ctx.retired && (ctx.likes > 0 || (prev && prev.origin === "like-mined")))
+            ? "core"
+            : ((prev && ctx.topicRoles.includes(prev.role)) ? prev.role : (corroborated ? "core" : "adjacent"));
+        let bornRole = (prev && prev.bornRole) ? prev.bornRole : role;
+        if (ctx.likes > 0 && !ctx.retired && corroborated) weight = Math.max(weight, ctx.baseWeights.A);
+        if (ctx.playProven && corroborated) weight = Math.max(weight, 8);
+        if (isHand) weight = Math.max(weight, prev.weight || 5);
+        if (ctx.retired) { role = "adjacent"; bornRole = "adjacent"; weight = 6; }
+        const rec = {
+            phrase: prev ? prev.phrase : k,
+            weight,
+            addedAt: (prev && prev.addedAt) || ctx.now,
+            origin: isHand ? "hand" : (ctx.likes > 0 || (prev && prev.origin === "like-mined")) ? "like-mined" : "engaged",
+            role,
+            bornRole
+        };
+        if (rec.origin === "like-mined" && !corroborated && !ctx.retired) {
+            rec.uncorroborated = true;
+            rec.role = "adjacent";
+            rec.bornRole = "adjacent";
+            rec.weight = Math.min(rec.weight, 7);
+        }
+        return rec;
+    }
+
+    function filterPoolSuggestions(pool, ctx) {
+        return (pool || []).filter((v) => {
+            if (!v || !v.crawledAt || v.crawledAt <= ctx.threeDaysAgo) return false;
+            const vt = ctx.normalizeTopic(v._topic || v.discoveryTopic || "");
+            if (vt && ctx.isIgnoredTopic(vt, ctx.poolLikeCounts)) return false;
+            const likedExempt = ctx.poolLikedChans.has(String(v.channelName || "").toLowerCase());
+            if (ctx.floorReason(v, { gossipMusicTopic: ctx.isMusicTopic(vt), likedChannelSupply: false }, likedExempt)) return false;
+            const trust = resolveVideoTrust(ctx.trustMod, v);
+            return passesHardQualityGates(v, { likedExempt, trust }).ok;
+        });
+    }
+
+    function reconcileAllTopicsCorroboration(topics, ctx) {
+        let changed = false;
+        (topics || []).forEach((t) => { if (reconcileTopicCorroborationRecord(t, ctx)) changed = true; });
+        return changed;
     }
 
     function enqueueMinedTopic(queue, usedTopics, storedPhrase, corroborated) {
@@ -384,6 +632,7 @@
     }
 
     const api = {
+        FACET_ASSOCIATION_GRAPH,
         stripInvisibleTitle,
         hasUsableTitle,
         isStandaloneMusicLike,
@@ -396,10 +645,19 @@
         getCachedQualityAudit,
         scheduleQualityChannelAudit,
         evaluateChannelQualityGate,
+        passesHardQualityGates,
         attributeDislikeTopicFromTitle,
         computeVideoQualityAdjustments,
         shouldRejectDiscoveryVideo,
         computeMinedWeightAndRole,
+        isTopicCorroborated,
+        countDistinctLikedVideosForTopic,
+        applyOneMinedTopicPlacement,
+        reconcileTopicCorroborationRecord,
+        reconcileAllTopicsCorroboration,
+        buildResetTopicRecord,
+        filterPoolSuggestions,
+        computeTopicOriginMix,
         filterAndRankDiscoverVideos,
         enqueueMinedTopic
     };

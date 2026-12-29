@@ -80,10 +80,11 @@ const setupLike = (b, id, title) => {
 {
   const b = boot();
   const old = now - 400 * DAY;
-  b.state.ratingStates = { v1: { r: 5, t: old, v: { id: "v1", title: "x" } }, v2: { r: 5, t: now, v: { id: "v2", title: "y" } } };
+  b.state.ratingStates = { v1: { r: 5, t: old, v: { id: "v1", title: "x" } }, v2: { r: 5, t: now, v: { id: "v2", title: "y" } }, v3: { r: 5, t: now, v: { id: "v3", title: "z" } } };
   b.state.minedVideos = {
     v1: { t: old, topics: ["peat bog survival"], tiers: { "peat bog survival": "A" } },
     v2: { t: now, topics: ["raku firing"], tiers: { "raku firing": "A" } },
+    v3: { t: now, topics: ["raku firing"], tiers: { "raku firing": "A" } },
   };
   b.state.topics = [
     { phrase: "peat bog survival", weight: 12, addedAt: old, origin: "like-mined", role: "core" },

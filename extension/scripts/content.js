@@ -1796,7 +1796,7 @@ function scrapeWatchMusicCredits(watchRoot = document) {
     return (credits.song || credits.artist || credits.album) ? credits : null;
 }
 
-const PROMO_BADGE_CHANNEL_RE = /[•·]|\bS\d+\s*E\d+\b|^(?:HBO Max|STARZ|Showtime|Paramount\+|Fox Nation|Peacock|Drama|Comedy|Documentary)\b/i;
+const PROMO_BADGE_CHANNEL_RE = /\bS\d+\s*E\d+\b|^(?:HBO Max|STARZ|Showtime|Paramount\+|Fox Nation|Peacock|Prime Video|Apple TV\+|Crunchyroll|AMC\+|MGM\+|Discovery\+|Max)(?:\s*[•·|—-]|\s*$)|^(?:Drama|Comedy|Documentary|Action|Thriller|Horror|Sci-Fi|Animation)\s*[•·]\s*(?:S\d+|19\d\d|20\d\d|\d+\s*(?:min|hr|h|m)\b)/i;
 const isPromoBadgeChannelName = (name) => { const c = String(name || '').trim(); return !c || PROMO_BADGE_CHANNEL_RE.test(c); };
 function scrapeWatchPageChannel(watchRoot, surface) {
     if (surface === 'ytm') {
@@ -1809,9 +1809,10 @@ function scrapeWatchPageChannel(watchRoot, surface) {
     const channelEl = queryFirstMatching(watchRoot, selectors);
     let channelName = (channelEl && !isPromoBadgeChannelName(channelEl.textContent)) ? channelEl.textContent.trim() : '';
     let channelId = channelName ? channelIdFromHref(channelEl.getAttribute('href')) : '';
-    if (!channelId && typeof document !== 'undefined' && document.querySelector) {
-        const meta = document.querySelector('meta[itemprop="channelId"]')?.getAttribute?.('content')?.trim() || '';
-        if (/^UC[A-Za-z0-9_-]{20,}$/.test(meta)) channelId = meta;
+    if (!/^UC[A-Za-z0-9_-]{20,}$/.test(channelId) && typeof document !== 'undefined' && document.querySelector) {
+        const meta = ((watchRoot && watchRoot.querySelector && watchRoot.querySelector('meta[itemprop="channelId"]')) || document.querySelector('meta[itemprop="channelId"]'))?.getAttribute?.('content')?.trim() || '';
+        const metaVid = document.querySelector('meta[itemprop="identifier"]')?.getAttribute?.('content')?.trim() || '', urlVid = (typeof window !== 'undefined' && window.location?.search) ? (new URLSearchParams(window.location.search).get('v') || '') : '';
+        if ((!metaVid || !urlVid || metaVid === urlVid) && /^UC[A-Za-z0-9_-]{20,}$/.test(meta)) channelId = meta;
     }
     return { channelName, channelId };
 }

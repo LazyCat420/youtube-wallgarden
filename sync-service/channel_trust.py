@@ -1,72 +1,84 @@
 """Channel Web-of-Trust graph and high-signal supply discovery for Wallgarden.
 
-Builds a per-subject trusted-channel graph from real human endorsement signals:
-1. Seed trusted channels (user's liked & subscribed channels, excluding promo badges).
-2. YouTube channel join-year longevity (/about -> "Joined ... YYYY").
-3. YouTube RSS description cross-channel mentions (@handle, channel/UC...) +
-   Featured Channels from channel ytInitialData.
-4. Hacker News Algolia YouTube stories (points > 30) for tech/science/graphics/AI.
-5. Passive/circuit-broken Reddit YouTube link extractor (no burst crawling).
+Connected graph sources:
+1. Seed trusted channels from the user's liked videos and subscribed channels.
+2. YouTube channel join-year longevity (/about -> "Joined ... YYYY"), Featured
+   Channels, and RSS video description cross-channel mentions (UC... and
+   @handle links resolved to canonical UC IDs within a bounded budget).
+3. Cached Hacker News Algolia YouTube stories (points > 30) for tech/science
+   topics, with real channel metadata resolved via YouTube oEmbed before
+   admission.
 
-Cached in MongoDB (`wallgarden.trusted_channels`, 7-day TTL) so browser tabs
-get sub-10ms trust lookups without CORS or startup latency.
+Also provides a standalone passive Reddit YouTube link extractor helper
+(`extract_reddit_youtube_channels`) with no outbound Reddit crawling.
+Cached in MongoDB (`wallgarden.trusted_channels`, 7-day TTL) via the
+collection injected from `main.py`.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
-DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
+from brain_graph import _video_meta, _video_topic_labels, normalize_phrase
+
 COLLECTION = "trusted_channels"
 TRUST_TTL_MS = 7 * 86_400_000
 HTTP_TIMEOUT_S = 6
 MAX_SEED_CRAWL = 8
+MAX_HANDLE_RESOLVES = 6
 MAX_HN_QUERIES = 4
-REDDIT_CIRCUIT_BREAKER_MS = 30 * 60_000
+HN_CACHE_TTL_MS = 30 * 60_000
+HN_CACHE_MAX = 100
+OEMBED_CACHE_TTL_MS = 24 * 3600_000
+OEMBED_CACHE_MAX = 500
+MIN_REFRESH_GAP_MS = 5 * 60_000
 
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 _PROMO_BADGE_RE = re.compile(
-    r"[•·]|\bS\d+\s*E\d+\b|^(?:HBO Max|STARZ|Showtime|Paramount\+|Fox Nation|Peacock|Drama|Comedy|Documentary)\b",
+    r"\bS\d+\s*E\d+\b"
+    r"|^(?:HBO Max|STARZ|Showtime|Paramount\+|Fox Nation|Peacock|Prime Video|Apple TV\+|Crunchyroll|AMC\+|MGM\+|Discovery\+|Max)(?:\s*[•·|—-]|\s*$)"
+    r"|^(?:Drama|Comedy|Documentary|Action|Thriller|Horror|Sci-Fi|Animation)\s*[•·]\s*(?:S\d+|19\d\d|20\d\d|\d+\s*(?:min|hr|h|m)\b)",
     re.IGNORECASE,
 )
 _JOINED_YEAR_RE = re.compile(r"Joined\s+[A-Z][a-z]{2}\s+\d{1,2},\s*(\d{4})")
-_YOUTUBE_HANDLE_OR_ID_RE = re.compile(r"youtube\.com/(@[A-Za-z0-9_.-]{2,40}|channel/(UC[A-Za-z0-9_-]{20,}))", re.IGNORECASE)
+_YOUTUBE_HANDLE_OR_ID_RE = re.compile(
+    r"youtube\.com/(@[A-Za-z0-9_.-]{2,40}|channel/(UC[A-Za-z0-9_-]{20,}))",
+    re.IGNORECASE,
+)
 _YOUTUBE_VIDEO_ID_RE = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})")
+_CANONICAL_UC_RE = re.compile(r'"channelId":"(UC[A-Za-z0-9_-]{20,})"')
+_OG_TITLE_RE = re.compile(r'<meta\s+property="og:title"\s+content="([^"]+)"', re.IGNORECASE)
 _CLIP_FARM_RE = re.compile(r"\b(?:clips?|highlights?|shorts?|reactions?|podcast clips?)\s*$", re.IGNORECASE)
 _FACELESS_SLOP_NAME_RE = re.compile(r"\b(?:nutshell|insight|solutions|nutrition|addiction|untold|predictive)\b", re.IGNORECASE)
 _TECH_HN_HINT_RE = re.compile(
     r"\b(rust|linux|unix|gpu|vulkan|shader|graphics|rendering|webgl|llm|ai|semiconductor|chip|cpu|compiler|kernel|programming|software|database|hardware|retro computing|security|math|physics|engineering)\b",
     re.IGNORECASE,
 )
+_UNICODE_TOKEN_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
+_SYNTHETIC_CHANNEL_NAMES = frozenset({"hacker news pick"})
 
-_client = None
-_client_lock = threading.Lock()
-_reddit_backoff_until_ms = 0
+_refresh_lock = threading.Lock()
+_last_refresh_ms = 0
+_hn_cache: dict[str, tuple[int, list[dict]]] = {}
+_oembed_cache: dict[str, tuple[int, dict | None]] = {}
+_cache_lock = threading.Lock()
 
-
-def _get_collection():
-    global _client
-    with _client_lock:
-        if _client is None:
-            from pymongo import MongoClient
-
-            uri = os.environ.get("MONGO_URI")
-            if not uri:
-                raise RuntimeError("MONGO_URI is required for trusted_channels")
-            _client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-        return _client[DB_NAME][COLLECTION]
+_NET_PARSE_ERRORS = (OSError, urllib.error.URLError, TimeoutError, ValueError, ET.ParseError, json.JSONDecodeError)
 
 
 def normalize_channel_name(name: str) -> str:
-    return re.sub(r"\s+", " ", str(name or "").strip().lower())
+    return normalize_phrase(name)
 
 
 def is_promo_badge_channel(name: str) -> bool:
@@ -74,19 +86,36 @@ def is_promo_badge_channel(name: str) -> bool:
     return not clean or bool(_PROMO_BADGE_RE.search(clean))
 
 
-def is_blocked_channel(channel_id: str, channel_name: str, blocked_map: dict | None) -> bool:
-    if not isinstance(blocked_map, dict) or not blocked_map:
+def _iter_blocked_records(blocked_map: dict | list | None):
+    if isinstance(blocked_map, dict):
+        for key, rec in blocked_map.items():
+            if isinstance(rec, dict):
+                yield str(key), rec
+    elif isinstance(blocked_map, list):
+        for rec in blocked_map:
+            if isinstance(rec, dict):
+                yield str(rec.get("id") or rec.get("name") or ""), rec
+
+
+def is_blocked_channel(channel_id: str, channel_name: str, blocked_map: dict | list | None) -> bool:
+    if not blocked_map:
         return False
     cid = str(channel_id or "").strip()
     cname = normalize_channel_name(channel_name)
-    for key, rec in blocked_map.items():
-        if not isinstance(rec, dict) or rec.get("blocked") is False:
+    for key, rec in _iter_blocked_records(blocked_map):
+        if rec.get("blocked") is False or rec.get("deleted") is True:
             continue
         rid = str(rec.get("id") or "").strip()
-        rname = normalize_channel_name(rec.get("name") or key)
-        if cid and (cid == rid or cid == key):
+        if not rid and key.startswith("UC"):
+            rid = key
+        rname = normalize_channel_name(rec.get("name") or ("" if key.startswith("UC") else key))
+        if cid and rid:
+            if cid == rid:
+                return True
+            continue
+        if cid and cid == key:
             return True
-        if cname and rname and (cname == rname or cname.startswith(rname + " and ")):
+        if cname and rname and cname == rname:
             return True
     return False
 
@@ -153,7 +182,7 @@ def parse_rss_videos(rss_xml: str, channel_id: str, channel_name: str, limit: in
     }
     feed_title = (root.findtext("atom:title", default="", namespaces=ns) or channel_name or "").strip()
     out: list[dict] = []
-    for entry in root.findall("atom:entry", ns)[:limit]:
+    for entry in root.findall("atom:entry", ns):
         vid = (entry.findtext("yt:videoId", default="", namespaces=ns) or "").strip()
         title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
         pub_str = (entry.findtext("atom:published", default="", namespaces=ns) or "").strip()
@@ -174,6 +203,8 @@ def parse_rss_videos(rss_xml: str, channel_id: str, channel_name: str, limit: in
             "published": pub_ms,
             "description": desc[:240],
         })
+        if len(out) >= limit:
+            break
     return out
 
 
@@ -187,8 +218,8 @@ def extract_hn_youtube_videos(hits: list[dict], min_points: int = 30) -> list[di
         points = int(hit.get("points") or 0)
         if points < min_points:
             continue
-        url = str(hit.get("url") or "")
-        m = _YOUTUBE_VIDEO_ID_RE.search(url)
+        blob = f"{hit.get('url') or ''} {hit.get('story_text') or ''}"
+        m = _YOUTUBE_VIDEO_ID_RE.search(blob)
         if not m:
             continue
         vid = m.group(1)
@@ -214,7 +245,8 @@ def extract_reddit_youtube_channels(posts: list[dict], min_score: int = 10) -> l
     for post in posts or []:
         if not isinstance(post, dict):
             continue
-        score = int(post.get("score") or min_score)
+        raw_score = post.get("score")
+        score = min_score if raw_score is None else int(raw_score)
         if score < min_score:
             continue
         blob = f"{post.get('url', '')} {post.get('content', '')}"
@@ -244,19 +276,62 @@ def longevity_bonus(joined_year: int | None, endorsed: bool) -> float:
     return 0.0
 
 
-def seed_trusted_channels(doc: dict) -> dict[str, dict]:
-    """Extract clean liked seed channels from the global Wallgarden sync doc."""
+def _merge_subscribed_seeds(
+    by_key: dict[str, dict],
+    channels: list | None,
+    blocked: dict | list | None,
+) -> None:
+    if not isinstance(channels, list):
+        return
+    for ch in channels:
+        if not isinstance(ch, dict):
+            continue
+        cid = str(ch.get("id") or ch.get("channelId") or "").strip()
+        cname = str(ch.get("name") or ch.get("channelName") or "").strip()
+        if normalize_channel_name(cname) in _SYNTHETIC_CHANNEL_NAMES:
+            continue
+        if is_promo_badge_channel(cname) or is_blocked_channel(cid, cname, blocked):
+            continue
+        key = cid or normalize_channel_name(cname)
+        if not key:
+            continue
+        entry = by_key.get(key)
+        if not entry:
+            entry = {
+                "key": key,
+                "channelId": cid,
+                "name": cname,
+                "likes": 0,
+                "topics": set(),
+                "tier": "seed",
+                "provenance": ["Subscribed channel"],
+                "joinedYear": None,
+                "verified": False,
+            }
+            by_key[key] = entry
+        else:
+            if cid and not entry["channelId"]:
+                entry["channelId"] = cid
+            if "Subscribed channel" not in entry["provenance"]:
+                entry["provenance"].append("Subscribed channel")
+
+
+def seed_trusted_channels(doc: dict, subscribed_channels: list | None = None) -> dict[str, dict]:
+    """Extract clean liked and subscribed seed channels from the Wallgarden sync doc."""
     ratings = doc.get("ratings") if isinstance(doc.get("ratings"), dict) else {}
     mined = doc.get("mined") if isinstance(doc.get("mined"), dict) else {}
-    blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), dict) else {}
+    rejected_facets = doc.get("rejectedFacets") if isinstance(doc.get("rejectedFacets"), dict) else {}
+    blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
 
     by_key: dict[str, dict] = {}
     for vid, rec in ratings.items():
         if not isinstance(rec, dict) or rec.get("r") != 5:
             continue
-        v = rec.get("v") if isinstance(rec.get("v"), dict) else {}
+        v = _video_meta(rec)
         cid = str(v.get("channelId") or "").strip()
         cname = str(v.get("channelName") or "").strip()
+        if normalize_channel_name(cname) in _SYNTHETIC_CHANNEL_NAMES:
+            continue
         if is_promo_badge_channel(cname) or is_blocked_channel(cid, cname, blocked):
             continue
         key = cid or normalize_channel_name(cname)
@@ -279,10 +354,13 @@ def seed_trusted_channels(doc: dict) -> dict[str, dict]:
         entry["likes"] += 1
         if cid and not entry["channelId"]:
             entry["channelId"] = cid
-        m_topics = (mined.get(vid) or {}).get("topics") if isinstance(mined.get(vid), dict) else []
-        for t in m_topics or []:
-            if isinstance(t, str) and t.strip():
-                entry["topics"].add(t.strip().lower())
+        labels = _video_topic_labels(rec, mined.get(vid), rejected_facets=rejected_facets)
+        for t in labels:
+            if t:
+                entry["topics"].add(t)
+
+    _merge_subscribed_seeds(by_key, doc.get("channels"), blocked)
+    _merge_subscribed_seeds(by_key, subscribed_channels, blocked)
     return by_key
 
 
@@ -316,7 +394,7 @@ def compute_channel_trust_record(entry: dict) -> dict:
         tag = f"Since {joined_year}"
         if tag not in prov:
             prov.append(tag)
-    return {
+    rec = {
         "key": entry["key"],
         "channelId": entry.get("channelId") or "",
         "name": name,
@@ -331,6 +409,12 @@ def compute_channel_trust_record(entry: dict) -> dict:
         "recentVideos": (entry.get("recentVideos") or [])[:6],
         "updatedAt": int(time.time() * 1000),
     }
+    if entry.get("refreshedAt"):
+        rec["refreshedAt"] = int(entry["refreshedAt"])
+    endorsed_by = entry.get("endorsedBy")
+    if endorsed_by:
+        rec["endorsedBy"] = sorted(set(endorsed_by))
+    return rec
 
 
 def _http_get_text(url: str, timeout: int = HTTP_TIMEOUT_S) -> str:
@@ -339,138 +423,301 @@ def _http_get_text(url: str, timeout: int = HTTP_TIMEOUT_S) -> str:
         return resp.read().decode("utf-8", errors="ignore")
 
 
-def _fetch_hn_supply_for_topic(topic: str, limit: int = 6) -> list[dict]:
-    if not _TECH_HN_HINT_RE.search(topic or ""):
-        return []
+def _resolve_handle_channel(handle: str) -> dict | None:
+    """Resolve a YouTube @handle to canonical UC channelId, display name, and longevity."""
+    clean = str(handle or "").strip()
+    if not clean.startswith("@"):
+        return None
     try:
-        q = urllib.parse.quote(f"youtube.com {topic}")
-        url = f"https://hn.algolia.com/api/v1/search?query={q}&tags=story&numericFilters=points>30&hitsPerPage={limit * 2}"
-        data = json.loads(_http_get_text(url))
-        return extract_hn_youtube_videos(data.get("hits") or [], min_points=30)[:limit]
-    except Exception:
-        return []
-
-
-def refresh_trust_graph(doc: dict, topic_hints: list[str] | None = None, col=None) -> dict:
-    """Refresh trusted channels from seeds, YouTube /about, RSS mentions, and featured tabs."""
-    target = col if col is not None else _get_collection()
-    blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), dict) else {}
-    seeds = seed_trusted_channels(doc)
-    now_ms = int(time.time() * 1000)
-
-    # Sort UC seed channels by like count desc and enrich up to MAX_SEED_CRAWL per refresh.
-    uc_seeds = sorted(
-        [e for e in seeds.values() if e["channelId"].startswith("UC")],
-        key=lambda e: (-e["likes"], e["name"]),
-    )
-    crawled = 0
-    discovered_1hop: dict[str, dict] = {}
-    for seed in uc_seeds[:MAX_SEED_CRAWL]:
-        cid = seed["channelId"]
-        try:
-            about_html = _http_get_text(f"https://www.youtube.com/channel/{cid}/about")
-            about_info = parse_channel_about_html(about_html)
-            seed["joinedYear"] = about_info["joinedYear"]
-            seed["verified"] = about_info["verified"]
-            for feat in parse_featured_channels_html(about_html, self_channel_id=cid):
-                if is_blocked_channel(feat["id"], feat["name"], blocked) or feat["id"] in seeds:
-                    continue
-                rec = discovered_1hop.setdefault(feat["id"], {
-                    "key": feat["id"],
-                    "channelId": feat["id"],
-                    "name": feat["name"],
-                    "likes": 0,
-                    "endorsements": 0,
-                    "topics": set(seed["topics"]),
-                    "tier": "endorsed_1hop",
-                    "provenance": [],
-                    "joinedYear": None,
-                    "verified": False,
-                })
-                rec["endorsements"] += 1
-                rec["provenance"].append(f"Featured by {seed['name']}")
-                rec["topics"].update(seed["topics"])
-        except Exception:
-            pass
-
-        try:
-            rss_xml = _http_get_text(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}")
-            seed["recentVideos"] = parse_rss_videos(rss_xml, cid, seed["name"], limit=6)
-            for ref in extract_description_channel_refs(rss_xml, self_channel_id=cid):
-                if ref.startswith("UC") and ref not in seeds and not is_blocked_channel(ref, "", blocked):
-                    rec = discovered_1hop.setdefault(ref, {
-                        "key": ref,
-                        "channelId": ref,
-                        "name": ref,
-                        "likes": 0,
-                        "endorsements": 0,
-                        "topics": set(seed["topics"]),
-                        "tier": "endorsed_1hop",
-                        "provenance": [],
-                        "joinedYear": None,
-                        "verified": False,
-                    })
-                    rec["endorsements"] += 1
-                    rec["provenance"].append(f"Mentioned by {seed['name']}")
-                    rec["topics"].update(seed["topics"])
-        except Exception:
-            pass
-        crawled += 1
-
-    records = [compute_channel_trust_record(e) for e in list(seeds.values()) + list(discovered_1hop.values())]
-    from pymongo import UpdateOne
-
-    ops = [
-        UpdateOne({"key": r["key"]}, {"$set": {**r, "refreshedAt": now_ms}}, upsert=True)
-        for r in records
-        if r["trustScore"] >= 0.45
-    ]
-    if ops:
-        target.bulk_write(ops, ordered=False)
-
-    hn_topics = [t for t in (topic_hints or []) if isinstance(t, str) and _TECH_HN_HINT_RE.search(t)][:MAX_HN_QUERIES]
-    hn_found = sum(len(_fetch_hn_supply_for_topic(t, limit=4)) for t in hn_topics)
+        html = _http_get_text(f"https://www.youtube.com/{clean}/about")
+    except _NET_PARSE_ERRORS:
+        return None
+    m_id = _CANONICAL_UC_RE.search(html)
+    if not m_id:
+        return None
+    cid = m_id.group(1)
+    m_title = _OG_TITLE_RE.search(html)
+    name = (m_title.group(1) if m_title else clean).strip()
+    about = parse_channel_about_html(html)
     return {
-        "seeds": len(seeds),
-        "crawled": crawled,
-        "endorsed1Hop": len(discovered_1hop),
-        "stored": len(ops),
-        "hnVideosProbed": hn_found,
+        "id": cid,
+        "name": name,
+        "joinedYear": about["joinedYear"],
+        "verified": about["verified"],
     }
 
 
-def load_cached_trust_records(doc: dict, col=None) -> list[dict]:
+def _resolve_youtube_video_channel(video_id: str) -> dict | None:
+    """Resolve real channelName (and UC channelId if present) for a YouTube video via oEmbed."""
+    now_ms = int(time.time() * 1000)
+    with _cache_lock:
+        cached = _oembed_cache.get(video_id)
+        if cached and (now_ms - cached[0]) < OEMBED_CACHE_TTL_MS:
+            return cached[1]
+    result = None
+    try:
+        params = urllib.parse.urlencode({
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "format": "json",
+        })
+        data = json.loads(_http_get_text(f"https://www.youtube.com/oembed?{params}", timeout=4))
+        author_name = str(data.get("author_name") or "").strip()
+        author_url = str(data.get("author_url") or "").strip()
+        if author_name and not is_promo_badge_channel(author_name):
+            cid_match = re.search(r"/channel/(UC[A-Za-z0-9_-]{20,})", author_url)
+            result = {
+                "channelName": author_name,
+                "channelId": cid_match.group(1) if cid_match else "",
+            }
+    except _NET_PARSE_ERRORS:
+        result = None
+    with _cache_lock:
+        if len(_oembed_cache) >= OEMBED_CACHE_MAX:
+            _oembed_cache.clear()
+        _oembed_cache[video_id] = (now_ms, result)
+    return result
+
+
+def _fetch_hn_supply_for_topic(topic: str, limit: int = 6) -> list[dict]:
+    if not _TECH_HN_HINT_RE.search(topic or ""):
+        return []
+    cache_key = normalize_channel_name(topic)
+    now_ms = int(time.time() * 1000)
+    with _cache_lock:
+        cached = _hn_cache.get(cache_key)
+        if cached and (now_ms - cached[0]) < HN_CACHE_TTL_MS:
+            return cached[1][:limit]
+    found: list[dict] = []
+    try:
+        params = urllib.parse.urlencode({
+            "query": f"youtube {topic}",
+            "tags": "story",
+            "numericFilters": "points>30",
+            "hitsPerPage": 40,
+        })
+        data = json.loads(_http_get_text(f"https://hn.algolia.com/api/v1/search?{params}"))
+        found = extract_hn_youtube_videos(data.get("hits") or [], min_points=30)
+    except _NET_PARSE_ERRORS:
+        found = []
+    with _cache_lock:
+        if len(_hn_cache) >= HN_CACHE_MAX:
+            _hn_cache.clear()
+        _hn_cache[cache_key] = (now_ms, found)
+    return found[:limit]
+
+
+def _add_1hop_endorsement(
+    discovered_1hop: dict[str, dict],
+    cid: str,
+    name: str,
+    seed: dict,
+    provenance_label: str,
+    joined_year: int | None = None,
+    verified: bool = False,
+) -> None:
+    rec = discovered_1hop.setdefault(cid, {
+        "key": cid,
+        "channelId": cid,
+        "name": name,
+        "likes": 0,
+        "endorsements": 0,
+        "topics": set(seed["topics"]),
+        "tier": "endorsed_1hop",
+        "provenance": [],
+        "endorsedBy": set(),
+        "joinedYear": joined_year,
+        "verified": verified,
+    })
+    if name and (rec["name"] == cid or not rec["name"]):
+        rec["name"] = name
+    if joined_year is not None and rec["joinedYear"] is None:
+        rec["joinedYear"] = joined_year
+    if verified:
+        rec["verified"] = True
+    rec["endorsements"] += 1
+    rec["provenance"].append(provenance_label)
+    rec["endorsedBy"].add(seed["key"])
+    rec["topics"].update(seed["topics"])
+
+
+def _crawl_seed_about(seed: dict, seeds: dict, blocked, discovered_1hop: dict) -> None:
+    cid = seed["channelId"]
+    try:
+        about_html = _http_get_text(f"https://www.youtube.com/channel/{cid}/about")
+        about_info = parse_channel_about_html(about_html)
+        seed["joinedYear"] = about_info["joinedYear"]
+        seed["verified"] = about_info["verified"]
+        for feat in parse_featured_channels_html(about_html, self_channel_id=cid):
+            if not is_blocked_channel(feat["id"], feat["name"], blocked) and feat["id"] not in seeds:
+                _add_1hop_endorsement(discovered_1hop, feat["id"], feat["name"], seed, f"Featured by {seed['name']}")
+    except _NET_PARSE_ERRORS:
+        pass
+
+
+def _crawl_seed_rss(seed: dict, seeds: dict, blocked, discovered_1hop: dict, handle_state: list[int]) -> None:
+    cid = seed["channelId"]
+    try:
+        rss_xml = _http_get_text(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}")
+        seed["recentVideos"] = parse_rss_videos(rss_xml, cid, seed["name"], limit=6)
+        for ref in extract_description_channel_refs(rss_xml, self_channel_id=cid):
+            if ref.startswith("UC"):
+                if ref not in seeds and not is_blocked_channel(ref, "", blocked):
+                    _add_1hop_endorsement(discovered_1hop, ref, ref, seed, f"Mentioned by {seed['name']}")
+                continue
+            if not ref.startswith("@") or handle_state[0] >= MAX_HANDLE_RESOLVES:
+                continue
+            handle_state[0] += 1
+            resolved = _resolve_handle_channel(ref)
+            if not resolved:
+                continue
+            rcid, rname = resolved["id"], resolved["name"]
+            if rcid != cid and rcid not in seeds and not is_promo_badge_channel(rname) and not is_blocked_channel(rcid, rname, blocked):
+                _add_1hop_endorsement(
+                    discovered_1hop, rcid, rname, seed, f"Mentioned by {seed['name']}",
+                    joined_year=resolved["joinedYear"], verified=resolved["verified"],
+                )
+    except _NET_PARSE_ERRORS:
+        pass
+
+
+def _persist_trust_records(col, eligible: list[dict], now_ms: int) -> int:
+    if col is None:
+        return 0
+    from pymongo import UpdateOne
+
+    active_keys = [r["key"] for r in eligible]
+    if not active_keys:
+        if hasattr(col, "delete_many"):
+            col.delete_many({})
+        return 0
+    ops = [UpdateOne({"key": r["key"]}, {"$set": {**r, "refreshedAt": now_ms}}, upsert=True) for r in eligible]
+    col.bulk_write(ops, ordered=False)
+    if hasattr(col, "delete_many"):
+        col.delete_many({"key": {"$nin": active_keys}})
+    return len(ops)
+
+
+def refresh_trust_graph(
+    doc: dict,
+    topic_hints: list[str] | None = None,
+    subscribed_channels: list | None = None,
+    col=None,
+    force: bool = False,
+) -> dict:
+    """Refresh trusted channels from seeds, YouTube /about, RSS mentions, and featured tabs."""
+    global _last_refresh_ms
+    now_ms = int(time.time() * 1000)
+    if not force and not _refresh_lock.acquire(blocking=False):
+        return {"skipped": True, "reason": "in_progress"}
+    if force:
+        _refresh_lock.acquire()
+    try:
+        if not force and _last_refresh_ms and (now_ms - _last_refresh_ms) < MIN_REFRESH_GAP_MS:
+            return {"skipped": True, "reason": "cooldown"}
+        blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
+        seeds = seed_trusted_channels(doc, subscribed_channels=subscribed_channels)
+        uc_seeds = sorted(
+            [e for e in seeds.values() if e["channelId"].startswith("UC")],
+            key=lambda e: (-e["likes"], e["name"]),
+        )
+        handle_state = [0]
+        discovered_1hop: dict[str, dict] = {}
+        for seed in uc_seeds[:MAX_SEED_CRAWL]:
+            _crawl_seed_about(seed, seeds, blocked, discovered_1hop)
+            _crawl_seed_rss(seed, seeds, blocked, discovered_1hop, handle_state)
+
+        records = [compute_channel_trust_record(e) for e in list(seeds.values()) + list(discovered_1hop.values())]
+        eligible = [r for r in records if r["tier"] == "seed" or r["trustScore"] >= 0.45]
+        stored = _persist_trust_records(col, eligible, now_ms)
+        hn_topics = [t for t in (topic_hints or []) if isinstance(t, str) and _TECH_HN_HINT_RE.search(t)][:MAX_HN_QUERIES]
+        hn_found = sum(len(_fetch_hn_supply_for_topic(t, limit=4)) for t in hn_topics)
+        _last_refresh_ms = now_ms
+        return {
+            "seeds": len(seeds),
+            "crawled": min(len(uc_seeds), MAX_SEED_CRAWL),
+            "endorsed1Hop": len(discovered_1hop),
+            "stored": stored,
+            "hnVideosProbed": hn_found,
+        }
+    finally:
+        _refresh_lock.release()
+
+
+def _merge_cached_seed_row(live_seed: dict, row: dict) -> dict:
+    merged_seed = dict(live_seed)
+    if merged_seed.get("joinedYear") is None:
+        merged_seed["joinedYear"] = row.get("joinedYear")
+    merged_seed["verified"] = bool(merged_seed.get("verified") or row.get("verified"))
+    if row.get("recentVideos"):
+        merged_seed["recentVideos"] = row["recentVideos"]
+    if row.get("refreshedAt"):
+        merged_seed["refreshedAt"] = row["refreshedAt"]
+    return compute_channel_trust_record(merged_seed)
+
+
+def _is_preserved_subscribed_seed(row: dict) -> bool:
+    return (
+        row.get("tier") == "seed"
+        and "Subscribed channel" in (row.get("provenance") or [])
+        and int(row.get("likes") or 0) == 0
+    )
+
+
+def load_cached_trust_records(doc: dict, col=None, subscribed_channels: list | None = None) -> list[dict]:
     """Return live cached trusted_channels merged with in-doc seed channels."""
     now_ms = int(time.time() * 1000)
     cutoff = now_ms - TRUST_TTL_MS
-    by_key: dict[str, dict] = {}
-    for seed in seed_trusted_channels(doc).values():
-        rec = compute_channel_trust_record(seed)
-        by_key[rec["key"]] = rec
-    try:
-        target = col if col is not None else _get_collection()
-        for row in target.find({"updatedAt": {"$gte": cutoff}}, {"_id": 0}):
-            key = str(row.get("key") or "")
-            if key:
-                by_key[key] = row
-    except Exception:
-        pass
+    blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
+    live_seeds = seed_trusted_channels(doc, subscribed_channels=subscribed_channels)
+    by_key: dict[str, dict] = {k: compute_channel_trust_record(seed) for k, seed in live_seeds.items()}
+
+    if col is not None:
+        try:
+            raw_rows = col.find({"updatedAt": {"$gte": cutoff}}, {"_id": 0})
+            cached_rows = [
+                r for r in raw_rows
+                if isinstance(r, dict) and r.get("key")
+                and not is_blocked_channel(str(r.get("channelId") or ""), str(r.get("name") or ""), blocked)
+            ]
+            active_seed_keys = set(live_seeds.keys())
+            for row in cached_rows:
+                key = str(row["key"])
+                if key not in live_seeds and _is_preserved_subscribed_seed(row):
+                    active_seed_keys.add(key)
+                    by_key[key] = row
+            for row in cached_rows:
+                key = str(row["key"])
+                if key in live_seeds:
+                    by_key[key] = _merge_cached_seed_row(live_seeds[key], row)
+                elif row.get("tier") != "seed":
+                    endorsed_by = row.get("endorsedBy")
+                    if not (isinstance(endorsed_by, list) and endorsed_by) or any(s in active_seed_keys for s in endorsed_by):
+                        by_key[key] = row
+        except (OSError, RuntimeError, LookupError, TypeError, ValueError):
+            pass
     return sorted(by_key.values(), key=lambda r: (-float(r.get("trustScore") or 0), r.get("name") or ""))
+
+
+def _topic_tokens(text: str) -> set[str]:
+    return set(_UNICODE_TOKEN_RE.findall(normalize_channel_name(text)))
 
 
 def query_trusted_channels(doc: dict, topic: str = "", limit: int = 12, include_hn: bool = True, col=None) -> dict:
     """Return trusted channels and cached recent/HN supply videos matching `topic`."""
     records = load_cached_trust_records(doc, col=col)
+    blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
     norm_topic = normalize_channel_name(topic)
-    tokens = {w for w in re.findall(r"[a-z0-9]{3,}", norm_topic)} if norm_topic else set()
+    tokens = _topic_tokens(norm_topic) if norm_topic else set()
 
     matched: list[dict] = []
     for rec in records:
-        if not tokens:
+        if not norm_topic:
             matched.append(rec)
             continue
-        blob = " ".join([rec.get("name") or ""] + list(rec.get("topics") or [])).lower()
-        if norm_topic in blob or any(tok in blob for tok in tokens):
+        blob_text = " ".join([rec.get("name") or ""] + list(rec.get("topics") or []))
+        norm_blob = normalize_channel_name(blob_text)
+        blob_tokens = _topic_tokens(norm_blob)
+        if (tokens and (tokens & blob_tokens)) or (not tokens and norm_topic in norm_blob):
             matched.append(rec)
 
     top_channels = matched[: max(1, min(limit, 30))]
@@ -485,53 +732,49 @@ def query_trusted_channels(doc: dict, topic: str = "", limit: int = 12, include_
             videos.append({
                 **v,
                 "trustScore": ch.get("trustScore", 0.7),
-                "trustProvenance": ch.get("provenance") or [],
+                "trustTier": ch.get("tier", "seed"),
+                "trustProvenance": ch.get("provenance", []),
             })
 
-    if include_hn and norm_topic:
+    if include_hn and norm_topic and _TECH_HN_HINT_RE.search(norm_topic):
         for hv in _fetch_hn_supply_for_topic(norm_topic, limit=4):
             if hv["id"] in seen_vids:
+                continue
+            resolved = _resolve_youtube_video_channel(hv["id"])
+            if not resolved:
+                continue
+            if is_blocked_channel(resolved["channelId"], resolved["channelName"], blocked):
                 continue
             seen_vids.add(hv["id"])
             videos.append({
                 "id": hv["id"],
                 "title": hv["title"],
-                "channelId": "",
-                "channelName": "Hacker News Pick",
-                "published": hv.get("published"),
+                "channelId": resolved["channelId"],
+                "channelName": resolved["channelName"],
+                "published": hv["published"],
                 "description": "",
                 "trustScore": 0.78,
+                "trustTier": "community_vetted",
                 "trustProvenance": [hv["provenance"]],
             })
 
     return {
-        "topic": norm_topic,
-        "channels": top_channels,
-        "videos": videos[: max(1, min(limit * 2, 24))],
-        "totalTrusted": len(records),
+        "topic": topic,
+        "channels": [{k: v for k, v in ch.items() if k != "recentVideos"} for ch in top_channels],
+        "videos": videos[:20],
     }
 
 
 def build_trust_summary(doc: dict, col=None) -> dict:
+    """Compact summary for /sync/trust/graph consumed by the dashboard."""
     records = load_cached_trust_records(doc, col=col)
-    tiers = {"seed": 0, "endorsed_1hop": 0, "community_vetted": 0, "cold_start": 0}
-    for r in records:
-        t = r.get("tier") or "seed"
-        tiers[t] = tiers.get(t, 0) + 1
+    seeds = sum(1 for r in records if r.get("tier") == "seed")
+    endorsed = sum(1 for r in records if r.get("tier") == "endorsed_1hop")
+    last_refreshed_at = max((int(r.get("refreshedAt") or 0) for r in records), default=0)
     return {
         "totalTrusted": len(records),
-        "tiers": tiers,
-        "topChannels": [
-            {
-                "key": r["key"],
-                "channelId": r.get("channelId") or "",
-                "name": r.get("name") or "",
-                "tier": r.get("tier") or "seed",
-                "trustScore": r.get("trustScore", 0),
-                "joinedYear": r.get("joinedYear"),
-                "provenance": r.get("provenance") or [],
-                "topics": (r.get("topics") or [])[:6],
-            }
-            for r in records[:40]
-        ],
+        "seeds": seeds,
+        "endorsed1Hop": endorsed,
+        "lastRefreshedAt": last_refreshed_at,
+        "topChannels": [{k: v for k, v in r.items() if k != "recentVideos"} for r in records[:40]],
     }

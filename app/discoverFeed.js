@@ -765,6 +765,7 @@
             title: item.title || "",
             channelName: item.channel || "",
             channelId: item.channel_id || "",
+            description: item.description || "",
             published: publishedMs(item.published_at),
             duration: item.duration_secs,
             viewCount: item.view_count,
@@ -1023,8 +1024,8 @@
             dynamicClusterCategories = Array.isArray(grouped.dynamicClusters) ? grouped.dynamicClusters : [];
             rankedSubsByCategory = Object.create(null);
             (grouped.pickedForYou || []).forEach(function (e) { if (e && e.category && Array.isArray(e.rankedSubIds)) rankedSubsByCategory[e.category.id] = e.rankedSubIds; });
-            appendCategorySection(host, "Your Clusters", "Built from your corroborated likes", dynamicClusterCategories);
             appendCategorySection(host, "Picked for You", "Based on your likes, topics & searches", grouped.pickedForYou);
+            appendCategorySection(host, "Your Clusters", "Built from your corroborated likes", dynamicClusterCategories);
             appendCategorySection(host, "Your Categories", "Custom categories you added", grouped.customCategories);
             appendCategorySection(
                 host,
@@ -1159,8 +1160,16 @@
 
     function takeUnseenInRange(videos, seenKeys) {
         var qm = qualityModule();
+        var getQctx = appFunction("wgGetQualityContext");
+        var qualityContext = typeof getQctx === "function" ? getQctx() : null;
         var list = (qm && typeof qm.filterAndRankDiscoverVideos === "function")
-            ? qm.filterAndRankDiscoverVideos(videos, { eraMatches: function (v) { return eraMatches(v, activeRange); }, isBlocked: appFunction("isChannelBlocked"), appState: globalScope().state, trustMod: trustModule() })
+            ? qm.filterAndRankDiscoverVideos(videos, {
+                eraMatches: function (v) { return eraMatches(v, activeRange); },
+                isBlocked: appFunction("isChannelBlocked"),
+                qualityContext: qualityContext,
+                appState: globalScope().state,
+                trustMod: trustModule()
+            })
             : (Array.isArray(videos) ? videos : []).filter(function (v) { return eraMatches(v, activeRange); });
         return list.filter(function (v) { var k = videoKey(v); if (!k || seenKeys[k]) return false; seenKeys[k] = 1; return true; });
     }
