@@ -223,6 +223,31 @@ console.log("Running Channel Trust Client Tests...\n");
     fakeNow += 60 * 60 * 1000;
     await CT.triggerBackgroundRefresh(["rust"], []);
     assert.strictEqual(refreshAttempts, 2, "successful refresh suppresses retries for 6 hours");
+
+    // Partial/budgetExhausted refresh reloads graph but retries after 5 minutes instead of 6 hours.
+    CT.resetCache();
+    let partialCount = 0;
+    const prevFetch = ctx.fetch;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/sync/trust/refresh")) {
+        partialCount += 1;
+        return { ok: true, json: async () => ({ seeds: 2, crawled: 1, partial: true, budgetExhausted: true }) };
+      }
+      if (u.includes("/sync/trust/graph")) {
+        return { ok: true, json: async () => ({ totalTrusted: 2, seeds: 2, endorsed1Hop: 0, lastRefreshedAt: fakeNow, topChannels: [] }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    };
+    try {
+      await CT.triggerBackgroundRefresh(["rust"], []);
+      assert.strictEqual(partialCount, 1, "first partial refresh attempted");
+      fakeNow += 6 * 60 * 1000;
+      await CT.triggerBackgroundRefresh(["rust"], []);
+      assert.strictEqual(partialCount, 2, "partial refresh retries after 5-minute backoff");
+    } finally {
+      ctx.fetch = prevFetch;
+    }
   } finally {
     VmDate.now = origDateNow;
   }

@@ -249,6 +249,10 @@
                 _lastRefreshFailAt = Date.now();
                 return null;
             }
+            if (data && (data.partial || data.budgetExhausted)) {
+                _lastRefreshFailAt = Date.now();
+                return loadTrustGraph(true, reqProfile);
+            }
             _lastRefreshOkAt = Date.now();
             _lastRefreshFailAt = 0;
             return loadTrustGraph(true, reqProfile);

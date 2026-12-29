@@ -356,13 +356,143 @@ def test_unliking_last_video_preserves_continuing_subscription_and_endorsement()
         },
     ])
     # Last like removed (ratings empty), but channel was subscribed.
-    summary = ct.build_trust_summary({"ratings": {}, "blocked_channels": {}}, col=col)
+    empty_doc = {"ratings": {}, "blocked_channels": {}}
+    summary = ct.build_trust_summary(empty_doc, col=col)
     by_id = {c["channelId"]: c for c in summary["topChannels"]}
     assert "UCsublike000000000000000" in by_id, "continuing subscription survives last-like removal"
     assert by_id["UCsublike000000000000000"]["likes"] == 0
+    assert by_id["UCsublike000000000000000"]["topics"] == [], "removed-like topics must not stay attached to subscription-only seed"
     assert "Liked channel" not in by_id["UCsublike000000000000000"]["provenance"]
     assert "Subscribed channel" in by_id["UCsublike000000000000000"]["provenance"]
     assert "UCendorsed00000000000000" in by_id, "1-hop endorsement from continuing subscription survives"
+    q_wood = ct.query_trusted_channels(empty_doc, topic="woodworking", include_hn=False, col=col)
+    assert q_wood["channels"] == [] and q_wood["videos"] == [], "removed-like topic must not match subscription-only seed"
+
+
+def test_partial_crawl_preserves_valid_cache_and_prunes_inactive():
+    now_ms = int(time.time() * 1000)
+    old_ts = now_ms - 3600_000
+    col = FakeCollection([
+        {
+            "key": "UCfast000000000000000000", "channelId": "UCfast000000000000000000",
+            "name": "Fast Seed", "tier": "seed", "trustScore": 0.9, "joinedYear": 2015,
+            "verified": False, "likes": 2, "recentVideos": [{"id": "oldFast"}],
+            "updatedAt": old_ts, "refreshedAt": old_ts,
+        },
+        {
+            "key": "UCslow000000000000000000", "channelId": "UCslow000000000000000000",
+            "name": "Slow Seed", "tier": "seed", "trustScore": 0.9, "joinedYear": 2011,
+            "verified": True, "likes": 1, "recentVideos": [{"id": "keepSlowVid", "title": "Still Valid"}],
+            "updatedAt": old_ts, "refreshedAt": old_ts,
+        },
+        {
+            "key": "UCendSlow000000000000000", "channelId": "UCendSlow000000000000000",
+            "name": "Endorsed By Slow", "tier": "endorsed_1hop", "trustScore": 0.78,
+            "endorsedBy": ["UCslow000000000000000000"], "updatedAt": old_ts, "refreshedAt": old_ts,
+        },
+        {
+            "key": "UCgone000000000000000000", "channelId": "UCgone000000000000000000",
+            "name": "Removed Seed", "tier": "seed", "trustScore": 0.85, "updatedAt": old_ts,
+        },
+        {
+            "key": "UCendGone000000000000000", "channelId": "UCendGone000000000000000",
+            "name": "Orphan Endorsement", "tier": "endorsed_1hop", "trustScore": 0.75,
+            "endorsedBy": ["UCgone000000000000000000"], "updatedAt": old_ts,
+        },
+    ])
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "UCfast000000000000000000", "channelName": "Fast Seed", "discoveryTopic": "rust"}},
+            "v2": {"r": 5, "v": {"channelId": "UCslow000000000000000000", "channelName": "Slow Seed", "discoveryTopic": "pottery"}},
+        },
+        "blocked_channels": {},
+    }
+    orig_http = ct._http_get_text
+    ct._last_refresh_ms = 0
+    try:
+        def partial_http(url, timeout=5):
+            if "UCslow000000000000000000" in url:
+                time.sleep(0.5)
+                return ""
+            if "UCfast000000000000000000/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2016"}}'
+            if "UCfast000000000000000000" in url:
+                return """<?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+                  <title>Fast Seed</title>
+                  <entry><yt:videoId>freshFast01</yt:videoId><title>New Video</title><published>2026-06-01T00:00:00Z</published></entry>
+                </feed>"""
+            return ""
+
+        ct._http_get_text = partial_http
+        out = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=0.18)
+        assert out["budgetExhausted"] is True and out["partial"] is True
+        assert ct._last_refresh_ms == 0, "partial crawl must not stamp server cooldown"
+        assert "UCgone000000000000000000" not in col.docs, "removed seed pruned"
+        assert "UCendGone000000000000000" not in col.docs, "orphaned endorsement pruned"
+        assert col.docs["UCslow000000000000000000"]["joinedYear"] == 2011, "unfinished seed keeps cached metadata"
+        assert col.docs["UCslow000000000000000000"]["recentVideos"][0]["id"] == "keepSlowVid", "unfinished seed keeps cached videos"
+        assert col.docs["UCslow000000000000000000"]["refreshedAt"] == old_ts, "unfinished seed keeps prior refreshedAt"
+        assert "UCendSlow000000000000000" in col.docs, "valid cached endorsement of unfinished seed preserved"
+        assert col.docs["UCfast000000000000000000"]["recentVideos"][0]["id"] == "freshFast01", "completed seed updated"
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_handle_and_hn_requests_respect_wall_clock_deadline():
+    col = FakeCollection()
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "UCseed000000000000000000", "channelName": "Seed Chan", "discoveryTopic": "rust"}},
+        },
+        "blocked_channels": {},
+    }
+    orig_http = ct._http_get_text
+    ct._hn_cache.clear()
+    try:
+        # 1. Slow handle response that ignores timeout parameter
+        def slow_handle_http(url, timeout=5):
+            if "@SlowHandle/about" in url:
+                time.sleep(0.6)
+                return ""
+            if "UCseed000000000000000000/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2015"}}'
+            if "feeds/videos.xml" in url:
+                return """<?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+                  <title>Seed Chan</title>
+                  <entry>
+                    <yt:videoId>vid00000001</yt:videoId><title>Talk</title><published>2026-06-01T00:00:00Z</published>
+                    <media:group><media:description>See https://youtube.com/@SlowHandle</media:description></media:group>
+                  </entry>
+                </feed>"""
+            return ""
+
+        ct._http_get_text = slow_handle_http
+        t0 = time.monotonic()
+        out_h = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=0.18)
+        elapsed_h = time.monotonic() - t0
+        assert elapsed_h < 0.45, f"slow handle exceeded wall-clock deadline: {elapsed_h:.2f}s"
+        assert out_h["budgetExhausted"] is True
+
+        # 2. Slow Hacker News response that ignores timeout parameter
+        def slow_hn_http(url, timeout=5):
+            if "hn.algolia.com" in url:
+                time.sleep(0.6)
+                return "{}"
+            if "UCseed000000000000000000/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2015"}}'
+            return "<feed xmlns='http://www.w3.org/2005/Atom'><title>Seed Chan</title></feed>"
+
+        ct._http_get_text = slow_hn_http
+        t1 = time.monotonic()
+        out_hn = ct.refresh_trust_graph(doc, topic_hints=["rust gpu"], col=col, force=True, budget_s=0.18)
+        elapsed_hn = time.monotonic() - t1
+        assert elapsed_hn < 0.45, f"slow HN exceeded wall-clock deadline: {elapsed_hn:.2f}s"
+        assert out_hn["budgetExhausted"] is True
+    finally:
+        ct._http_get_text = orig_http
+        ct._hn_cache.clear()
 
 
 def test_refresh_respects_wall_clock_budget():
@@ -403,5 +533,7 @@ if __name__ == "__main__":
     test_brain_graph_corroboration_and_long_topic()
     test_placeholder_channels_excluded_from_seeds_and_cache()
     test_unliking_last_video_preserves_continuing_subscription_and_endorsement()
+    test_partial_crawl_preserves_valid_cache_and_prunes_inactive()
+    test_handle_and_hn_requests_respect_wall_clock_deadline()
     test_refresh_respects_wall_clock_budget()
     print("All channel_trust and brain_graph tests passed!")
