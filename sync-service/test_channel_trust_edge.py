@@ -255,6 +255,107 @@ def test_alias_blocking_alias_endorsements_refresh_recovery_and_direct_uc_dedupe
         ct._http_get_text = orig_http
 
 
+def test_blocked_alias_survives_refresh_bidirectional_uc_lookup_pending_block_and_intl_refs():
+    now_ms = int(time.time() * 1000)
+    cid = "UC" + "1" * 22
+    alpha_uc = "UC" + "2" * 22
+    peer_uc = "UC" + "6" * 22
+    friend_uc = "UC" + "7" * 22
+
+    # 1. Blocking canonical UC keeps @handle seed excluded before and after refresh, and unblocks cleanly.
+    col_blk = FakeCollection([{
+        "key": "@maker", "handle": "@maker", "channelId": cid, "tier": "seed",
+        "name": "Maker", "updatedAt": now_ms, "refreshedAt": now_ms - 5000,
+    }])
+    doc_blk = {
+        "channels": [{"id": "@maker", "name": "Maker"}],
+        "blocked_channels": {cid: {"id": cid, "blocked": True}},
+    }
+    orig_http = ct._http_get_text
+    try:
+        ct._http_get_text = lambda *a, **k: None
+        assert ct.build_trust_summary(doc_blk, col=col_blk)["seeds"] == 0
+        res_blk = ct.refresh_trust_graph(doc_blk, col=col_blk, force=True, budget_s=1.0)
+        assert res_blk["seeds"] == 0 and res_blk["stored"] == 0
+        assert ct.build_trust_summary(doc_blk, col=col_blk)["seeds"] == 0, "blocked alias must survive refresh"
+        assert ct.build_trust_summary({"channels": doc_blk["channels"], "blocked_channels": {}}, col=col_blk)["seeds"] == 1
+
+        # 2. UC-only live seed recovers cached handle-keyed row, handle, recentVideos, and endorsed peer.
+        col_dir = FakeCollection([
+            {
+                "key": "@maker", "handle": "@maker", "channelId": cid, "tier": "seed",
+                "name": "Maker", "recentVideos": [{"id": "hv000000001", "title": "V"}],
+                "joinedYear": 2014, "updatedAt": now_ms, "refreshedAt": now_ms - 4000,
+            },
+            {
+                "key": peer_uc, "channelId": peer_uc, "tier": "endorsed_1hop", "name": "Peer",
+                "endorsedBy": ["@maker"], "updatedAt": now_ms, "refreshedAt": now_ms - 4000,
+            },
+        ])
+        uc_doc = {"channels": [{"id": cid, "name": "Maker"}]}
+        recs = ct.load_cached_trust_records(uc_doc, col=col_dir)
+        by_k = {r["key"]: r for r in recs}
+        assert by_k[cid]["recentVideos"][0]["id"] == "hv000000001"
+        assert by_k[cid]["handle"] == "@maker"
+        assert by_k[peer_uc]["endorsedBy"] == [cid]
+
+        ct._http_get_text = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("offline"))
+        col_dir_ref = FakeCollection(list(col_dir.docs.values()))
+        ct.refresh_trust_graph(uc_doc, col=col_dir_ref, force=True, budget_s=0.3)
+        assert col_dir_ref.docs[cid]["recentVideos"][0]["id"] == "hv000000001"
+        assert col_dir_ref.docs[cid]["handle"] == "@maker"
+        assert col_dir_ref.docs[peer_uc]["endorsedBy"] == [cid]
+
+        # 3. Pending-handle resolver checks original @handle block and preserves handle for future blocks,
+        #    and skips duplicating a sibling seed referenced by @handle in RSS.
+        def handle_http(url, timeout=5):
+            if "@maker" in url:
+                return f'{{"externalId":"{cid}"}}<meta property="og:title" content="Maker">'
+            if "@friend" in url:
+                return f'{{"externalId":"{friend_uc}"}}<meta property="og:title" content="Friend">'
+            if "@sibling" in url:
+                return f'{{"externalId":"{peer_uc}"}}<meta property="og:title" content="Sibling">'
+            return None
+
+        ct._http_get_text = handle_http
+        seed_a = {"key": alpha_uc, "channelId": alpha_uc, "name": "Alpha", "topics": {"pottery"}}
+        seed_sib = {"key": peer_uc, "channelId": peer_uc, "name": "Sibling", "topics": set()}
+        peers: dict = {}
+        ct._resolve_pending_handles(
+            [(seed_a, "@maker"), (seed_a, "@friend"), (seed_a, "@sibling")],
+            {alpha_uc: seed_a, peer_uc: seed_sib},
+            {"@maker": {"id": "@maker", "blocked": True}},
+            peers, set(), time.monotonic() + 2,
+        )
+        assert cid not in peers, "blocked @handle must not return as endorsed UC peer"
+        assert peer_uc not in peers, "sibling seed mentioned by @handle must not become 1-hop duplicate"
+        assert friend_uc in peers and peers[friend_uc]["handle"] == "@friend"
+        peer_rec = ct.compute_channel_trust_record(peers[friend_uc])
+        assert peer_rec["handle"] == "@friend"
+        col_peer = FakeCollection([
+            {"key": alpha_uc, "channelId": alpha_uc, "tier": "seed", "name": "Alpha", "updatedAt": now_ms, "refreshedAt": now_ms},
+            peer_rec,
+        ])
+        s_future_blk = ct.build_trust_summary(
+            {"channels": [{"id": alpha_uc, "name": "Alpha"}], "blocked_channels": {"@friend": {"id": "@friend", "blocked": True}}},
+            col=col_peer,
+        )
+        assert s_future_blk["endorsed1Hop"] == 0, "preserved peer handle must enforce future handle block"
+    finally:
+        ct._http_get_text = orig_http
+
+    # 4. International description handle extraction keeps 1-char Han/Hangul and long percent-encoded handles intact.
+    rss_intl = (
+        "<feed><entry><media:description>"
+        "Check https://www.youtube.com/@山 and "
+        "https://www.youtube.com/@%ED%95%9C%EA%B5%AD%EC%96%B4%EC%9D%8C%EC%95%85%EB%B0%A9%EC%86%A1 and "
+        "https://www.youtube.com/@한국어음악방송 and https://www.youtube.com/@ab"
+        "</media:description></entry></feed>"
+    )
+    refs = ct.extract_description_channel_refs(rss_intl)
+    assert refs == ["@山", "@한국어음악방송"], f"unexpected intl refs: {refs}"
+
+
 if __name__ == "__main__":
     test_canonical_id_rejects_featured_only_html()
     test_blocked_resolved_handle_excluded_both_directions()
@@ -264,4 +365,5 @@ if __name__ == "__main__":
     test_rss_retries_transport_timeout_and_skips_404_and_exhausted_deadline()
     test_international_handle_url_encoding_and_reliked_cleared_mined()
     test_alias_blocking_alias_endorsements_refresh_recovery_and_direct_uc_dedupe()
+    test_blocked_alias_survives_refresh_bidirectional_uc_lookup_pending_block_and_intl_refs()
     print("All channel_trust edge tests passed!")

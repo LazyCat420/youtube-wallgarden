@@ -444,6 +444,35 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.ok(!bClr.get("earnedTopicPhrases")(now).has("k-pop animated parodies"), "earnedTopicPhrases excludes cleared matchedTopics");
   assert.ok(bClr.get("earnedTopicPhrases")(now).has("standup comedy"), "earnedTopicPhrases keeps independent discoveryTopic");
   assert.ok(!bClr.get("collectPositiveAnchorTokens")().has("parodies"), "collectPositiveAnchorTokens excludes cleared matchedTopics");
+
+  // Combined remote ratings + cleared mined bundle and later re-like must not create ontology nodes/edges for cleared phrases.
+  const fs = await import("node:fs");
+  const vm = await import("node:vm");
+  const bOnt = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bOnt.ctx);
+  bOnt.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  bOnt.get("_wgApplyRemoteFields")({
+    ratings: {
+      vClr1: {
+        r: 5, t: now - 1000,
+        v: { channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" },
+      },
+    },
+    mined: { vClr1: { t: now - 1000, topics: [] } },
+  });
+  const badNodeId = bOnt.get("makeNodeId")("k-pop animated parodies");
+  const goodNodeId = bOnt.get("makeNodeId")("standup comedy");
+  assert.strictEqual(bOnt.state.ontologyGraph.nodes[badNodeId], undefined, "cleared matchedTopic must not create ontology node from remote bundle");
+  assert.ok(bOnt.state.ontologyGraph.nodes[goodNodeId]?.weight > 0, "independent discoveryTopic still updates ontology");
+  assert.ok(!Object.values(bOnt.state.ontologyGraph.edges).some((e) => e.source === badNodeId || e.target === badNodeId), "no CO_LIKED edge for cleared topic");
+
+  // Later re-like (both remote and local positive graph helper) must keep cleared matchedTopic out of ontology.
+  bOnt.get("_wgApplyRemoteRatings")({ vClr1: { r: 0, t: now - 500, v: { id: "vClr1" } } });
+  bOnt.get("_wgApplyRemoteRatings")({
+    vClr1: { r: 5, t: now, v: { id: "vClr1", channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+  });
+  bOnt.get("recordPositiveGraphRating")({ id: "vClr1", channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" });
+  assert.strictEqual(bOnt.state.ontologyGraph.nodes[badNodeId], undefined, "re-like after clear must not resurrect cleared ontology node");
 }
 
 // 15. Legacy v1 gossip DROP & bad-output ABSTAIN are purged on boot and allow fresh quality audit

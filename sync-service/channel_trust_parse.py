@@ -30,7 +30,7 @@ _INVISIBLE_NAME_RE = re.compile(r"[\u200B-\u200F\u2060\u3164\uFEFF\s]+")
 _REAL_CHAR_RE = re.compile(r"[^\W_]", re.UNICODE)
 _JOINED_YEAR_RE = re.compile(r"Joined\s+[A-Z][a-z]{2}\s+\d{1,2},\s*(\d{4})")
 _YOUTUBE_HANDLE_OR_ID_RE = re.compile(
-    r"youtube\.com/(@[^\s/?#\"'<>]{2,60}|channel/(UC[A-Za-z0-9_-]{20,}))",
+    r"youtube\.com/(@[^\s/?#\"'<>]+|channel/(UC[A-Za-z0-9_-]{20,}))",
     re.IGNORECASE,
 )
 _HANDLE_TRAIL_PUNCT_RE = re.compile(r"[.,;:!?)}\]]+$")
@@ -242,6 +242,18 @@ def parse_featured_channels_html(html: str, self_channel_id: str = "") -> list[d
     return found
 
 
+def _decode_description_handle(raw_handle: str) -> str:
+    raw_seg = _HANDLE_TRAIL_PUNCT_RE.sub("", raw_handle or "")
+    if not raw_seg.startswith("@") or len(raw_seg) > 365:
+        return ""
+    body = _HANDLE_TRAIL_PUNCT_RE.sub("", urllib.parse.unquote(raw_seg[1:])).strip()
+    if not body or len(body) > 30 or not _REAL_CHAR_RE.search(body):
+        return ""
+    if len(body) < 3 and not any(ord(ch) > 127 for ch in body):
+        return ""
+    return f"@{body}"
+
+
 def extract_description_channel_refs(rss_xml: str, self_channel_id: str = "") -> list[str]:
     """Extract unique @handles and UC channel IDs linked in recent RSS video descriptions."""
     if not isinstance(rss_xml, str) or not rss_xml:
@@ -249,8 +261,8 @@ def extract_description_channel_refs(rss_xml: str, self_channel_id: str = "") ->
     refs: list[str] = []
     seen: set[str] = set()
     for m in _YOUTUBE_HANDLE_OR_ID_RE.finditer(rss_xml):
-        raw = m.group(2) if m.group(2) else _HANDLE_TRAIL_PUNCT_RE.sub("", m.group(1) or "")
-        if not raw or len(raw) < 3 or raw == self_channel_id:
+        raw = m.group(2) if m.group(2) else _decode_description_handle(m.group(1) or "")
+        if not raw or raw == self_channel_id:
             continue
         key = raw.lower()
         if key in seen:
@@ -492,6 +504,8 @@ def merge_cached_seed_row(live_seed: dict, row: dict) -> dict:
         merged_seed["channelId"] = row["channelId"]
     if row.get("handle") and not merged_seed.get("handle"):
         merged_seed["handle"] = row["handle"]
+    elif str(row.get("key") or "").startswith("@") and not merged_seed.get("handle"):
+        merged_seed["handle"] = str(row["key"])
     if row.get("aliases"):
         merged_seed["aliases"] = list(row["aliases"])
     prov = list(live_seed.get("provenance") or [])
@@ -556,27 +570,76 @@ def dedupe_loaded_seeds_by_uc(by_key: dict[str, dict], active_seed_keys: set[str
     return remap
 
 
-def load_cache_state(col, blocked, cutoff: int) -> tuple[dict[str, dict], set[str]]:
+def make_blocked_alias_row(row: dict, now_ms: int) -> dict | None:
+    """Build a minimal persisted identity record so blocked handle/UC aliases survive refresh."""
+    ids: list[str] = []
+    for raw in (row.get("key"), row.get("channelId"), row.get("handle"), *(row.get("aliases") or ())):
+        text = str(raw or "").strip()
+        if not text or text.startswith("blocked_alias:"):
+            continue
+        norm = _norm_channel_id(text)
+        if norm and norm not in ids:
+            ids.append(norm)
+    if not ids:
+        return None
+    primary = next((x for x in ids if x.startswith("UC")), ids[0])
+    handle = next((x for x in ids if x.startswith("@")), "")
+    return {
+        "key": f"blocked_alias:{primary}",
+        "tier": "blocked_alias",
+        "channelId": primary if primary.startswith("UC") else "",
+        "handle": handle,
+        "aliases": sorted(ids),
+        "name": str(row.get("name") or ""),
+        "updatedAt": int(now_ms),
+    }
+
+
+def merge_blocked_alias_row(target: dict[str, dict], row: dict | None) -> None:
+    if not row:
+        return
+    key = row["key"]
+    cur = target.get(key)
+    if not cur:
+        target[key] = row
+        return
+    cur["aliases"] = sorted(set(cur.get("aliases") or ()) | set(row.get("aliases") or ()))
+    if not cur.get("handle") and row.get("handle"):
+        cur["handle"] = row["handle"]
+    if not cur.get("name") and row.get("name"):
+        cur["name"] = row["name"]
+    cur["updatedAt"] = max(int(cur.get("updatedAt") or 0), int(row.get("updatedAt") or 0))
+
+
+def load_cache_state(col, blocked, cutoff: int, now_ms: int = 0) -> tuple[dict[str, dict], set[str], dict[str, dict]]:
     if col is None:
-        return {}, set()
+        return {}, set(), {}
     try:
-        rows = col.find({"updatedAt": {"$gte": cutoff}}, {"_id": 0})
+        rows = col.find({"$or": [{"updatedAt": {"$gte": cutoff}}, {"tier": "blocked_alias"}]}, {"_id": 0})
     except (OSError, RuntimeError, LookupError, TypeError, ValueError):
-        return {}, set()
+        return {}, set(), {}
     valid: dict[str, dict] = {}
     blocked_aliases: set[str] = set()
+    blocked_rows: dict[str, dict] = {}
+    ts = int(now_ms or time.time() * 1000)
     for r in rows:
         if not isinstance(r, dict) or not r.get("key"):
             continue
+        is_alias_doc = r.get("tier") == "blocked_alias"
+        if not is_alias_doc and int(r.get("updatedAt") or 0) < cutoff:
+            continue
         if is_record_blocked(r, blocked):
             for raw in (r.get("key"), r.get("channelId"), r.get("handle"), *(r.get("aliases") or ())):
-                norm = _norm_channel_id(raw or "")
-                if norm:
-                    blocked_aliases.add(norm)
+                text = str(raw or "").strip()
+                if text and not text.startswith("blocked_alias:"):
+                    blocked_aliases.add(_norm_channel_id(text))
+            merge_blocked_alias_row(blocked_rows, make_blocked_alias_row(r, ts))
+            continue
+        if is_alias_doc:
             continue
         if normalize_channel_name(str(r.get("name") or "")) not in _SYNTHETIC_CHANNEL_NAMES:
             valid[str(r["key"])] = r
-    return valid, blocked_aliases
+    return valid, blocked_aliases, blocked_rows
 
 
 def filter_blocked_alias_seeds(seeds: dict[str, dict], blocked_aliases: set[str]) -> None:
@@ -594,7 +657,14 @@ def index_cached_seed_aliases(cached_by_key: dict[str, dict]) -> dict[str, dict]
     for row in cached_by_key.values():
         if row.get("tier") != "seed":
             continue
-        for alias in (row.get("handle"), *(row.get("aliases") or ())):
+        raw_key = str(row.get("key") or "")
+        candidates = (
+            row.get("channelId"),
+            row.get("handle"),
+            raw_key if raw_key.startswith(("UC", "@")) else "",
+            *(row.get("aliases") or ()),
+        )
+        for alias in candidates:
             norm_a = _norm_channel_id(alias or "")
             if norm_a and norm_a not in by_alias:
                 by_alias[norm_a] = row

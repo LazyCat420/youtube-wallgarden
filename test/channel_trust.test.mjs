@@ -370,6 +370,61 @@ console.log("Running Channel Trust Client Tests...\n");
   assert.strictEqual(calls, 2, "body read failure retried once inside timed attempt");
   assert.strictEqual(await rBody.text(), "<feed><title>Recovered</title></feed>");
 
+  // Verify real browser RSS callers (fetchChannelFeedOnDemand + syncFeeds) retry initial 503 via fetchRssWithRetry.
+  let onDemandCalls = 0;
+  let syncCalls = 0;
+  const atomXml =
+    '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">' +
+    "<title>Pottery</title><entry><yt:videoId>vidOnDem001</yt:videoId><title>Kiln Test</title>" +
+    "<published>2026-01-01T00:00:00Z</published></entry></feed>";
+  const fakeDomParser = class {
+    parseFromString(xml) {
+      const mId = xml.match(/<yt:videoId>([^<]+)<\/yt:videoId>/);
+      const mTitle = xml.match(/<entry>[\s\S]*?<title>([^<]+)<\/title>/);
+      const entry = {
+        querySelector: (sel) => (sel === "videoId" ? { textContent: mId?.[1] || "" } : sel === "title" ? { textContent: mTitle?.[1] || "" } : sel === "published" ? { textContent: "2026-01-01T00:00:00Z" } : null),
+        getElementsByTagName: () => [],
+      };
+      return {
+        querySelector: (sel) => (sel === "feed > title" ? { textContent: "Pottery" } : null),
+        querySelectorAll: (sel) => (sel === "feed > entry" && mId ? [entry] : []),
+      };
+    }
+  };
+  const hDom = boot({
+    fetch: async (url) => {
+      if (String(url).includes("/youtube-feed/?channel_id=UCondemand00000000000000")) {
+        onDemandCalls += 1;
+        return onDemandCalls === 1
+          ? { ok: false, status: 503, text: async () => "" }
+          : { ok: true, status: 200, text: async () => atomXml };
+      }
+      if (String(url).includes("/youtube-feed/?channel_id=UCsyncfeed00000000000000")) {
+        syncCalls += 1;
+        return syncCalls === 1
+          ? { ok: false, status: 503, text: async () => "" }
+          : { ok: true, status: 200, text: async () => atomXml };
+      }
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
+    },
+  });
+  hDom.ctx.DOMParser = fakeDomParser;
+  hDom.ctx.graphGetDislikedChannels = () => [];
+  hDom.ctx.navigateToChannel = () => {};
+  hDom.ctx.updateStatusText = () => {};
+  hDom.ctx.renderAll = () => {};
+  hDom.ctx.renderFeed = () => {};
+  hDom.ctx.renderChannelList = () => {};
+  const origSetTimeout = hDom.ctx.setTimeout;
+  hDom.ctx.setTimeout = (fn) => origSetTimeout(fn, 0);
+  await hDom.get("fetchChannelFeedOnDemand")("UCondemand00000000000000", "Pottery");
+  assert.strictEqual(onDemandCalls, 2, "fetchChannelFeedOnDemand retries initial 503");
+  assert.strictEqual(hDom.state.tempChannelFeeds["UCondemand00000000000000"]?.videos?.[0]?.id, "vidOnDem001");
+  hDom.state.channels = [{ id: "UCsyncfeed00000000000000", name: "Pottery" }];
+  await hDom.get("syncFeeds")(true);
+  assert.strictEqual(syncCalls, 2, "syncFeeds retries initial 503");
+  assert.strictEqual(hDom.state.cache.videos["UCsyncfeed00000000000000"]?.[0]?.id, "vidOnDem001");
+
   // Verify nginx /youtube-feed/ proxy sends feed-reader User-Agent and Atom Accept header.
   const fs = await import("node:fs");
   const nginxSrc = fs.readFileSync(new URL("../nginx.conf", import.meta.url), "utf8");

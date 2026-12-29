@@ -1691,10 +1691,7 @@ function collectPositiveAnchorTokens(excludePhrase) {
     const addLikedVideoWords = (vid, v) => {
         if (!v) return;
         if (v.title && v.title !== "Liked Video (Synced)") addWords(v.title);
-        if (v.discoveryTopic) addWords(v.discoveryTopic);
-        const minedEntry = (state.minedVideos || {})[vid];
-        if (!wgIsMinedTopicsCleared(minedEntry)) (v.matchedTopics || []).forEach(t => { if (isTopicMatchLabel(t)) addWords(t); });
-        ((minedEntry && minedEntry.topics) || []).forEach(addWords);
+        WGQuality.effectiveLikedVideoTopics(vid, { v }, state.minedVideos, normalizeTopic, isTopicMatchLabel).forEach(addWords);
     };
     (state.likedVideos || []).forEach(v => { if (v) addLikedVideoWords(v.id, v); });
     const likeCounts = typeof buildTopicLikeCounts === "function" ? buildTopicLikeCounts() : {};
@@ -2700,10 +2697,7 @@ function migrateTopicsToGraph() {
             if (video) {
                 // Run scoring to populate matchedTopics (they're not stored in cache)
                 const evaluation = getScoreAndMatches(video);
-                graphProcessRating(state.ontologyGraph, {
-                    ...video,
-                    matchedTopics: evaluation.matches
-                }, rating > 0 ? 1 : -1);
+                graphProcessRating(state.ontologyGraph, toOntologyGraphVideo({ ...video, matchedTopics: evaluation.matches }, rating > 0), rating > 0 ? 1 : -1);
                 rebuiltCount++;
                 break;
             }
@@ -3135,9 +3129,7 @@ function earnedTopicPhrases(now) {
     });
     Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
         if (!st || st.r !== 5 || !st.v) return;
-        const own = normalizeTopic(st.v.discoveryTopic || "");
-        if (own) earned.add(own);
-        if (!wgIsMinedTopicsCleared((state.minedVideos || {})[id])) (st.v.matchedTopics || []).forEach(t => { if (isTopicMatchLabel(t)) earned.add(normalizeTopic(t)); });
+        WGQuality.effectiveLikedVideoTopics(id, st, state.minedVideos, normalizeTopic, isTopicMatchLabel).forEach(t => { if (t) earned.add(t); });
     });
     (state.likedTopics || []).forEach(t => { const k = normalizeTopic(t); if (k) earned.add(k); });
     (state.topics || []).forEach(t => {
@@ -3368,7 +3360,6 @@ function reconcileClusterCorroboration(acceptedLabels, acceptedClasses) {
         signalTotal: topicSignalTotal, baseWeights: LIKE_MINE_BASE_WEIGHT, newlyAddedSet, primarySet
     });
 }
-const wgIsMinedTopicsCleared = (m) => WGQuality.isMinedTopicsCleared(m);
 const lookupVideoTrust = (v) => (typeof WGQuality !== "undefined" && WGQuality.resolveVideoTrust && typeof WGChannelTrust !== "undefined") ? WGQuality.resolveVideoTrust(WGChannelTrust, v) : null;
 
 function saveTopicSignals() { persistField("topic_signals", state.topicSignals); schedulePushRemoteState(); }
@@ -3950,14 +3941,21 @@ function _wgSyncSnapshot() {
     return snapshot;
 }
 
+function toOntologyGraphVideo(v, positive) {
+    const raw = (v && (v._matchedTopics || v.matchedTopics)) || [];
+    if (!positive || !v) return { ...(v || {}), matchedTopics: raw };
+    const labels = WGQuality.effectiveLikedVideoTopics(v.id || "", { v: { ...v, matchedTopics: raw } }, state.minedVideos, normalizeTopic, isTopicMatchLabel);
+    const patterns = raw.filter(t => !isTopicMatchLabel(t));
+    return { ...v, matchedTopics: [...labels, ...patterns] };
+}
+
 function applyOntologyRatingTransition(video, previousRating, targetRating, prevVideo) {
     if (!state.ontologyGraph || targetRating === previousRating) return false;
-    const toGraphVideo = (v) => ({ ...(v || {}), matchedTopics: (v && (v._matchedTopics || v.matchedTopics)) || [] });
     if (previousRating === 5 || previousRating === -5) {
-        const rv = toGraphVideo(prevVideo || video);
+        const rv = toOntologyGraphVideo(prevVideo || video, previousRating === 5);
         if (typeof graphRevertRating === "function") graphRevertRating(state.ontologyGraph, rv, previousRating); else graphProcessRating(state.ontologyGraph, rv, previousRating === 5 ? -1 : 1);
     }
-    if (targetRating === 5 || targetRating === -5) graphProcessRating(state.ontologyGraph, toGraphVideo(video), targetRating === 5 ? 1 : -1);
+    if (targetRating === 5 || targetRating === -5) graphProcessRating(state.ontologyGraph, toOntologyGraphVideo(video, targetRating === 5), targetRating === 5 ? 1 : -1);
     return true;
 }
 
@@ -3994,8 +3992,8 @@ function _wgRebuildFromRatingStates(changedIds, prevStates) {
             const prevSt = prevStates && prevStates[id];
             const prevR = prevSt && typeof prevSt.r === "number" ? prevSt.r : 0;
             const nextR = st && typeof st.r === "number" ? st.r : 0;
-            const prevV = (prevSt && prevSt.v) || null;
-            const nextV = (st && st.v) || prevV || { id };
+            const prevV = (prevSt && prevSt.v) ? { id, ...prevSt.v } : null;
+            const nextV = (st && st.v) ? { id, ...st.v } : (prevV || { id });
             if (applyOntologyRatingTransition(nextV, prevR, nextR, prevV)) graphChanged = true;
         });
         if (graphChanged) saveOntologyGraph();
@@ -4226,12 +4224,27 @@ function _wgApplyRemoteSimpleFields(fields) {
     _wgMergeSimpleLww(fields.channel_negatives, "channelNegatives", () => persistField("channel_negatives", state.channelNegatives));
 }
 
+function _wgStageClearedMined(mined) {
+    if (!mined || typeof mined !== "object") return;
+    if (!state.minedVideos) state.minedVideos = {};
+    let changed = false;
+    Object.entries(mined).forEach(([vid, rec]) => {
+        if (!WGQuality.isMinedTopicsCleared(rec)) return;
+        const cur = state.minedVideos[vid];
+        if (cur && (cur.t || 0) >= (rec.t || 0)) return;
+        state.minedVideos[vid] = rec;
+        changed = true;
+    });
+    if (changed) persistField("mined_videos", state.minedVideos);
+}
+
 function _wgApplyRemoteFields(fields) {
     if (!fields) return;
     const positiveTopicsBefore = countPositiveTopics();
     _syncApplying = true;
     try {
         _wgApplyRemoteSimpleFields(fields);
+        _wgStageClearedMined(fields.mined);
         if (fields.ratings) _wgApplyRemoteRatings(fields.ratings);
         if (fields.blocked_channels && typeof fields.blocked_channels === "object") {
             _wgApplyRemoteBlockedChannels(fields.blocked_channels);
@@ -16056,10 +16069,7 @@ function syncedVideoStub(payload, defaultTitle, description) {
 
 function recordPositiveGraphRating(video) {
     if (state.ontologyGraph) {
-        graphProcessRating(state.ontologyGraph, {
-            ...video,
-            matchedTopics: video.matchedTopics || []
-        }, 1);
+        graphProcessRating(state.ontologyGraph, toOntologyGraphVideo(video, true), 1);
         saveOntologyGraph();
     }
 }
