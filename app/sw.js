@@ -22,7 +22,7 @@ if (
     // Block ALL fetch interception in dev mode (else branch holds prod listeners)
 } else {
 
-const CACHE_NAME = 'wallgarden-v7';
+const CACHE_NAME = 'wallgarden-v8';
 const APP_SHELL = [
     '/',
     '/manifest.json',

@@ -178,7 +178,7 @@ let state = {
     settings: {
         useGoogleApiSearch: false,
         useYtdlp: true,
-        muteShorts: false,
+        muteShorts: true,
         preferDirectStream: false,
         altPlayerInstance: "https://yewtu.be",
         weatherCity: "",
@@ -1202,7 +1202,12 @@ function topicFetchHint(phrase) {
     const key = normalizeTopic(phrase);
     const t = findStateTopic(key);
     const role = t ? topicRole(t, buildTopicLikeCounts()) : "adjacent";
-    return { role, fetchBudget: QUEUE_COMPOSE.fetchBudget[role] || QUEUE_COMPOSE.fetchBudget.adjacent };
+    const uncorroborated = !!(t && t.uncorroborated);
+    return {
+        role,
+        uncorroborated,
+        fetchBudget: uncorroborated ? 3 : (QUEUE_COMPOSE.fetchBudget[role] || QUEUE_COMPOSE.fetchBudget.adjacent)
+    };
 }
 
 window.wgTopicMix = function () {
@@ -1240,7 +1245,25 @@ window.wgTopicMix = function () {
     console.log("core fetched share vs like share, by liked cluster:"); console.table(clusters);
     console.log(`explore: ${explore.hits} graduated, ${explore.expired} expired -> hit-rate ${explore.hits + explore.expired ? Math.round(100 * explore.hits / (explore.hits + explore.expired)) : "n/a"}%, share ${(explore.share * 100).toFixed(0)}%${explore.adapted ? " (adapted)" : " (default; needs " + QUEUE_COMPOSE.exploreMinResolved + " resolved)"}`);
     console.log("by generation arm (v1 = pre-roles, v2 = roles+fit, v2-nofit = roles, anchoring only):"); console.table(byGen);
-    return { byRole, clusters, explore, byGen };
+    // Extend with origin, singleton share, and trust supply metrics.
+    const minedAll = topics.filter(t => t.origin === "like-mined");
+    const singletons = minedAll.filter(t => t.uncorroborated).length;
+    const byOrigin = { likeMined: { shown: 0, played: 0, opens: 0 }, generated: { shown: 0, played: 0, opens: 0 } };
+    topics.forEach(t => {
+        const k = normalizeTopic(t.phrase);
+        const bucket = t.origin === "like-mined" ? byOrigin.likeMined : byOrigin.generated;
+        bucket.shown += topicSignalTotal(k, "imp");
+        bucket.played += topicSignalTotal(k, "play");
+        bucket.opens += topicSignalTotal(k, "open");
+    });
+    return {
+        byRole,
+        clusters,
+        explore,
+        byGen,
+        byOrigin,
+        singletonShare: minedAll.length ? Math.round(100 * singletons / minedAll.length) : 0
+    };
 };
 
 function initSmartFeed() {
@@ -1285,6 +1308,14 @@ function initSmartFeed() {
     
     // Start background preloading
     fillSmartFeedPreloadBuffer();
+
+    // Load Channel Web-of-Trust cache and hydrate music-player seeds off the render path.
+    if (typeof WGChannelTrust !== "undefined" && WGChannelTrust && typeof WGChannelTrust.loadTrustGraph === "function") {
+        setTimeout(() => WGChannelTrust.loadTrustGraph(false), 500);
+    }
+    if (typeof hydrateMusicPlayerSeeds === "function") {
+        setTimeout(() => hydrateMusicPlayerSeeds(false), 1500);
+    }
 
     // Phase A3-4: one lateral batch per day from the top like-mined seed,
     // uncoupled from thresholds. Feed-init only (never a render loop); the
@@ -1731,11 +1762,9 @@ function extractRejectedFacets(burnedPhrase) {
 
     unprotected.forEach(w => {
         const isKnownModifier = Object.prototype.hasOwnProperty.call(FACET_ASSOCIATION_GRAPH, w);
-        // Only extract a single-token permanent facet block when:
-        //  (a) it is a known polarizing modifier in FACET_ASSOCIATION_GRAPH, OR
-        //  (b) the burned phrase contrasts a confirmed positive anchor ("bbq")
-        //      with a discriminating modifier ("vegan").
-        if (hasPositiveAnchor || isKnownModifier) {
+        // Restrict permanent single-token facet blocks to known polarizing modifiers
+        // so burning compound phrases never globally blacklists generic nouns like "cloud" or "book".
+        if (isKnownModifier) {
             const rawAliases = FACET_ASSOCIATION_GRAPH[w] || [w];
             const safeAliases = [];
             rawAliases.forEach(al => {
@@ -3043,7 +3072,19 @@ function copyRetiredFields(rec2, prev) {
     if (prev.retiredUntil) rec2.retiredUntil = prev.retiredUntil; if (prev.retiredExpiredAt) rec2.retiredExpiredAt = prev.retiredExpiredAt; if (prev.weightBeforeRetire) rec2.weightBeforeRetire = prev.weightBeforeRetire;
 }
 function isEligibleMiningTopic(phrase) { const norm = normalizeTopic(phrase); if (!norm || isNoisyArtifactTopic(norm)) return false; const rule = broadTopicRule(norm); return rule === "" || NOISY_ARTIFACT_ALLOWLIST.some(a => norm === a || norm.endsWith(" " + a)) || (rule === "single-token" && norm.length > 1 && !/^\d+$/.test(norm) && !BROAD_ERA_TOKEN_RE.test(norm) && !BROAD_FORMAT_TOKEN_RE.test(norm) && !BROAD_FORMAT_WORDS.has(norm) && !BROAD_GENERIC_MODS.has(norm) && !BROAD_UMBRELLA_FAMILY.has(norm)); }
-function existingTopicsForMining(limit = 50) { return (state.topics || []).filter(t => t && t.phrase && t.weight > 0 && isEligibleMiningTopic(t.phrase)).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, limit).map(t => t.phrase); }
+function existingTopicsForMining(limit = 50) {
+    return (state.topics || [])
+        .filter(t => t && t.phrase && t.weight > 0 && isEligibleMiningTopic(t.phrase))
+        .slice()
+        .sort((a, b) => {
+            const aCorr = a.uncorroborated ? 0 : 1;
+            const bCorr = b.uncorroborated ? 0 : 1;
+            if (bCorr !== aCorr) return bCorr - aCorr;
+            return (b.weight || 0) - (a.weight || 0);
+        })
+        .slice(0, limit)
+        .map(t => t.phrase);
+}
 
 function looksLikeVideoTitle(phrase) {
     // Real topics are 1-4 words by prompt contract; video titles are longer and
@@ -4465,9 +4506,14 @@ function setupDiscoverEraControls() {
 
 /** Expose current profile interest signals to WGDiscoverPersonalize. */
 window.wgGetDiscoverySignals = function wgGetDiscoverySignals() {
+    const likeCounts = buildTopicLikeCounts();
+    const ignoredTopics = Object.keys(state.topicSignals || {}).filter(t => isIgnoredTopic(t, likeCounts));
     return {
         topics: Array.isArray(state.topics) ? state.topics : [],
         likedTopics: Array.isArray(state.likedTopics) ? state.likedTopics : [],
+        ignoredTopics,
+        burnedTopics: activeBurnedPhrases(),
+        tasteProfile: state.tasteProfile || null,
         searchHistory: Array.isArray(state.searchHistory) ? state.searchHistory : [],
         likedTitles: Array.isArray(state.likedVideos)
             ? state.likedVideos.slice(-40).map(v => (v && v.title) || "").filter(Boolean)
@@ -6041,8 +6087,8 @@ function getChannelListIndex(list, cache, ver) {
     for (let i = 0; i < len; i++) {
         const entry = arr[i];
         if (!entry) continue;
-        if (entry.id) ids.add(entry.id);
-        const nm = entry.name ? entry.name.toLowerCase() : "";
+        if (entry.id) ids.add(String(entry.id).trim());
+        const nm = entry.name ? String(entry.name).trim().toLowerCase() : "";
         if (nm) { allNames.add(nm); if (!entry.id) nameOnlyNames.add(nm); }
     }
     cache.ref = arr; cache.len = len; cache.ver = ver;
@@ -6053,12 +6099,26 @@ function getChannelListIndex(list, cache, ver) {
 const _blockedChannelIndex = { ref: null, len: -1, ver: -1, ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
 const _subscribedChannelIndex = { ref: null, len: -1, ver: -1, ids: new Set(), allNames: new Set(), nameOnlyNames: new Set() };
 
+function matchesChannelNameSet(nameLower, set) {
+    if (!nameLower || !set || !set.size) return false;
+    if (set.has(nameLower)) return true;
+    // Handle YouTube multi-creator collab labels ("The Diary Of A CEO and Dr. X").
+    const parts = nameLower.split(/\s+(?:and|&|with|ft\.?|feat\.?)\s+/i).map(p => p.trim()).filter(Boolean);
+    if (parts.length > 1) {
+        for (let i = 0; i < parts.length; i++) {
+            if (set.has(parts[i])) return true;
+        }
+    }
+    return false;
+}
+
 function isChannelInList(list, cache, ver, channelId, channelName) {
     const idx = getChannelListIndex(list, cache, ver);
-    if (channelId && idx.ids.has(channelId)) return true;
-    const nameLower = (channelName || "").toLowerCase();
+    const cid = channelId ? String(channelId).trim() : "";
+    if (cid && idx.ids.has(cid)) return true;
+    const nameLower = String(channelName || "").trim().toLowerCase();
     if (!nameLower) return false;
-    return channelId ? idx.nameOnlyNames.has(nameLower) : idx.allNames.has(nameLower);
+    return cid ? matchesChannelNameSet(nameLower, idx.nameOnlyNames) : matchesChannelNameSet(nameLower, idx.allNames);
 }
 
 function isChannelBlocked(channelId, channelName) {
@@ -6808,6 +6868,12 @@ window.wgEraPrior = function () {
     return out;
 };
 
+function fallbackDurationFit(dSec) {
+    if (typeof WGQuality !== "undefined") return WGQuality.durationFitScore(dSec);
+    if (typeof dSec !== "number" || dSec <= 0) return 0.6;
+    return dSec < 60 ? 0.15 : dSec < 120 ? 0.5 : dSec <= 1800 ? 1.0 : dSec <= 5400 ? 0.7 : 0.4;
+}
+
 function scoreDiscoveryVideo(video, ctx) {
     const w = (ctx && ctx.weights) || DISCOVERY_WEIGHTS;
     const rawTitle = video.title || "";
@@ -6877,40 +6943,28 @@ function scoreDiscoveryVideo(video, ctx) {
         ctx.likedChannels.has((video.channelName || "").toLowerCase()) ? 1 : 0;
     const topicLikeAffinity = ctx && ctx.likeCounts
         ? Math.min(1, (ctx.likeCounts[normalizeTopic(topic)] || 0) / 3) : 0;
-    // Phase B3: a channel-quality lift (B1's q, live scraper fields preferred
-    // over cached stats). ctx.channelQuality is absent for the bare callers
-    // (per-topic fetch ranking), so those keep the pre-B3 shape; the slate
-    // path always supplies it.
     const channelQ = channelQualityForVideo(video, ctx);
+    const trustObj = typeof WGChannelTrust !== "undefined" ? WGChannelTrust.getChannelTrust(video.channelId, video.channelName) : null;
+    const viewScore = typeof WGQuality !== "undefined"
+        ? WGQuality.specialistViewScore(views, !!(likedChannel || (trustObj && trustObj.trustScore >= 0.5)))
+        : Math.min(1, Math.log10(views) / 6.5);
     const authority = Math.max(0, Math.min(1,
-        0.35 * Math.min(1, Math.log10(views) / 6.5) +
-        0.35 * topicLikeAffinity + 0.30 * likedChannel +
-        0.25 * channelQ));
+        0.35 * viewScore + 0.35 * topicLikeAffinity + 0.30 * likedChannel +
+        0.25 * channelQ + (trustObj ? 0.20 * trustObj.trustScore : 0)));
 
     // maturity: proven beats brand-new
     let maturity = 0.5;
     if (video.published) {
-        const pubMs = normalizeTimestamp(video.published);
-        const ageDays = (Date.now() - pubMs) / 86400e3;
+        const ageDays = (Date.now() - normalizeTimestamp(video.published)) / 86400e3;
         if (ageDays < 7) maturity = 0.3;
         else if (ageDays < 90) maturity = 0.85;
         else if (ageDays < 8 * 365) maturity = 1.0;
         else if (ageDays < 12 * 365) maturity = 0.85;
-        // Past ~12 years, age stops being "proven" and starts being "stale
-        // thumbnails and dead scenes" — taper below the 90-day tier.
         else maturity = 0.6;
     }
 
     // watchability: duration fit minus clickbait styling & classification penalty
-    let durFit = 0.6;
-    const durationSecs = video.duration;
-    if (typeof durationSecs === "number" && durationSecs > 0) {
-        if (durationSecs < 60) durFit = 0.15;          // Shorts
-        else if (durationSecs < 120) durFit = 0.5;
-        else if (durationSecs <= 30 * 60) durFit = 1.0;
-        else if (durationSecs <= 90 * 60) durFit = 0.7;
-        else durFit = 0.4;
-    }
+    const durFit = fallbackDurationFit(video.duration);
     let penalty = classificationPenalty;
     const letters = rawTitle.replace(/[^a-zA-Z]/g, "");
     const caps = rawTitle.replace(/[^A-Z]/g, "");
@@ -7276,7 +7330,8 @@ function applyVideoRating(video, targetRating, opts) {
         state.videoRatings[video.id] = -5;
         state.likedVideos = state.likedVideos.filter(v => v.id !== video.id);
         graphDelta = -1;
-        const topicForDislike = options.topic || video.discoveryTopic || video._topic || video.topic;
+        const topicForDislike = options.topic || video.discoveryTopic || video._topic || video.topic
+            || (typeof WGQuality !== "undefined" ? WGQuality.attributeDislikeTopicFromTitle(video, state.topics, clusterTokens) : "");
         if (options.removeDislikedTopic && topicForDislike) {
             const normalized = topicForDislike.trim().toLowerCase();
             if (!state.dislikedTopics.includes(normalized)) {
@@ -10096,7 +10151,7 @@ function jaccardSimilarity(a, b) {
     return shared / (setA.size + setB.size - shared);
 }
 
-/** True when a learned (non-revoked) block signature is Jaccard >=0.6 with >=2 shared tokens. */
+/** True when a learned (non-revoked) block signature is Jaccard >=0.65 or >=3 shared distinctive tokens. */
 function isChannelGossipSimilar(profile) {
     if (!profile) return false;
     const sigs = Object.values(state.channelNegatives || {});
@@ -10108,7 +10163,8 @@ function isChannelGossipSimilar(profile) {
         const theirs = new Set(sig.tokens);
         let shared = 0;
         theirs.forEach(x => { if (mine.has(x)) shared++; });
-        return shared >= 2 && jaccardSimilarity(mine, theirs) >= 0.6;
+        const jac = jaccardSimilarity(mine, theirs);
+        return (shared >= 2 && jac >= 0.65) || (shared >= 3 && jac >= 0.45);
     });
 }
 
@@ -10240,9 +10296,7 @@ let _musicPlayerHydratePromise = null;
 
 async function hydrateMusicPlayerSeeds(force) {
     const cached = state.musicPlayerSeeds;
-    if (!force && cached && cached.updatedAt && (Date.now() - cached.updatedAt) < 5 * 60e3) {
-        return cached;
-    }
+    if (!force && cached && cached.updatedAt && (Date.now() - cached.updatedAt) < 5 * 60e3) return cached;
     if (_musicPlayerHydratePromise) return _musicPlayerHydratePromise;
 
     _musicPlayerHydratePromise = (async () => {
@@ -10253,12 +10307,16 @@ async function hydrateMusicPlayerSeeds(force) {
                 const resp = await fetch(url, { signal: controller.signal });
                 clearTimeout(tid);
                 if (resp && resp.ok) return await resp.json();
-            } catch (e) {
-                clearTimeout(tid);
-            }
+            } catch (e) { clearTimeout(tid); }
             return null;
         };
-
+        const cleanArtist = (raw) => {
+            if (!raw || typeof raw !== "string") return "";
+            const a = artistKeyFromTopicChannel(raw);
+            if (!a || a.length < 2 || a.length > 45) return "";
+            if (a === "unknown" || a === "unknown artist" || a === "various artists" || a === "youtube curation") return "";
+            return WG_NON_MUSIC_PREFIX_RE.test(a) ? "" : a;
+        };
         try {
             const [favorites, recent, popular, artistStats, discovered] = await Promise.all([
                 fetchJson("/music-api/favorites"),
@@ -10267,61 +10325,13 @@ async function hydrateMusicPlayerSeeds(force) {
                 fetchJson("/music-api/artists/stats"),
                 fetchJson("/music-api/graph/discovered?limit=30")
             ]);
-
-            const blockedArtists = new Set();
-            const artists = new Set();
-            const tracks = [];
-            const seenTracks = new Set();
-
-            const cleanArtist = (raw) => {
-                if (!raw || typeof raw !== "string") return "";
-                const a = artistKeyFromTopicChannel(raw);
-                if (!a || a.length < 2 || a.length > 45) return "";
-                if (a === "unknown" || a === "unknown artist" || a === "various artists" || a === "youtube curation") return "";
-                if (WG_NON_MUSIC_PREFIX_RE.test(a)) return "";
-                return a;
-            };
-
-            if (Array.isArray(artistStats)) {
-                artistStats.forEach(row => {
-                    if (!row || !row.name) return;
-                    const a = cleanArtist(row.name);
-                    if (!a) return;
-                    if (row.is_blocked) blockedArtists.add(a);
-                    else if ((row.play_count || 0) > 0 || (row.track_count || 0) > 0) artists.add(a);
-                });
-            }
-
-            const addTrackRow = (row) => {
-                if (!row) return;
-                const a = cleanArtist(row.artist || row.channel || row.source_artist || "");
-                if (a && !blockedArtists.has(a)) artists.add(a);
-                const title = (row.title || "").trim();
-                const vid = row.video_id || row.id || "";
-                if (a && title && !blockedArtists.has(a) && !WG_NON_MUSIC_PREFIX_RE.test(title)) {
-                    const key = `${a}::${title.toLowerCase()}`;
-                    if (!seenTracks.has(key)) {
-                        seenTracks.add(key);
-                        tracks.push({ artist: a, title, videoId: vid });
-                    }
-                }
-            };
-
-            if (Array.isArray(favorites)) favorites.forEach(addTrackRow);
-            if (Array.isArray(popular)) popular.forEach(addTrackRow);
-            if (Array.isArray(recent)) recent.forEach(addTrackRow);
-            const discList = discovered && Array.isArray(discovered.tracks) ? discovered.tracks : (Array.isArray(discovered) ? discovered : []);
-            discList.forEach(addTrackRow);
-
-            if (artists.size > 0 || tracks.length > 0) {
-                state.musicPlayerSeeds = {
-                    artists: Array.from(artists),
-                    tracks: tracks.slice(0, 40),
-                    blockedArtists: Array.from(blockedArtists),
-                    updatedAt: Date.now()
-                };
+            const parsed = typeof WGMusicSeeds !== "undefined"
+                ? WGMusicSeeds.parseMusicPlayerPayloads({ favorites, recent, popular, artistStats, discovered }, cleanArtist, WG_NON_MUSIC_PREFIX_RE)
+                : null;
+            if (parsed) {
+                state.musicPlayerSeeds = parsed;
                 persistField("music_player_seeds", state.musicPlayerSeeds);
-                debug(`[Music Feed] Hydrated ${state.musicPlayerSeeds.artists.length} artists and ${state.musicPlayerSeeds.tracks.length} tracks from music-player.`);
+                debug(`[Music Feed] Hydrated ${parsed.artists.length} artists and ${parsed.tracks.length} tracks from music-player.`);
             }
         } catch (err) {
             debug("[Music Feed] music-player seed hydration skipped:", err && err.message);
@@ -10330,7 +10340,6 @@ async function hydrateMusicPlayerSeeds(force) {
         }
         return state.musicPlayerSeeds;
     })();
-
     return _musicPlayerHydratePromise;
 }
 
@@ -11005,7 +11014,8 @@ function buildLikedClusters() {
 // window) but attention is not.
 const OUTCOME_PROVEN_MAX = 12;
 const OUTCOME_IGNORED_MAX = 10;
-const OUTCOME_IGNORED_MIN_IMPRESSIONS = 8;  // shown this often…
+const OUTCOME_IGNORED_MIN_IMPRESSIONS = 8;
+const OUTCOME_IGNORED_UNCORROBORATED_MIN_IMP = 4;
 const OUTCOME_PROVEN_MIN_PLAYS = 2;
 const LIKE_DECAY_HALF_LIFE_MS = 30 * 86400e3; // 30-day half-life for likes
 const OUTCOME_PROVEN_MIN_LIKE_WEIGHT = 0.5;   // 1 like stays >= 0.5 for 30 days
@@ -11078,13 +11088,16 @@ function buildTopicLikeCounts(now) {
 function isIgnoredTopic(phrase, likeCounts) {
     const t = normalizeTopic(phrase);
     if (!t) return false;
-    if (likeCounts && (likeCounts[t] || 0) >= OUTCOME_PROVEN_MIN_LIKE_WEIGHT) return false;
+    const entry = findStateTopic(t);
+    const uncorroborated = !!(entry && entry.uncorroborated);
+    const minImp = uncorroborated ? OUTCOME_IGNORED_UNCORROBORATED_MIN_IMP : OUTCOME_IGNORED_MIN_IMPRESSIONS;
+    if (!uncorroborated && likeCounts && (likeCounts[t] || 0) >= OUTCOME_PROVEN_MIN_LIKE_WEIGHT) return false;
     const rec = (state.topicSignals || {})[t];
-    if (rec && (rec.impSinceEngage || 0) >= OUTCOME_IGNORED_MIN_IMPRESSIONS &&
+    if (rec && (rec.impSinceEngage || 0) >= minImp &&
         (!rec.lastEngagedAt || (Date.now() - rec.lastEngagedAt) > LIKE_DECAY_HALF_LIFE_MS)) {
         return true;
     }
-    return topicSignalTotal(t, "imp") >= OUTCOME_IGNORED_MIN_IMPRESSIONS &&
+    return topicSignalTotal(t, "imp") >= minImp &&
         topicSignalTotal(t, "play") === 0 &&
         topicSignalTotal(t, "open") === 0;
 }
@@ -11337,13 +11350,21 @@ function clearFailedLikeExtractionsOnce() {
 }
 
 function collectUnminedLikes() {
+    const chanLikes = getLikedChannelAffinity();
     return Object.entries(state.ratingStates || {})
-        .filter(([id, st]) => st && st.r === 5 && st.v && st.v.title &&
-            st.v.title !== "Liked Video (Synced)" && !(state.minedVideos || {})[id] &&
-            // Videos the extractor has repeatedly returned nothing for are
-            // marked failed and never re-sent — they used to be re-paid on
-            // every dashboard load, forever.
-            !st.v.extractionFailed)
+        .filter(([id, st]) => {
+            if (!st || st.r !== 5 || !st.v || !st.v.title ||
+                st.v.title === "Liked Video (Synced)" || (state.minedVideos || {})[id] ||
+                st.v.extractionFailed) {
+                return false;
+            }
+            if (typeof WGQuality !== "undefined" && WGQuality && typeof WGQuality.isNonMineableLike === "function") {
+                const chCount = chanLikes.get(String(st.v.channelName || "").trim().toLowerCase()) || 0;
+                const skipReason = WGQuality.isNonMineableLike(st.v, null, chCount);
+                if (skipReason) return false;
+            }
+            return true;
+        })
         .sort((a, b) => (b[1].t || 0) - (a[1].t || 0))
         .map(([id, st]) => ({ id, st }));
 }
@@ -11358,18 +11379,37 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
     const acceptedTiers = {};
     const likeCounts = buildTopicLikeCounts();
 
-    // A fresh like invalidates the pending brainstorm tail: those entries are
-    // guesses, and keeping them ahead of like-earned topics is what drowned the
-    // likes out. Mined phrases are unshifted below, so filtering here cannot
-    // remove them.
-    // The drafted probe is the exception: probe labels are usually brainstorm
-    // guesses, and dropping one here would erase the probe before its fetch.
-    // The pending marker lapses once the phrase has left the queue.
+    const title = resolveMinedVideoTitle(videoId, opts);
+    const acceptedClasses = {};
+
+    const likedVideoCountForPhrase = (phrase, excludeId) => {
+        let n = 0;
+        const targetCluster = topicClusterOf(phrase);
+        Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
+            if (id === excludeId || !st || st.r !== 5) return;
+            const labels = new Set();
+            ((st.v && st.v.matchedTopics) || []).forEach(t => { if (isTopicMatchLabel(t)) labels.add(normalizeTopic(t)); });
+            (((state.minedVideos || {})[id] || {}).topics || []).forEach(t => labels.add(normalizeTopic(t)));
+            if (labels.has(phrase)) { n += 1; return; }
+            if (targetCluster && !targetCluster.startsWith("solo:")) {
+                for (const lbl of labels) if (topicClusterOf(lbl) === targetCluster) { n += 1; return; }
+            }
+        });
+        return n;
+    };
+    const anyCorroborated = ratedTopics.some(rt => {
+        const phrase = normalizeTopic((typeof rt === "string") ? rt : (rt && rt.topic));
+        const prior = phrase ? findStateTopic(phrase) : null;
+        if (!phrase || isSkippedMinedPhrase(phrase, prior)) return false;
+        return (prior && prior.origin === "hand") || (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2
+            || topicSignalTotal(phrase, "play") > 0 || topicSignalTotal(phrase, "open") > 0;
+    });
+
     const probeKey = normalizeTopic(state.topicProbePending || "");
     if (probeKey && !state.smartFeedTopicsQueue.some(p => normalizeTopic(p) === probeKey)) {
         state.topicProbePending = "";
     }
-    if (state.smartFeedTopicsQueue.length) {
+    if (anyCorroborated && state.smartFeedTopicsQueue.length) {
         state.smartFeedTopicsQueue = state.smartFeedTopicsQueue.filter(p => {
             const k = normalizeTopic(p);
             if (probeKey && k === probeKey) return true;
@@ -11377,26 +11417,6 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
             return !e || !isGeneratedTopic(e);
         });
     }
-
-    const title = resolveMinedVideoTitle(videoId, opts);
-    const acceptedClasses = {};
-
-    // Distinct liked videos carrying a phrase, excluding the video being mined.
-    // likeCounts is decayed weight; promotion needs "2 liked videos", so count
-    // videos instead, then add the current like (which is not written yet).
-    const likedVideoCountForPhrase = (phrase, excludeId) => {
-        let n = 0;
-        Object.entries(state.ratingStates || {}).forEach(([id, st]) => {
-            if (id === excludeId || !st || st.r !== 5) return;
-            const labels = new Set();
-            ((st.v && st.v.matchedTopics) || []).forEach(t => {
-                if (isTopicMatchLabel(t)) labels.add(normalizeTopic(t));
-            });
-            (((state.minedVideos || {})[id] || {}).topics || []).forEach(t => labels.add(normalizeTopic(t)));
-            if (labels.has(phrase)) n += 1;
-        });
-        return n;
-    };
 
     ratedTopics.forEach(rt => {
         const raw = (typeof rt === "string") ? { topic: rt } : (rt || {});
@@ -11433,98 +11453,61 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
             debug(`[Mining] Retired overly broad mined topic "${phrase}" on arrival`);
             return;
         }
-        // Missing tier defaults to B (lowest evidence band), never A.
+    // Missing tier defaults to B (lowest evidence band), never A.
         const tier = raw.tier === "A" ? "A" : "B";
-        // Provenance: a side mention of a liked title enters as a low-priority
-        // adjacent topic unless evidence (>=2 liked videos, a play or an open)
-        // promotes it. The phrase stays in the pool and explore band.
-        const evidence = (likedVideoCountForPhrase(phrase, videoId) + 1) >= 2 ||
+        const likedCount = likedVideoCountForPhrase(phrase, videoId) + 1;
+        const corroborated = existingHand || likedCount >= 2 ||
             topicSignalTotal(phrase, "play") > 0 || topicSignalTotal(phrase, "open") > 0;
         const cls = raw.class || minedTopicClass(phrase, title);
-        let primary = cls === "primary" || evidence;
+        let primary = cls === "primary" || corroborated;
         let existing = state.topics.find(t => normalizeTopic(t.phrase) === phrase);
         let promotedDup = false;
         if (!existing) {
-            // A3-3: a near-duplicate string of an existing topic must not
-            // become a second entry — the SURVIVOR is promoted to like-mined
-            // core with the mined weight, and every downstream sink records
-            // the survivor's phrase so replay dedupes the same way. A mined
-            // phrase with the SAME token set as an existing topic is that
-            // topic (not a side mention of the title), so it keeps core.
             existing = findNearDuplicateTopic(phrase);
             if (existing) {
                 const sa = nearDupSignature(phrase), sb = new Set(nearDupSignature(existing.phrase));
                 if (sa.length && sa.length === sb.size && sa.every(w => sb.has(w))) primary = true;
-                const dupWeight = primary
-                    ? Math.min(16, (LIKE_MINE_BASE_WEIGHT[tier] || LIKE_MINE_BASE_WEIGHT.B) + 2 * Math.min(3, likeCounts[phrase] || 0))
-                    : 6;
-                existing.weight = Math.max(existing.weight || 0, dupWeight);
+                const dupCorroborated = corroborated || !existing.uncorroborated;
+                const dupRes = WGQuality.computeMinedWeightAndRole(tier, primary, dupCorroborated, likeCounts[phrase], LIKE_MINE_BASE_WEIGHT);
+                existing.weight = Math.max(existing.weight || 0, dupRes.weight);
                 if (!EARNED_ORIGINS.includes(existing.origin)) existing.origin = "like-mined";
-                if (primary) {
-                    existing.role = "core";
-                    existing.bornRole = "core";
-                    existing.graduatedAt = Date.now();
-                    // A near-duplicate that reaches primary evidence is earned:
-                    // leaving retiredAt would keep it in the last-resort band.
-                    clearTopicRetirement(existing);
+                if (dupRes.role === "core") {
+                    existing.role = "core"; existing.bornRole = "core"; existing.uncorroborated = false;
+                    existing.graduatedAt = Date.now(); clearTopicRetirement(existing);
                 } else if (!TOPIC_ROLES.includes(existing.role)) {
-                    existing.role = "adjacent";
-                    existing.bornRole = "adjacent";
+                    existing.role = "adjacent"; existing.bornRole = "adjacent";
+                    if (!dupCorroborated) existing.uncorroborated = true;
                 }
                 promotedDup = true;
                 logNearDupMerge(phrase, existing.phrase);
             }
         }
-        // Sink 1: topic pool. Primary evidence enters above the brainstorm cap
-        // (A=10, B=9) and scales with decayed likes (cap 16); a side mention
-        // enters at weight <= 6 so it cannot outrank what the user watches.
-        const base = LIKE_MINE_BASE_WEIGHT[tier] || LIKE_MINE_BASE_WEIGHT.B;
-        const weight = primary ? Math.min(16, base + 2 * Math.min(3, likeCounts[phrase] || 0)) : 6;
+        const placed = WGQuality.computeMinedWeightAndRole(tier, primary, corroborated, likeCounts[phrase], LIKE_MINE_BASE_WEIGHT);
+        const weight = placed.weight;
         const storedPhrase = existing ? existing.phrase : phrase;
         acceptedLabels.push(storedPhrase);
         acceptedTiers[storedPhrase] = tier;
         acceptedClasses[storedPhrase] = primary ? "primary" : "side";
         if (!existing) {
-            // src = which prompt shape produced it (A/B scoring); origin = where
-            // the topic came from (role/weight logic). Two different questions.
-            state.topics.push({ phrase, weight, addedAt: Date.now(), src: _lastContextVariant, origin: "like-mined",
+            state.topics.push({
+                phrase, weight, addedAt: Date.now(), src: _lastContextVariant, origin: "like-mined",
                 ...(intakeEarned && isTooBroadTopic(phrase) ? { earnedAt: Date.now() } : {}),
-                role: primary ? "core" : "adjacent", bornRole: primary ? "core" : "adjacent" });
+                ...(corroborated ? {} : { uncorroborated: true }),
+                role: placed.role, bornRole: placed.role
+            });
             added++;
         } else if (existing.weight > 0) {
             if (existing.weight < weight) existing.weight = weight;
-            // A like just got mined into this topic: that is core evidence, and
-            // it stops being a guess. Preserve an already-earned origin (hand /
-            // engaged) rather than downgrading it; a side mention never demotes
-            // an existing core topic.
             if (!EARNED_ORIGINS.includes(existing.origin)) existing.origin = "like-mined";
-            if (primary && !promotedDup) promoteTopicRole(storedPhrase, "like mined");
+            if (corroborated && existing.uncorroborated) delete existing.uncorroborated;
+            if (placed.role === "core" && !promotedDup) promoteTopicRole(storedPhrase, "like mined");
         }
-        // Place newly mined PRIMARY topics at the FRONT of smartFeedTopicsQueue
-        // so fresh likes shape the very next preload pass instead of waiting
-        // behind 30+ older queued topics. A side label is not grounded in the
-        // liked video, so it is stored (pool + minedVideos) for promotion but
-        // never fetched as a query from here.
-        if (primary) {
-            const existingQueueIdx = state.smartFeedTopicsQueue.indexOf(storedPhrase);
-            if (existingQueueIdx > 0) {
-                state.smartFeedTopicsQueue.splice(existingQueueIdx, 1);
-                state.smartFeedTopicsQueue.unshift(storedPhrase);
-            } else if (existingQueueIdx === -1) {
-                const usedIdx = state.smartFeedUsedTopics.indexOf(storedPhrase);
-                if (usedIdx !== -1) state.smartFeedUsedTopics.splice(usedIdx, 1);
-                state.smartFeedTopicsQueue.unshift(storedPhrase);
-            }
-        }
+        if (primary) WGQuality.enqueueMinedTopic(state.smartFeedTopicsQueue, state.smartFeedUsedTopics, storedPhrase, corroborated);
 
-        // Sink 2: likedTopics — revives graph-based discovery. A-tier primary
-        // only, capped so the seed list stays sharp.
         const normStored = normalizeTopic(storedPhrase);
         if (tier === "A" && primary && !state.likedTopics.some(t => normalizeTopic(t) === normStored)) {
             state.likedTopics.push(storedPhrase);
-            if (state.likedTopics.length > 60) {
-                state.likedTopics = state.likedTopics.slice(-60);
-            }
+            if (state.likedTopics.length > 60) state.likedTopics = state.likedTopics.slice(-60);
         }
     });
 
@@ -12031,7 +12014,21 @@ async function maybeRunExploreDrip() {
             debug("[Explore Drip] no like-mined seed — skipping.");
             return false;
         }
-        const picked = pickExploreDripSeed(likeMined, now);
+        let picked = pickExploreDripSeed(likeMined, now);
+        try {
+            if (typeof fetch === "function") {
+                const profileName = encodeURIComponent(state.currentProfile || "global");
+                const resp = await fetch(`/sync/brain/frontier-seeds?profile=${profileName}`, {
+                    signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined
+                });
+                if (resp && resp.ok) {
+                    const data = await resp.json();
+                    const seeds = Array.isArray(data && data.seeds) ? data.seeds : [];
+                    const valid = seeds.find(s => s && typeof s.topic === "string" && s.topic.trim() && !isBlockedTopicSignal(normalizeTopic(s.topic)));
+                    if (valid) picked = { seed: { phrase: valid.topic.trim() }, mode: "frontier" };
+                }
+            }
+        } catch (_err) { /* fall back to local pickExploreDripSeed */ }
         const seed = picked.seed;
         // Stamp BEFORE the call: a failed expansion must not turn the 1.5 s
         // preload cadence into a daily retry loop against a dead backend.
@@ -12066,14 +12063,14 @@ async function maybeRunExploreDrip() {
 //   proven: YouTube "popularity" (blends watch time; not pure views since
 //           Jan 2026) — the only supply of classic/vintage uploads
 const DISCOVERY_FORMS = {
-    recent: { sp: "CAMSBAgFEAE=", limit: 8 },
-    broad: { sort: "relevance", limit: 10 },
-    depth: { sort: "relevance", limit: 8 },
-    proven: { sort: "views", limit: 6 }
+    recent: { sp: "CAMSBAgFEAE=", limit: 6 },
+    broad: { sort: "relevance", limit: 8 },
+    depth: { sort: "relevance", limit: 10 },
+    proven: { sort: "views", limit: 4 }
 };
 
 // Qualifiers for the "depth" query form when topic policy has no specific facets.
-const DEPTH_QUALIFIERS = ["documentary", "deep dive", "explained", "full process", "start to finish"];
+const DEPTH_QUALIFIERS = ["walkthrough", "lecture", "teardown", "workshop", "documentary", "full process", "deep dive", "behind the scenes"];
 
 function getRandomDepthQualifier() {
     return DEPTH_QUALIFIERS[Math.floor(Math.random() * DEPTH_QUALIFIERS.length)];
@@ -12193,10 +12190,25 @@ function rankScoreFor(v, ctx) {
     else if (v._classification === "OFF_TOPIC") semanticBonus = -40;
     const legacy = (ctx && typeof ctx.legacyScore === "number") ? ctx.legacyScore
         : (typeof v.score === "number" ? v.score : 0);
-    const rankScore = axis.score * 10 + semanticBonus + Math.max(-15, Math.min(15, legacy)) * 0.2;
+    let qualityDelta = typeof v._channelDemote === "number" ? v._channelDemote : 0;
+    if (typeof WGQuality !== "undefined" && WGQuality) {
+        const likedExempt = !!(ctx && ctx.likedChannels && ctx.likedChannels.has((v.channelName || "").toLowerCase()));
+        const trust = (typeof WGChannelTrust !== "undefined" && WGChannelTrust && typeof WGChannelTrust.getChannelTrust === "function")
+            ? WGChannelTrust.getChannelTrust(v.channelId, v.channelName)
+            : null;
+        const trustedExempt = !!(trust && trust.trustScore >= 0.5);
+        const cb = typeof WGQuality.analyzeClickbait === "function"
+            ? WGQuality.analyzeClickbait(v, { likedExempt, trustedExempt })
+            : { score: 0 };
+        const use = typeof WGQuality.scoreUsefulness === "function"
+            ? WGQuality.scoreUsefulness(v, { trust, likedExempt, trustedExempt })
+            : { bonus: 0 };
+        qualityDelta += (use.bonus || 0) * 4 + (trust ? trust.trustScore * 5 : 0) - (cb.score || 0) * 10;
+    }
+    const rankScore = axis.score * 10 + semanticBonus + Math.max(-15, Math.min(15, legacy)) * 0.2 + qualityDelta;
     return {
         rankScore,
-        breakdown: { ...axis.breakdown, classification: v._classification || "heuristic", reason: v._classificationReason }
+        breakdown: { ...axis.breakdown, qualityDelta, classification: v._classification || "heuristic", reason: v._classificationReason }
     };
 }
 
@@ -13263,94 +13275,45 @@ async function fetchVideosForTopic(topic, opts) {
             // scale every form's limit by the topic's role budget (10/8/5).
             const hint = topicFetchHint(topic);
             const lim = base => Math.max(3, Math.round(base * hint.fetchBudget / QUEUE_COMPOSE.fetchBudget.core));
+            // Kick off trusted-channel Web-of-Trust supply concurrently with scraper forms so it adds zero latency.
+            const trustSupplyPromise = (!fast && typeof WGChannelTrust !== "undefined" && WGChannelTrust && typeof WGChannelTrust.fetchTrustedSupplyForTopic === "function")
+                ? WGChannelTrust.fetchTrustedSupplyForTopic(topic, 8).catch(() => [])
+                : null;
             const [recentItems, broadItems, depthItems, provenItems] = fast
                 ? [[], await fetchOne(topic, F.broad, "broad(relevance)", lim(F.broad.limit)), [], []]
-                : await Promise.all([
-                    fetchOne(topic, F.recent, "recent(this-year+popularity)", lim(F.recent.limit)),
-                    fetchOne(topic, F.broad, "broad(relevance)", lim(F.broad.limit)),
-                    fetchOne(depthQuery, F.depth, `depth(${depthQuery})`, lim(F.depth.limit)),
-                    fetchOne(topic, F.proven, "proven(popularity:capped)", lim(F.proven.limit))
-                ]);
+                : (hint.uncorroborated
+                    ? [[], await fetchOne(topic, F.broad, "broad(relevance)", 2), await fetchOne(depthQuery, F.depth, `depth(${depthQuery})`, 2), []]
+                    : await Promise.all([
+                        fetchOne(topic, F.recent, "recent(this-year+popularity)", lim(F.recent.limit)),
+                        fetchOne(topic, F.broad, "broad(relevance)", lim(F.broad.limit)),
+                        fetchOne(depthQuery, F.depth, `depth(${depthQuery})`, lim(F.depth.limit)),
+                        fetchOne(topic, F.proven, "proven(popularity:capped)", lim(F.proven.limit))
+                    ]));
 
-            // Map items to video objects, tagging form + in-form rank for the scorer
-            const mapItems = (items, form) => {
-                const mapped = [];
-                items.forEach((item, idx) => {
-                    if (item.video_id) {
-                        mapped.push({
-                            id: item.video_id,
-                            title: item.title,
-                            channelName: item.channel,
-                            // UC… id from the scraper (added 2026-08-22) — empty only on
-                            // its DuckDuckGo fallback. Real ids make id-based channel
-                            // blocking and graph Channel nodes finally work on discovery.
-                            channelId: item.channel_id || "",
-                            published: item.published_at ? Date.parse(item.published_at) : null,
-                            // Approximate (month/year real, day = today's) — see eraBucketOf.
-                            publishedEstimated: !!item.published_at_estimated,
-                            // First ~200 chars of the results-card snippet; a classifier
-                            // hint, stripped again before the pool is persisted.
-                            description: item.description || "",
-                            duration: item.duration_secs,
-                            viewCount: item.view_count,
-                            // Phase B5: yt-dlp flat fields, consumed by the q lookup
-                            // ahead of the cached /youtube/channel stats.
-                            ...scraperChannelFields(item),
-                            isDiscover: true,
-                            discoveryTopic: topic,
-                            _form: form,
-                            _fetchRank: idx
-                        });
-                    }
-                });
-                return mapped;
-            };
-
-            const recentVideos = mapItems(recentItems, "recent");
-            const broadVideos = mapItems(broadItems, "broad");
-            const depthVideos = mapItems(depthItems, "depth");
-            const provenVideos = mapItems(provenItems, "proven");
-
-            // Interleave forms round-robin so dedupe treats them evenly
-            const interleaved = interleaveArrays(recentVideos, broadVideos, depthVideos, provenVideos);
-
-            // Deduplicate by video id
+            const mapItems = (items, form) => WGChannelTrust.mapDiscoveryScraperItems(items, form, topic, scraperChannelFields);
+            const interleaved = interleaveArrays(
+                mapItems(recentItems, "recent"), mapItems(broadItems, "broad"),
+                mapItems(depthItems, "depth"), mapItems(provenItems, "proven")
+            );
             const seenIds = new Set();
-            interleaved.forEach(v => {
-                if (!seenIds.has(v.id)) {
-                    seenIds.add(v.id);
-                    videos.push(v);
-                }
-            });
+            interleaved.forEach(v => { if (!seenIds.has(v.id)) { seenIds.add(v.id); videos.push(v); } });
 
-            // Music-topic supply shaping: a genre query also surfaces gossip
-            // channels, so add up to two artist/track queries from the user's
-            // music seeds beside the generic forms (which stay as the
-            // exploration fallback). Filed under this topic, tagged "music".
-            // Fast (cold-start) fetches skip it: those are extra scraper calls.
             if (!fast && isMusicDiscoveryTopic(topic)) {
                 const musicQueries = musicSupplyQueriesForTopic(topic);
                 const musicBatches = await Promise.all(musicQueries.map(q => fetchMusicVideosForQuery(q)));
                 let musicAdded = 0;
                 musicBatches.forEach(batch => (batch || []).forEach(v => {
                     if (!v || !v.id || seenIds.has(v.id)) return;
-                    seenIds.add(v.id);
-                    v.discoveryTopic = topic;
-                    videos.push(v);
-                    musicAdded++;
+                    seenIds.add(v.id); v.discoveryTopic = topic; videos.push(v); musicAdded++;
                 }));
                 debug(`[Smart Feed Fetch] music supply for "${topic}": +${musicAdded} from ${JSON.stringify(musicQueries)}`);
             }
-
+            if (trustSupplyPromise && typeof WGChannelTrust !== "undefined") {
+                WGChannelTrust.mergeTrustedVideos(videos, seenIds, await trustSupplyPromise, topic);
+            }
             if (videos.length > 0) {
                 success = true;
-                const formBreakdown = {
-                    recent: videos.filter(v => v._form === "recent").length,
-                    broad: videos.filter(v => v._form === "broad").length,
-                    depth: videos.filter(v => v._form === "depth").length,
-                    proven: videos.filter(v => v._form === "proven").length
-                };
-                debug(`[Smart Feed Fetch] Total unique videos for "${topic}": ${videos.length} (recent:${formBreakdown.recent}, broad:${formBreakdown.broad}, depth:${formBreakdown.depth}, proven:${formBreakdown.proven})`);
+                debug(`[Smart Feed Fetch] Total unique videos for "${topic}": ${videos.length}`);
             }
         } catch (err) {
             console.error(`[Smart Feed Fetch] Scraper fetch failed for "${topic}":`, err);
@@ -13422,7 +13385,8 @@ function createDiscoveryGateContext(videos, topic, policy, opts) {
         }
     });
     const spamLikedChannels = new Set(getLikedChannelAffinity().keys());
-    const channelProfiles = buildChannelProfiles(videos);
+    const unblockedForProfiles = (videos || []).filter(v => v && !isChannelBlocked(v.channelId, v.channelName));
+    const channelProfiles = buildChannelProfiles(unblockedForProfiles);
     rememberChannelProfiles(channelProfiles);
     const gossipMusicTopic = isMusicDiscoveryTopic(topic);
     const gossipMusicArtists = new Set((getMusicSeeds().artists || []).map(compactArtistName).filter(Boolean));
@@ -13443,8 +13407,20 @@ function createDiscoveryGateContext(videos, topic, policy, opts) {
         channelQuality: buildChannelQuality(), channelPoolStats: buildChannelPoolStats(),
         channelProfiles, gossipMusicTopic, likedChannelSupply: !!(opts && opts.likedChannelSupply),
         gossipMusicArtists, gossipVerdicts: new Map(), topicSubjectSet, relevanceGate,
-        topicMismatchDropped: 0, rowByVideo, rowFor, rejectCandidate
+        topicMismatchDropped: 0, rowByVideo, rowFor, rejectCandidate,
+        ambiguousProfiles: new Map()
     };
+}
+
+function evictDroppedAuditChannels(droppedKeys) {
+    if (!droppedKeys.size || !Array.isArray(state.smartFeedSuggestionPool)) return;
+    const before = state.smartFeedSuggestionPool.length;
+    state.smartFeedSuggestionPool = state.smartFeedSuggestionPool.filter(pv => {
+        const k1 = String(pv.channelId || "").trim().toLowerCase();
+        const k2 = String(pv.channelName || "").trim().toLowerCase();
+        return !droppedKeys.has(k1) && !droppedKeys.has(k2);
+    });
+    if (state.smartFeedSuggestionPool.length !== before) saveSmartFeedSuggestionPool();
 }
 
 function checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedChannel) {
@@ -13454,11 +13430,16 @@ function checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedCh
     }
     const profile = ctx.channelProfiles[channelProfileKey(v)];
     if (!profile || likedExempt || blockedChannel) return true;
+    const trust = typeof WGChannelTrust !== "undefined" ? WGChannelTrust.getChannelTrust(v.channelId, v.channelName) : null;
+    const trustedExempt = !!(trust && trust.trustScore >= 0.5);
     let verdict = ctx.gossipVerdicts.get(profile);
     if (!verdict) { verdict = shouldDropGossipChannel(profile, ctx.topic, { likedExempt, musicTopic: ctx.gossipMusicTopic, musicArtists: ctx.gossipMusicArtists }); ctx.gossipVerdicts.set(profile, verdict); }
-    const gossipScope = ctx.gossipMusicTopic || verdict.evidence.brandHit === 1;
-    if (verdict.drop && gossipScope) { ctx.spamDropped["channel-gossip"] = (ctx.spamDropped["channel-gossip"] || 0) + 1; ctx.rejectCandidate(v, "channel-gossip", verdict); return false; }
-    if (gossipScope && !verdict.evidence.exempt && verdict.evidence.userNegative) { ctx.spamDropped["channel-gossip-similar"] = (ctx.spamDropped["channel-gossip-similar"] || 0) + 1; ctx.rejectCandidate(v, "channel-gossip-similar", verdict); return false; }
+    if (verdict.drop && (ctx.gossipMusicTopic || verdict.evidence.brandHit === 1)) { ctx.spamDropped["channel-gossip"] = (ctx.spamDropped["channel-gossip"] || 0) + 1; ctx.rejectCandidate(v, "channel-gossip", verdict); return false; }
+    if (!trustedExempt && !verdict.evidence.exempt && verdict.evidence.userNegative) { ctx.spamDropped["channel-gossip-similar"] = (ctx.spamDropped["channel-gossip-similar"] || 0) + 1; ctx.rejectCandidate(v, "channel-gossip-similar", verdict); return false; }
+    if (typeof WGQuality !== "undefined") {
+        const qGate = WGQuality.evaluateChannelQualityGate(v, profile, { likedExempt, trustedExempt, trust, ambiguousProfiles: ctx.ambiguousProfiles });
+        if (qGate.drop) { ctx.spamDropped[qGate.reason] = (ctx.spamDropped[qGate.reason] || 0) + 1; ctx.rejectCandidate(v, qGate.reason); return false; }
+    }
     return true;
 }
 
@@ -13488,9 +13469,9 @@ function checkDiscoveryContentGates(v, ctx, likedExempt, blockedChannel) {
 }
 
 function discoveryQualityFloorReason(v, ctx, likedExempt) {
-    if (!v || likedExempt || ctx.gossipMusicTopic || ctx.likedChannelSupply || v._form === "liked-channel" || v._form === "liked-channel-finance") return null;
+    if (!v || likedExempt || ctx.gossipMusicTopic || ctx.likedChannelSupply || v._form === "liked-channel" || v._form === "liked-channel-finance" || v._form === "trusted-channel") return null;
     const dur = Number(v.duration);
-    if (Number.isFinite(dur) && dur > 0 && dur < 45) return "micro-clip";
+    if (Number.isFinite(dur) && dur > 0 && dur < 60) return "micro-clip";
     const views = Number(v.viewCount), pub = normalizeTimestamp(Number(v.published));
     if (Number.isFinite(views) && views > 0 && views < 500 && Number.isFinite(pub) && pub > 0 && (Date.now() - pub) / 86400e3 > 30) return "low-view-stale";
     return null;
@@ -13501,6 +13482,12 @@ function evaluateDiscoveryVideoGate(v, ctx) {
     if (spamReason) { ctx.spamDropped[spamReason] = (ctx.spamDropped[spamReason] || 0) + 1; ctx.rejectCandidate(v, spamReason); return false; }
     const chanName = (v.channelName || "").toLowerCase();
     const likedExempt = ctx.spamLikedChannels.has(chanName);
+    const trust = typeof WGChannelTrust !== "undefined" ? WGChannelTrust.getChannelTrust(v.channelId, v.channelName) : null;
+    if (typeof WGQuality !== "undefined" && WGQuality.shouldRejectDiscoveryVideo(v, likedExempt, trust)) {
+        ctx.spamDropped.clickbait = (ctx.spamDropped.clickbait || 0) + 1;
+        ctx.rejectCandidate(v, "clickbait");
+        return false;
+    }
     const floorReason = discoveryQualityFloorReason(v, ctx, likedExempt);
     if (floorReason) { ctx.spamDropped[floorReason] = (ctx.spamDropped[floorReason] || 0) + 1; ctx.rejectCandidate(v, floorReason); return false; }
     const cq = (v.channelId && ctx.channelQuality.get(v.channelId)) || (chanName && ctx.channelQuality.get(chanName)) || null;
@@ -13522,6 +13509,7 @@ function evaluateDiscoveryVideoGate(v, ctx) {
 
 function rankAndSortDiscoverySurvivors(kept, ctx) {
     scheduleLateClassification(ctx.topic, kept.slice(0, 30));
+    if (typeof WGQuality !== "undefined") WGQuality.scheduleQualityChannelAudit(ctx.ambiguousProfiles, evictDroppedAuditChannels);
 
     const likedChannels = ctx.spamLikedChannels;
     kept.forEach(v => {
@@ -13594,7 +13582,7 @@ function buildChannelPoolStats() {
 // user already liked cannot be spam channels. Runs only from the pool-fill
 // path (never per topic), max 3 channels per run, 6 h per-channel cache.
 const LIKED_CHANNEL_SUPPLY_TTL_MS = 6 * 3600e3;
-const LIKED_CHANNEL_SUPPLY_MAX_CHANNELS = 3;
+const LIKED_CHANNEL_SUPPLY_MAX_CHANNELS = 5;
 const LIKED_CHANNEL_SUPPLY_MAX_UPLOADS = 6;
 // Option B: finance-trusted liked channels get the larger budget (5 channels
 // / 8 uploads); every other channel keeps today's 3 x 6.

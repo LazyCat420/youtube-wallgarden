@@ -70,6 +70,8 @@
     function taxonomy() { return globalScope().WGTaxonomy || null; }
     function eraWindow() { return globalScope().WGEraWindow || null; }
     function personalizer() { return globalScope().WGDiscoverPersonalize || null; }
+    function qualityModule() { return globalScope().WGQuality || null; }
+    function trustModule() { return globalScope().WGChannelTrust || null; }
 
     function storageKey(baseKey) {
         var getProfileKey = appFunction("getProfileKey");
@@ -202,51 +204,37 @@
             } else if (taxonomyModule.categories && typeof taxonomyModule.categories === "object") {
                 rawCategories = Object.keys(taxonomyModule.categories).map(function (key) {
                     var value = taxonomyModule.categories[key];
-                    if (value && typeof value === "object") {
-                        return Object.assign({ id: key }, value);
-                    }
-                    return { id: key, label: String(value || key) };
+                    return (value && typeof value === "object") ? Object.assign({ id: key }, value) : { id: key, label: String(value || key) };
                 });
             }
         }
-        var categories = [];
-        rawCategories.forEach(function (rawCategory, i) {
-            var category = normalizeCategory(rawCategory, "cat-" + i);
-            if (category) categories.push(category);
-        });
+        var categories = rawCategories.map(function (c, i) { return normalizeCategory(c, "cat-" + i); }).filter(Boolean);
         var base = categories.length ? categories : DEFAULT_CATEGORIES.map(normalizeCategory);
         var customs = state && Array.isArray(customCategories) ? customCategories : [];
-        if (!customs.length) return base;
+        var dynamics = Array.isArray(dynamicClusterCategories) ? dynamicClusterCategories : [];
+        if (!customs.length && !dynamics.length) return base;
         var seen = Object.create(null);
         base.forEach(function (c) { seen[c.id] = 1; });
         var merged = base.slice();
+        dynamics.forEach(function (rawDyn, idx) {
+            var norm = normalizeCategory(rawDyn, "cluster-" + idx);
+            if (norm && !seen[norm.id]) { norm.dynamic = true; seen[norm.id] = 1; merged.push(norm); }
+        });
         customs.forEach(function (rawCustom, idx) {
             var norm = normalizeCategory(Object.assign({ custom: true }, rawCustom), "custom-" + idx);
-            if (norm && !seen[norm.id]) {
-                seen[norm.id] = 1;
-                merged.push(norm);
-            }
+            if (norm && !seen[norm.id]) { seen[norm.id] = 1; merged.push(norm); }
         });
         return merged;
     }
 
     function findCategory(categoryId) {
         var id = String(categoryId || "");
-        if (!id) return null;
-        var categories = categoryList();
-        for (var i = 0; i < categories.length; i += 1) {
-            if (categories[i].id === id) return categories[i];
-        }
-        return null;
+        return id ? (categoryList().find(function (c) { return c.id === id; }) || null) : null;
     }
 
     function findSub(category, subId) {
-        if (!category || !subId) return null;
-        var subs = Array.isArray(category.subs) ? category.subs : [];
-        for (var i = 0; i < subs.length; i += 1) {
-            if (subs[i].id === subId) return subs[i];
-        }
-        return null;
+        if (!category || !subId || !Array.isArray(category.subs)) return null;
+        return category.subs.find(function (s) { return s.id === subId; }) || null;
     }
 
     /* WGTaxonomy may expose per-category queries several ways; try them all
@@ -295,6 +283,8 @@
     var activeRange = null;
     var activeSearchQuery = "";
     var customCategories = [];
+    var dynamicClusterCategories = [];
+    var rankedSubsByCategory = Object.create(null);
     var boostedMap = {};
     var loadSeq = 0;
     var activePaging = createEmptyPaging();
@@ -455,6 +445,13 @@
             if (subQueries.length) {
                 return (typeof limit === "number" && limit > 0) ? subQueries.slice(0, limit) : subQueries;
             }
+        }
+        var preferredSubs = (rankedSubsByCategory && rankedSubsByCategory[categoryId]) || [];
+        if (category && preferredSubs.length) {
+            preferredSubs.forEach(function (sid) {
+                var matchedSub = findSub(category, sid);
+                if (matchedSub && Array.isArray(matchedSub.queries)) normalizeQueries(matchedSub.queries).forEach(pushDefault);
+            });
         }
         defaultQueriesFor(category, categoryId).forEach(pushDefault);
         if (stateRef && stateRef.customTopics && Array.isArray(stateRef.customTopics[categoryId])) {
@@ -1022,7 +1019,11 @@
         var all = categoryList();
         var pers = personalizer();
         if (pers && typeof pers.rankCategoriesForProfile === "function") {
-            var grouped = pers.rankCategoriesForProfile(all, profileSignals());
+            var grouped = pers.rankCategoriesForProfile(all.filter(function (c) { return !c.dynamic; }), profileSignals());
+            dynamicClusterCategories = Array.isArray(grouped.dynamicClusters) ? grouped.dynamicClusters : [];
+            rankedSubsByCategory = Object.create(null);
+            (grouped.pickedForYou || []).forEach(function (e) { if (e && e.category && Array.isArray(e.rankedSubIds)) rankedSubsByCategory[e.category.id] = e.rankedSubIds; });
+            appendCategorySection(host, "Your Clusters", "Built from your corroborated likes", dynamicClusterCategories);
             appendCategorySection(host, "Picked for You", "Based on your likes, topics & searches", grouped.pickedForYou);
             appendCategorySection(host, "Your Categories", "Custom categories you added", grouped.customCategories);
             appendCategorySection(
@@ -1156,41 +1157,22 @@
         setText(elById("discover-topic-status"), message);
     }
 
-    /* Videos inside the active era range whose key is not in seenKeys yet;
-       marks each returned video's key as seen. */
     function takeUnseenInRange(videos, seenKeys) {
-        var fresh = [];
-        (Array.isArray(videos) ? videos : []).forEach(function (video) {
-            if (!video || !eraMatches(video, activeRange)) return;
-            var key = videoKey(video);
-            if (!key || seenKeys[key]) return;
-            seenKeys[key] = 1;
-            fresh.push(video);
-        });
-        return fresh;
+        var qm = qualityModule();
+        var list = (qm && typeof qm.filterAndRankDiscoverVideos === "function")
+            ? qm.filterAndRankDiscoverVideos(videos, { eraMatches: function (v) { return eraMatches(v, activeRange); }, isBlocked: appFunction("isChannelBlocked"), appState: globalScope().state, trustMod: trustModule() })
+            : (Array.isArray(videos) ? videos : []).filter(function (v) { return eraMatches(v, activeRange); });
+        return list.filter(function (v) { var k = videoKey(v); if (!k || seenKeys[k]) return false; seenKeys[k] = 1; return true; });
     }
 
     function prependFreshVideos(categoryId, videos) {
-        // The grid shows state.selectedCategory; never draw another one into it.
         if (state.selectedCategory !== categoryId) return [];
         var grid = elById("discover-grid");
-        var cachedVideos = state.cache && Array.isArray(state.cache[categoryId]) ? state.cache[categoryId] : [];
         var seenKeys = Object.create(null);
-        cachedVideos.forEach(function (video) {
-            var key = videoKey(video);
-            if (key) seenKeys[key] = 1;
-        });
-        if (activePaging && activePaging.seenKeys) {
-            Object.keys(activePaging.seenKeys).forEach(function (key) {
-                seenKeys[key] = 1;
-            });
-        }
+        ((state.cache && state.cache[categoryId]) || []).forEach(function (v) { var k = videoKey(v); if (k) seenKeys[k] = 1; });
+        if (activePaging && activePaging.seenKeys) Object.keys(activePaging.seenKeys).forEach(function (k) { seenKeys[k] = 1; });
         var fresh = takeUnseenInRange(videos, seenKeys);
-        if (grid && fresh.length) {
-            clearSkeletons(grid);
-            appendVideos(grid, fresh, true);
-            renderDetailBar(countGridCards(grid));
-        }
+        if (grid && fresh.length) { clearSkeletons(grid); appendVideos(grid, fresh, true); renderDetailBar(countGridCards(grid)); }
         return fresh;
     }
 
@@ -1857,6 +1839,8 @@
         activeRange = null;
         activeSearchQuery = "";
         customCategories = [];
+        dynamicClusterCategories = [];
+        rankedSubsByCategory = Object.create(null);
         boostedMap = {};
         activePaging = createEmptyPaging();
         loadSeq += 1;

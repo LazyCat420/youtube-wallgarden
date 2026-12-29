@@ -30,7 +30,7 @@
 // or topic, extend the array below and keep validate() green.
 
 var WG_TAXONOMY = {
-  version: 1,
+  version: 2,
   categories: [
     {
       id: "music-videos",
@@ -58,6 +58,7 @@ var WG_TAXONOMY = {
         { id: "endurance-training", label: "Endurance Training", queries: ["marathon training plan week", "cycling ftp intervals workout"] },
         { id: "sports-documentaries", label: "Sports Documentaries", queries: ["olympic athlete comeback story", "sports dynasty documentary"] },
         { id: "basketball-skills", label: "Basketball Skills", queries: ["basketball shooting form breakdown", "point guard dribbling drills"] },
+        { id: "skateboarding", label: "Skateboarding", queries: ["skateboarding video part thrasher", "vert skateboarding trick breakdown"] },
       ],
     },
     {
@@ -70,7 +71,7 @@ var WG_TAXONOMY = {
         { id: "speedruns", label: "Speedruns", queries: ["speedrun world record attempt", "glitchless speedrun tutorial"] },
         { id: "game-reviews", label: "Reviews & Retrospectives", queries: ["indie game hidden gem review", "retro game retrospective review"] },
         { id: "game-dev", label: "Game Development", queries: ["godot game development devlog", "unity shader tutorial beginner"] },
-        { id: "retro-games", label: "Retro Games", queries: ["nintendo 64 longplay", "sega genesis games ranked"] },
+        { id: "retro-games", label: "Retro Games", queries: ["retro console hardware architecture", "classic game development postmortem"] },
         { id: "esports", label: "Esports", queries: ["fighting game tournament grand finals", "counter strike pro match analysis"] },
       ],
     },
@@ -155,7 +156,8 @@ var WG_TAXONOMY = {
         { id: "hardware", label: "Hardware", queries: ["pc build cable management guide", "raspberry pi home server setup", "mechanical keyboard switch comparison"] },
         { id: "retro-computing", label: "Retro Computing", queries: ["commodore 64 restoration project", "ms-dos gaming setup", "apple ii software demo"] },
         { id: "security", label: "Security", queries: ["capture the flag walkthrough beginner", "phishing simulation analysis"] },
-        { id: "machine-learning", label: "Machine Learning", queries: ["transformer neural network explained", "fine tune llm locally"] },
+        { id: "machine-learning", label: "Machine Learning", queries: ["llm inference architecture benchmark", "transformer neural network lecture", "local llm quantization benchmark"] },
+        { id: "graphics-rendering", label: "Graphics & Shaders", queries: ["real-time rendering pipeline walkthrough", "shader programming tutorial", "3d pixel art rendering"] },
       ],
     },
     {
@@ -184,6 +186,20 @@ var WG_TAXONOMY = {
         { id: "languages", label: "Languages", queries: ["comprehensible input spanish beginner", "japanese kanji study method"] },
         { id: "economics", label: "Economics", queries: ["microeconomics supply demand lecture", "game theory examples everyday"] },
         { id: "philosophy", label: "Philosophy", queries: ["stoicism practical exercises", "ethics trolley problem variations"] },
+      ],
+    },
+    {
+      id: "craft-and-making",
+      label: "Craft & Making",
+      icon: "🛠️",
+      blurb: "Living soil, ceramics, woodworking, machining and hands-on fabrication.",
+      get queries() { return WGTaxonomy.categoryQueries(this.id); },
+      subs: [
+        { id: "living-soil", label: "Gardening & Living Soil", queries: ["living soil organic amendments gardening", "no till garden bed compost"] },
+        { id: "ceramics-pottery", label: "Ceramics & Pottery", queries: ["ceramic slipcasting process studio", "raku kiln reduction firing"] },
+        { id: "woodworking", label: "Woodworking", queries: ["japanese joinery hand tools workshop", "furniture making start to finish"] },
+        { id: "machining-fabrication", label: "Machining & Fabrication", queries: ["manual lathe machining teardown", "diy motion control camera robot"] },
+        { id: "electronics-making", label: "Electronics & Robotics", queries: ["pcb design soldering walkthrough", "embedded hardware build log"] },
       ],
     },
   ],

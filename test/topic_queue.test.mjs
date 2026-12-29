@@ -479,11 +479,14 @@ console.log("Running Topic Queue Tests...\n");
   }
   assert.strictEqual(drafted, 2, "drafted on exactly the 2 due ticks of 8");
 
-  // A fresh like runs the like-mine filter, which drops pending brainstorm
+  // A corroborated like runs the like-mine filter, which drops pending brainstorm
   // guesses. The drafted probe is one, and must still be there to be fetched.
   state.smartFeedTopicsQueue = dueSlate.slice();
   assert.ok(dueSlate.some(p => p.startsWith("glaze adjacent")), "fixture slate holds other brainstorm guesses");
-  state.ratingStates = { lk1: { r: 5, t: now, v: { id: "lk1", title: "Raku Firing Night" } } };
+  state.ratingStates = {
+    lk0: { r: 5, t: now - 1000, v: { id: "lk0", title: "Raku Firing Basics", matchedTopics: ["raku firing"] } },
+    lk1: { r: 5, t: now, v: { id: "lk1", title: "Raku Firing Night" } }
+  };
   get("applyMinedTopics")("lk1", [{ topic: "raku firing", tier: "A" }]);
   assert.ok(state.smartFeedTopicsQueue.includes("pottery making"), "the probe survives the like-mine filter");
   assert.ok(!state.smartFeedTopicsQueue.some(p => p.startsWith("glaze adjacent")), "the filter still dropped the other guesses");

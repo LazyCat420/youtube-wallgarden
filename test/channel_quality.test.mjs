@@ -125,7 +125,7 @@ console.log("Running Channel Quality Tests...\n");
   const video = (over) => Object.assign({ id: "x", title: "a joinery video", channelName: "Nice Channel", channelId: "UCnice", viewCount: 10000, duration: 600, published: now - 100 * DAY }, over);
   const ctxBase = { topic: "joinery", likedChannels: new Set(), likeCounts: {} };
   const a0 = scoreDiscoveryVideo(video(), ctxBase).breakdown.authority;
-  near(a0, 0.35 * (Math.log10(10000) / 6.5), "baseline authority unchanged when ctx has no map");
+  near(a0, 0.35, "specialist sweet-spot baseline authority at 10k views");
 
   const rec = { channelId: "UCnice", name: "nice channel", baseQ: 0.6, subs: 200000, verified: true };
   const a1 = scoreDiscoveryVideo(video(), { ...ctxBase, channelQuality: new Map([["UCnice", rec]]) }).breakdown.authority;
@@ -136,7 +136,7 @@ console.log("Running Channel Quality Tests...\n");
   near(a2 - a0, 0.25 * 0.6, "video channelSubs/channelVerified override the cached record");
 
   const recBad = { channelId: "UCnice", name: "nice channel", baseQ: -0.9, subs: 0, verified: false };
-  const a3 = scoreDiscoveryVideo(video(), { ...ctxBase, channelQuality: new Map([["UCnice", recBad]]) }).breakdown.authority;
+  const a3 = scoreDiscoveryVideo(video({ viewCount: 100 }), { ...ctxBase, channelQuality: new Map([["UCnice", recBad]]) }).breakdown.authority;
   assert.strictEqual(a3, 0, "authority clamped at 0 (no negative authority)");
   console.log("✅ B3 authority: 0.25*q term, live-field override, [0,1] clamp");
 }

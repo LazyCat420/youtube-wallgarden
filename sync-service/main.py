@@ -50,6 +50,11 @@ from brain_graph import (
     ground_topics_algorithmically,
     rank_brain_topics,
 )
+from channel_trust import (
+    build_trust_summary,
+    query_trusted_channels,
+    refresh_trust_graph,
+)
 from feed_candidates import record_candidates
 from signal_merge import _as_epoch_ms, _merge_topic_signals
 
@@ -475,6 +480,29 @@ def post_brain_reject_facet(body: dict = Body(default={})):
         return updates, facet_result
 
     return _mutate_state_doc(_apply_reject)
+
+
+@app.get("/sync/trust/graph")
+def get_trust_graph():
+    """Return cached Channel Web-of-Trust summary + top trusted channels."""
+    doc = _load_state_doc()
+    return build_trust_summary(doc)
+
+
+@app.get("/sync/trust/channels")
+def get_trust_channels(topic: str = "", limit: int = 12, hn: bool = True):
+    """Return trusted channels and cached/HN high-signal videos for `topic`."""
+    doc = _load_state_doc()
+    return query_trusted_channels(doc, topic=topic, limit=limit, include_hn=hn)
+
+
+@app.post("/sync/trust/refresh")
+def post_trust_refresh(body: dict = Body(default={})):
+    """Trigger a bounded refresh of the Channel Web-of-Trust cache."""
+    doc = _load_state_doc()
+    raw_topics = (body or {}).get("topics")
+    topics = [t for t in raw_topics if isinstance(t, str)] if isinstance(raw_topics, list) else []
+    return refresh_trust_graph(doc, topic_hints=topics)
 
 
 # Discovery-feed candidate ledger. The dashboard posts one row per candidate

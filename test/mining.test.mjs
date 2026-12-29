@@ -57,6 +57,7 @@ const ctx = {
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(new URL("../app/qualityScoring.js", import.meta.url), "utf8"), ctx);
 vm.runInContext(src, ctx);
 
 const get = (name) => vm.runInContext(name, ctx);
@@ -103,10 +104,10 @@ extractResponses = [{
 }];
 await mineLikedVideosIntoTopics();
 
-// Sink 1: topic pool with the like-mined band (A=10, B=9), above the brainstorm cap
+// Sink 1: 2-evidence rule — single uncorroborated like enters adjacent at A=7, B=6
 const pool = Object.fromEntries(S.topics.map(t => [t.phrase, t.weight]));
-assert.strictEqual(pool["one man sawmill"], 10, "A-tier mined topic enters at 10");
-assert.strictEqual(pool["machine restoration"], 9, "B-tier mined topic enters at 9");
+assert.strictEqual(pool["one man sawmill"], 7, "uncorroborated A-tier mined topic enters at 7");
+assert.strictEqual(pool["machine restoration"], 6, "uncorroborated B-tier mined topic enters at 6");
 assert.ok(!("burned niche" in pool), "burned topic never re-enters");
 assert.ok(S.smartFeedTopicsQueue.includes("one man sawmill"), "mined topic queued");
 // Sink 2: likedTopics gets A-tier only
@@ -185,8 +186,13 @@ console.log("✅ grounding REAL: +2 evidence bonus");
   assert.strictEqual(collectUnminedLikes().some(x => x.id === "vid1"), true, "cleared like is eligible again");
   // A label grounded in vid1's title ("I Built a Sawmill From an Old Bandsaw").
   get("applyMinedTopics")("vid1", [{ topic: "bandsaw sawmill", tier: "A", weight: 8 }]);
-  assert.strictEqual(S.smartFeedTopicsQueue[0], "bandsaw sawmill", "mined topic placed at index 0 of queue");
-  console.log("✅ newly mined topics unshift to front of queue; clearFailedLikeExtractionsOnce recovers poisoned likes");
+  assert.ok(S.smartFeedTopicsQueue.includes("bandsaw sawmill"), "uncorroborated mined topic is queued");
+  assert.strictEqual(S.smartFeedTopicsQueue[0], "older queued 1", "single uncorroborated like does not hijack slot 0");
+  // A second like in the same topic corroborates it and fronts it at index 0.
+  S.ratingStates.vid1b = { r: 5, t: 105, v: { title: "Bandsaw Sawmill Blade Alignment", channelName: "Sawyer" } };
+  get("applyMinedTopics")("vid1b", [{ topic: "bandsaw sawmill", tier: "A", weight: 8 }]);
+  assert.strictEqual(S.smartFeedTopicsQueue[0], "bandsaw sawmill", "corroborated mined topic placed at index 0 of queue");
+  console.log("✅ uncorroborated mined topics queue behind existing work; corroborated topics unshift to front");
 }
 
 // ── 7. only grounded (primary) mined labels are fetched as queries ─
@@ -198,7 +204,7 @@ console.log("✅ grounding REAL: +2 evidence bonus");
     { topic: "bandsaw sawmill", tier: "A", weight: 8 },
     { topic: "beekeeping basics", tier: "A", weight: 8 },
   ]);
-  assert.strictEqual(S.smartFeedTopicsQueue[0], "bandsaw sawmill", "primary label queued at the front");
+  assert.ok(S.smartFeedTopicsQueue.includes("bandsaw sawmill"), "primary label is queued");
   assert.ok(!S.smartFeedTopicsQueue.includes("beekeeping basics"), "side label is not queued");
   const side = S.topics.find(t => t.phrase === "beekeeping basics");
   assert.ok(side, "side label still stored in the topic pool for promotion");

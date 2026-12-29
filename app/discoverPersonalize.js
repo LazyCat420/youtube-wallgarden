@@ -6,8 +6,9 @@
  * publishing `window.WGDiscoverPersonalize` so `node:vm` tests can boot it
  * bare alongside `app/taxonomy.js` and `app/discoverFeed.js`.
  */
-(function (root) {
+{
     "use strict";
+    const root = typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : {});
 
     var MAX_CUSTOM_CATEGORIES = 25;
     var MAX_SUBS_PER_CUSTOM_CATEGORY = 15;
@@ -16,7 +17,16 @@
         the: 1, and: 1, for: 1, with: 1, from: 1, that: 1, this: 1, your: 1,
         into: 1, over: 1, how: 1, guide: 1, tutorial: 1, explained: 1, review: 1,
         video: 1, videos: 1, best: 1, full: 1, live: 1, new: 1, all: 1, more: 1,
-        news: 1, analysis: 1, breakdown: 1, beginners: 1, beginner: 1, tips: 1
+        news: 1, analysis: 1, breakdown: 1, beginners: 1, beginner: 1, tips: 1,
+        city: 1, local: 1, open: 1, deep: 1, high: 1, form: 1, safety: 1,
+        time: 1, set: 1, series: 1, system: 1, systems: 1, techniques: 1,
+        technique: 1, method: 1, methods: 1, animation: 1, organic: 1,
+        history: 1, culture: 1, science: 1, study: 1, research: 1, style: 1,
+        story: 1, stories: 1, part: 1, make: 1, making: 1, build: 1, building: 1,
+        world: 1, modern: 1, classic: 1, old: 1, real: 1, free: 1, pro: 1,
+        day: 1, life: 1, work: 1, working: 1, short: 1, long: 1, music: 1,
+        game: 1, games: 1, tools: 1, tool: 1, official: 1, clips: 1,
+        comparison: 1, industry: 1, takes: 1, lore: 1, room: 1, first: 1
     });
 
     function tokenize(text) {
@@ -251,9 +261,20 @@
         var tokenWeights = Object.create(null);
         var phrases = [];
         var seenPhrase = Object.create(null);
+        var excluded = Object.create(null);
+        if (signals && typeof signals === "object") {
+            (Array.isArray(signals.ignoredTopics) ? signals.ignoredTopics : []).forEach(function (p) {
+                var k = String(p || "").trim().toLowerCase();
+                if (k) excluded[k] = 1;
+            });
+            (Array.isArray(signals.burnedTopics) ? signals.burnedTopics : []).forEach(function (p) {
+                var k = String(p || "").trim().toLowerCase();
+                if (k) excluded[k] = 1;
+            });
+        }
         function ingest(text, weight) {
             var clean = String(text || "").trim().toLowerCase();
-            if (!clean) return;
+            if (!clean || excluded[clean]) return;
             if (!seenPhrase[clean]) {
                 seenPhrase[clean] = 1;
                 phrases.push({ text: clean, weight: weight });
@@ -266,21 +287,23 @@
         if (!signals || typeof signals !== "object") return { tokenWeights: tokenWeights, phrases: phrases };
         (Array.isArray(signals.topics) ? signals.topics : []).forEach(function (t) {
             if (!t) return;
+            if (typeof t === "object" && t.retiredAt) return;
             var phrase = typeof t === "string" ? t : t.phrase;
             if (typeof t === "object" && typeof t.weight === "number") {
                 if (!Number.isFinite(t.weight) || t.weight <= 0) return;
             }
-            var w = typeof t === "object" && Number.isFinite(t.weight) ? Math.min(12, t.weight) : 4;
-            ingest(phrase, w);
+            var baseW = typeof t === "object" && Number.isFinite(t.weight) ? Math.min(12, t.weight) : 4;
+            var mult = (typeof t === "object" && t.uncorroborated) ? 0.5 : (typeof t === "object" && t.role === "core" ? 1.4 : 1);
+            ingest(phrase, baseW * mult);
         });
         (Array.isArray(signals.likedTopics) ? signals.likedTopics : []).forEach(function (p) {
-            ingest(p, 6);
+            ingest(p, 5);
         });
         (Array.isArray(signals.searchHistory) ? signals.searchHistory : []).slice(-30).forEach(function (q) {
             ingest(q, 3);
         });
         (Array.isArray(signals.likedTitles) ? signals.likedTitles : []).slice(-40).forEach(function (title) {
-            ingest(title, 1.5);
+            ingest(title, 1.2);
         });
         return { tokenWeights: tokenWeights, phrases: phrases };
     }
@@ -288,8 +311,7 @@
     function scoreCategory(category, interest) {
         var score = 0;
         var matchedMap = Object.create(null);
-        var matchedSubIds = [];
-        var subSeen = Object.create(null);
+        var subScores = Object.create(null);
 
         function scoreText(text, multiplier, subId) {
             var lower = String(text || "").toLowerCase();
@@ -304,7 +326,7 @@
                 if (w) {
                     score += w * multiplier;
                     matchedMap[tok] = Math.max(matchedMap[tok] || 0, w * multiplier);
-                    if (subId && !subSeen[subId]) { subSeen[subId] = 1; matchedSubIds.push(subId); }
+                    if (subId) subScores[subId] = (subScores[subId] || 0) + w * multiplier;
                 }
             }
             for (var j = 0; j < interest.phrases.length; j += 1) {
@@ -312,29 +334,71 @@
                 if (p.text.length >= 4 && lower.indexOf(p.text) !== -1) {
                     score += p.weight * 1.5 * multiplier;
                     matchedMap[p.text] = Math.max(matchedMap[p.text] || 0, p.weight * 1.5);
-                    if (subId && !subSeen[subId]) { subSeen[subId] = 1; matchedSubIds.push(subId); }
+                    if (subId) subScores[subId] = (subScores[subId] || 0) + p.weight * 1.5 * multiplier;
                 }
             }
         }
 
         scoreText(category.label, 1.4, null);
-        scoreText(category.blurb, 0.8, null);
+        scoreText(category.blurb, 0.7, null);
         (Array.isArray(category.subs) ? category.subs : []).forEach(function (sub) {
-            scoreText(sub.label, 1.2, sub.id);
+            scoreText(sub.label, 1.3, sub.id);
             (Array.isArray(sub.queries) ? sub.queries : []).forEach(function (q) {
                 scoreText(q, 0.9, sub.id);
             });
         });
 
-        var matchedTerms = Object.keys(matchedMap)
+        var matchedKeys = Object.keys(matchedMap);
+        var hasMultiWordPhrase = matchedKeys.some(function (k) { return k.indexOf(" ") !== -1 && k.length >= 6; });
+        var qualified = matchedKeys.length >= 2 || hasMultiWordPhrase || score >= 12;
+        var matchedTerms = matchedKeys
             .sort(function (a, b) { return matchedMap[b] - matchedMap[a]; })
             .slice(0, 3);
+        var rankedSubIds = Object.keys(subScores)
+            .sort(function (a, b) { return subScores[b] - subScores[a]; });
         return {
             category: category,
-            score: Math.round(score * 100) / 100,
+            score: qualified ? Math.round(score * 100) / 100 : 0,
             matchedTerms: matchedTerms,
-            matchedSubIds: matchedSubIds
+            matchedSubIds: rankedSubIds,
+            rankedSubIds: rankedSubIds
         };
+    }
+
+    /** Build dynamic "Your Clusters" category cards from corroborated tasteProfile.clusters (A3 Hybrid). */
+    function buildDynamicClusterCategories(tasteProfile) {
+        var clusters = tasteProfile && Array.isArray(tasteProfile.clusters) ? tasteProfile.clusters : [];
+        var out = [];
+        var seen = Object.create(null);
+        for (var i = 0; i < clusters.length && out.length < 6; i += 1) {
+            var cl = clusters[i];
+            if (!cl || typeof cl.name !== "string" || !cl.name.trim()) continue;
+            var label = cl.name.trim();
+            var id = "cluster-" + slugify(label);
+            if (seen[id]) continue;
+            seen[id] = 1;
+            var query = label.toLowerCase().replace(/[&/]+/g, " ").replace(/\s+/g, " ").trim();
+            var evidence = Array.isArray(cl.evidence) ? cl.evidence : [];
+            var subs = [];
+            if (query) subs.push({ id: "core", label: label, queries: [query] });
+            evidence.slice(0, 3).forEach(function (ev, idx) {
+                var cleanEv = String(ev || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+                var qTokens = tokenize(cleanEv).slice(0, 4).join(" ");
+                if (qTokens && qTokens.split(" ").length >= 2) {
+                    subs.push({ id: "ev-" + idx, label: qTokens, queries: [qTokens] });
+                }
+            });
+            out.push({
+                id: id,
+                label: label,
+                icon: "🧭",
+                blurb: evidence.length ? ("From your likes: " + evidence.length + " videos") : "Personal taste cluster",
+                dynamic: true,
+                subs: subs,
+                queries: subs.map(function (s) { return s.queries[0]; })
+            });
+        }
+        return out;
     }
 
     function rankCategoriesForProfile(categories, profileSignals, opts) {
@@ -367,16 +431,19 @@
                     category: entry.category,
                     score: entry.score,
                     matchedTerms: entry.matchedTerms,
-                    matchedSubIds: entry.matchedSubIds
+                    matchedSubIds: entry.matchedSubIds,
+                    rankedSubIds: entry.rankedSubIds
                 };
             });
 
         var pickedIds = Object.create(null);
         pickedForYou.forEach(function (entry) { pickedIds[entry.category.id] = 1; });
         var exploreAll = curated.filter(function (cat) { return !pickedIds[cat.id]; });
+        var dynamicClusters = buildDynamicClusterCategories(profileSignals && profileSignals.tasteProfile);
 
         return {
             pickedForYou: pickedForYou,
+            dynamicClusters: dynamicClusters,
             customCategories: customCategories,
             exploreAll: exploreAll
         };
@@ -392,6 +459,8 @@
         removeCustomCategory: removeCustomCategory,
         loadBoosted: loadBoosted,
         saveBoosted: saveBoosted,
+        buildDynamicClusterCategories: buildDynamicClusterCategories,
         rankCategoriesForProfile: rankCategoriesForProfile
     };
-}(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this)));
+    if (typeof globalThis !== "undefined" && globalThis !== root) globalThis.WGDiscoverPersonalize = root.WGDiscoverPersonalize;
+}
