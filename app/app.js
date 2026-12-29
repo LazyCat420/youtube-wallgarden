@@ -11924,7 +11924,8 @@ async function maybeRunExploreDrip() {
                     const seeds = Array.isArray(data && data.seeds) ? data.seeds : [];
                     const valid = seeds.find(s => {
                         const k = s && typeof s.topic === "string" ? normalizeTopic(s.topic) : "";
-                        return k && !isBlockedTopicSignal(k) && !isBurned(k) && !isPurgeableNoisyTopic(k, findStateTopic(k));
+                        const local = k ? findStateTopic(k) : null;
+                        return k && local && local.weight > 0 && !isBlockedTopicSignal(k) && !isBurned(k) && !isPurgeableNoisyTopic(k, local);
                     });
                     if (valid) picked = { seed: { phrase: valid.topic.trim() }, mode: "frontier" };
                 }

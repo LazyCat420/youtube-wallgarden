@@ -183,6 +183,17 @@ def test_cache_merge_blocks_stale_seeds_and_preserves_live_updates():
     assert top["joinedYear"] == 2012
     assert "glaze chemistry" in top["topics"]
 
+    # Promoting a cached endorsed_1hop channel to a live seed preserves endorsements and provenance.
+    col_prom = FakeCollection([{
+        "key": "UCprom000000000000000000", "channelId": "UCprom000000000000000000", "name": "Promoted Peer",
+        "tier": "endorsed_1hop", "trustScore": 0.78, "endorsements": 2, "endorsedBy": ["UCa", "UCb"],
+        "provenance": ["Featured by Seed A"], "joinedYear": 2015, "updatedAt": now_ms, "refreshedAt": now_ms,
+    }])
+    doc_prom = {"ratings": {"vp": {"r": 5, "v": {"channelId": "UCprom000000000000000000", "channelName": "Promoted Peer", "discoveryTopic": "pottery"}}}}
+    prom_top = ct.build_trust_summary(doc_prom, col=col_prom)["topChannels"][0]
+    assert prom_top["tier"] == "seed" and prom_top["endorsements"] == 2 and prom_top["endorsedBy"] == ["UCa", "UCb"]
+    assert "Featured by Seed A" in prom_top["provenance"], "promoted endorsed_1hop seed retains endorsement provenance"
+
 
 def test_query_short_and_non_latin_topics_and_oembed_hn():
     col = FakeCollection()

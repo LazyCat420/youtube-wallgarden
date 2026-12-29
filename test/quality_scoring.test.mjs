@@ -369,4 +369,22 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   }
 }
 
+// 13. maybeRunExploreDrip ignores stale server frontier seeds absent from positive local topics
+{
+  const { get, state, ctx } = boot({
+    fetch: async (url) => {
+      if (String(url).includes("/sync/brain/frontier-seeds")) {
+        return { ok: true, json: async () => ({ seeds: [{ topic: "stale remote topic" }] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  state.exploreDripAt = 0;
+  state.topics = [{ phrase: "kefir grains", weight: 10, origin: "like-mined", role: "core" }];
+  let seededWith = null;
+  ctx.generateTopicsForSeeds = async (seeds) => { seededWith = seeds; return []; };
+  await get("maybeRunExploreDrip")();
+  assert.deepStrictEqual(Array.from(seededWith || []), ["kefir grains"], "explore drip ignores remote frontier seed absent from positive local topics");
+}
+
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");

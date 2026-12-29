@@ -683,9 +683,14 @@ def refresh_trust_graph(
 def _merge_cached_seed_row(live_seed: dict, row: dict) -> dict:
     merged_seed = dict(live_seed)
     prov = list(live_seed.get("provenance") or [])
-    if "Subscribed channel" in (row.get("provenance") or []) and "Subscribed channel" not in prov:
-        prov.append("Subscribed channel")
+    for tag in (row.get("provenance") or []):
+        if tag not in prov and (tag == "Subscribed channel" or str(tag).startswith(("Featured by ", "Mentioned by "))):
+            prov.append(tag)
     merged_seed["provenance"] = prov
+    if row.get("endorsements"):
+        merged_seed["endorsements"] = int(row.get("endorsements") or 0)
+    if row.get("endorsedBy"):
+        merged_seed["endorsedBy"] = list(row.get("endorsedBy") or [])
     if merged_seed.get("joinedYear") is None:
         merged_seed["joinedYear"] = row.get("joinedYear")
     merged_seed["verified"] = bool(merged_seed.get("verified") or row.get("verified"))
