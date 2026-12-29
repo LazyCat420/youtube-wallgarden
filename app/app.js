@@ -2697,7 +2697,7 @@ function migrateTopicsToGraph() {
             if (video) {
                 // Run scoring to populate matchedTopics (they're not stored in cache)
                 const evaluation = getScoreAndMatches(video);
-                graphProcessRating(state.ontologyGraph, toOntologyGraphVideo({ ...video, matchedTopics: evaluation.matches }, rating > 0), rating > 0 ? 1 : -1);
+                graphProcessRating(state.ontologyGraph, wgOntologyVideo({ ...video, matchedTopics: evaluation.matches }, rating > 0), rating > 0 ? 1 : -1);
                 rebuiltCount++;
                 break;
             }
@@ -3941,21 +3941,15 @@ function _wgSyncSnapshot() {
     return snapshot;
 }
 
-function toOntologyGraphVideo(v, positive) {
-    const raw = (v && (v._matchedTopics || v.matchedTopics)) || [];
-    if (!positive || !v) return { ...(v || {}), matchedTopics: raw };
-    const labels = WGQuality.effectiveLikedVideoTopics(v.id || "", { v: { ...v, matchedTopics: raw } }, state.minedVideos, normalizeTopic, isTopicMatchLabel);
-    const patterns = raw.filter(t => !isTopicMatchLabel(t));
-    return { ...v, matchedTopics: [...labels, ...patterns] };
-}
+const wgOntologyVideo = (v, pos, m) => WGQuality.toOntologyGraphVideo(v, pos, m !== undefined ? m : state.minedVideos, normalizeTopic, isTopicMatchLabel);
 
 function applyOntologyRatingTransition(video, previousRating, targetRating, prevVideo) {
     if (!state.ontologyGraph || targetRating === previousRating) return false;
     if (previousRating === 5 || previousRating === -5) {
-        const rv = toOntologyGraphVideo(prevVideo || video, previousRating === 5);
+        const rv = wgOntologyVideo(prevVideo || video, previousRating === 5);
         if (typeof graphRevertRating === "function") graphRevertRating(state.ontologyGraph, rv, previousRating); else graphProcessRating(state.ontologyGraph, rv, previousRating === 5 ? -1 : 1);
     }
-    if (targetRating === 5 || targetRating === -5) graphProcessRating(state.ontologyGraph, toOntologyGraphVideo(video, targetRating === 5), targetRating === 5 ? 1 : -1);
+    if (targetRating === 5 || targetRating === -5) graphProcessRating(state.ontologyGraph, wgOntologyVideo(video, targetRating === 5), targetRating === 5 ? 1 : -1);
     return true;
 }
 
@@ -3973,7 +3967,7 @@ function _wgRebuildFromRatingStates(changedIds, prevStates) {
         if (st.r === 5) {
             newRatings[id] = 5;
             const existing = (state.likedVideos || []).find(v => v && v.id === id);
-            liked.push(existing || st.v || { id });
+            liked.push(existing || (st.v ? { id, ...st.v } : { id }));
         } else if (st.r === -5) {
             newRatings[id] = -5;
         }
@@ -4225,17 +4219,14 @@ function _wgApplyRemoteSimpleFields(fields) {
 }
 
 function _wgStageClearedMined(mined) {
-    if (!mined || typeof mined !== "object") return;
-    if (!state.minedVideos) state.minedVideos = {};
-    let changed = false;
-    Object.entries(mined).forEach(([vid, rec]) => {
-        if (!WGQuality.isMinedTopicsCleared(rec)) return;
-        const cur = state.minedVideos[vid];
-        if (cur && (cur.t || 0) >= (rec.t || 0)) return;
-        state.minedVideos[vid] = rec;
-        changed = true;
+    const cleared = WGQuality.selectClearedMined(mined);
+    const prevMined = { ...(state.minedVideos || {}) };
+    _wgMergeSimpleLww(cleared, "minedVideos", () => {
+        state.minedVideos = { ...(state.minedVideos || {}) };
+        persistField("mined_videos", state.minedVideos);
+        const revertFn = typeof graphRevertRating === "function" ? graphRevertRating : (g, v) => graphProcessRating(g, v, -1);
+        if (WGQuality.reconcileOntologyForClearedMined(state.ontologyGraph, cleared, prevMined, state.minedVideos, state.ratingStates, { normalizeTopic, isTopicMatchLabel, revertFn, applyFn: graphProcessRating })) saveOntologyGraph();
     });
-    if (changed) persistField("mined_videos", state.minedVideos);
 }
 
 function _wgApplyRemoteFields(fields) {
@@ -4305,7 +4296,7 @@ function _wgReplayMinedFields(mined) {
     if (!state.minedVideos) state.minedVideos = {};
     let applied = 0;
     Object.entries(mined).forEach(([vid, rec]) => {
-        if (!rec || !Array.isArray(rec.topics)) return;
+        if (!rec || typeof rec.t !== "number" || !Array.isArray(rec.topics) || WGQuality.isMinedTopicsCleared(rec)) return;
         const cur = state.minedVideos[vid];
         if (cur && (cur.t || 0) >= (rec.t || 0)) return;
         // Remote entries carry plain labels plus the miner's tier and
@@ -16069,7 +16060,7 @@ function syncedVideoStub(payload, defaultTitle, description) {
 
 function recordPositiveGraphRating(video) {
     if (state.ontologyGraph) {
-        graphProcessRating(state.ontologyGraph, toOntologyGraphVideo(video, true), 1);
+        graphProcessRating(state.ontologyGraph, wgOntologyVideo(video, true), 1);
         saveOntologyGraph();
     }
 }

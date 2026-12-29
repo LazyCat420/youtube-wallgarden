@@ -465,6 +465,8 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.strictEqual(bOnt.state.ontologyGraph.nodes[badNodeId], undefined, "cleared matchedTopic must not create ontology node from remote bundle");
   assert.ok(bOnt.state.ontologyGraph.nodes[goodNodeId]?.weight > 0, "independent discoveryTopic still updates ontology");
   assert.ok(!Object.values(bOnt.state.ontologyGraph.edges).some((e) => e.source === badNodeId || e.target === badNodeId), "no CO_LIKED edge for cleared topic");
+  assert.strictEqual(bOnt.state.likedVideos[0]?.id, "vClr1", "rebuilt likedVideos restores authoritative rating-map id");
+  assert.ok(!bOnt.get("collectPositiveAnchorTokens")().has("parodies"), "positive anchors exclude cleared phrase on ID-less remote rating");
 
   // Later re-like (both remote and local positive graph helper) must keep cleared matchedTopic out of ontology.
   bOnt.get("_wgApplyRemoteRatings")({ vClr1: { r: 0, t: now - 500, v: { id: "vClr1" } } });
@@ -473,6 +475,48 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   });
   bOnt.get("recordPositiveGraphRating")({ id: "vClr1", channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" });
   assert.strictEqual(bOnt.state.ontologyGraph.nodes[badNodeId], undefined, "re-like after clear must not resurrect cleared ontology node");
+
+  // Staged clear on an already-credited like reverts ontology weight/edges, invalidates warmed topic-like cache, and ignores nonnumeric timestamps.
+  const bRev = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bRev.ctx);
+  bRev.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  const badId2 = bRev.get("makeNodeId")("k-pop animated parodies");
+  const goodId2 = bRev.get("makeNodeId")("standup comedy");
+  bRev.get("_wgApplyRemoteFields")({
+    ratings: {
+      vExist: { r: 5, t: now - 5000, v: { id: "vExist", channelId: "UCex1", channelName: "Ex", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+    },
+    mined: { vExist: { t: now - 5000, topics: ["old mined phrase"] } },
+  });
+  assert.ok(bRev.get("buildTopicLikeCounts")()["k-pop animated parodies"] >= 0.9, "warmed cache starts with existing topic like count");
+  assert.ok(bRev.state.ontologyGraph.nodes[badId2]?.weight > 0, "ontology initially credited existing topic");
+  bRev.get("_wgApplyRemoteFields")({ mined: { vExist: { t: "bad-ts", topics: [] } } });
+  assert.ok(bRev.get("buildTopicLikeCounts")()["k-pop animated parodies"] >= 0.9, "nonnumeric clear timestamp rejected by LWW merge");
+  bRev.get("_wgApplyRemoteFields")({ mined: { vExist: { t: now - 2000, topics: [] } } });
+  assert.strictEqual(bRev.get("buildTopicLikeCounts")()["k-pop animated parodies"], undefined, "warmed topic-like cache invalidated immediately on staged clear");
+  assert.strictEqual(bRev.state.ontologyGraph.nodes[badId2].weight, 0, "cleared topic ontology node reverted to 0 while rating stays positive");
+  assert.strictEqual(bRev.state.ontologyGraph.nodes[bRev.get("makeNodeId")("old mined phrase")].weight, 0, "cleared mined phrase node reverted to 0");
+  assert.ok(Object.values(bRev.state.ontologyGraph.edges).filter((e) => e.source === badId2 || e.target === badId2).every((e) => e.weight === 0), "cleared topic edges reverted to 0");
+  assert.ok(bRev.state.ontologyGraph.nodes[goodId2].weight > 0, "independent discoveryTopic weight preserved");
+
+  // Combined clear + unlike reverts previously credited ontology nodes and edges cleanly to 0.
+  const bUnl = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bUnl.ctx);
+  bUnl.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  const badId3 = bUnl.get("makeNodeId")("k-pop animated parodies");
+  const goodId3 = bUnl.get("makeNodeId")("standup comedy");
+  bUnl.get("_wgApplyRemoteFields")({
+    ratings: {
+      vUnl: { r: 5, t: now - 5000, v: { id: "vUnl", channelId: "UCunl1", channelName: "Unl", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+    },
+  });
+  bUnl.get("_wgApplyRemoteFields")({
+    ratings: { vUnl: { r: 0, t: now, v: { id: "vUnl" } } },
+    mined: { vUnl: { t: now, topics: [] } },
+  });
+  assert.strictEqual(bUnl.state.ontologyGraph.nodes[badId3].weight, 0, "combined clear + unlike reverts cleared topic weight to 0");
+  assert.strictEqual(bUnl.state.ontologyGraph.nodes[goodId3].weight, 0, "combined clear + unlike reverts discovery topic weight to 0");
+  assert.ok(Object.values(bUnl.state.ontologyGraph.edges).every((e) => e.weight === 0), "combined clear + unlike reverts all ontology edges to 0");
 }
 
 // 15. Legacy v1 gossip DROP & bad-output ABSTAIN are purged on boot and allow fresh quality audit

@@ -570,7 +570,7 @@ def dedupe_loaded_seeds_by_uc(by_key: dict[str, dict], active_seed_keys: set[str
     return remap
 
 
-def make_blocked_alias_row(row: dict, now_ms: int) -> dict | None:
+def make_blocked_alias_row(row: dict, now_ms: int, verified_at: int | None = None) -> dict | None:
     """Build a minimal persisted identity record so blocked handle/UC aliases survive refresh."""
     ids: list[str] = []
     for raw in (row.get("key"), row.get("channelId"), row.get("handle"), *(row.get("aliases") or ())):
@@ -584,6 +584,8 @@ def make_blocked_alias_row(row: dict, now_ms: int) -> dict | None:
         return None
     primary = next((x for x in ids if x.startswith("UC")), ids[0])
     handle = next((x for x in ids if x.startswith("@")), "")
+    v_ts = int(verified_at if verified_at is not None else (row.get("verifiedAt") or row.get("refreshedAt") or row.get("updatedAt") or now_ms))
+    u_ts = int(verified_at if verified_at is not None else (row.get("updatedAt") or now_ms))
     return {
         "key": f"blocked_alias:{primary}",
         "tier": "blocked_alias",
@@ -591,24 +593,73 @@ def make_blocked_alias_row(row: dict, now_ms: int) -> dict | None:
         "handle": handle,
         "aliases": sorted(ids),
         "name": str(row.get("name") or ""),
-        "updatedAt": int(now_ms),
+        "verifiedAt": v_ts,
+        "updatedAt": u_ts,
     }
 
 
-def merge_blocked_alias_row(target: dict[str, dict], row: dict | None) -> None:
+def record_blocked_alias(
+    rec: dict, blocked_aliases: set[str], blocked_rows: dict[str, dict], now_ms: int,
+    verified_at: int | None = None,
+) -> None:
+    """Extract normalized blocked identities once and merge into blocked_aliases and blocked_rows."""
+    row = make_blocked_alias_row(rec, now_ms, verified_at=verified_at)
     if not row:
         return
-    key = row["key"]
-    cur = target.get(key)
+    blocked_aliases.update(row["aliases"])
+    cur = blocked_rows.get(row["key"])
     if not cur:
-        target[key] = row
+        blocked_rows[row["key"]] = row
         return
-    cur["aliases"] = sorted(set(cur.get("aliases") or ()) | set(row.get("aliases") or ()))
+    cur["aliases"] = sorted(set(cur.get("aliases") or ()) | set(row["aliases"]))
     if not cur.get("handle") and row.get("handle"):
         cur["handle"] = row["handle"]
     if not cur.get("name") and row.get("name"):
         cur["name"] = row["name"]
+    cur["verifiedAt"] = max(int(cur.get("verifiedAt") or 0), int(row.get("verifiedAt") or 0))
     cur["updatedAt"] = max(int(cur.get("updatedAt") or 0), int(row.get("updatedAt") or 0))
+
+
+def split_recheck_blocked_seeds(
+    seeds: dict[str, dict], blocked_aliases: set[str], blocked_rows: dict[str, dict],
+    now_ms: int, revalidate_ms: int,
+) -> set[str]:
+    """Suppress freshly blocked alias seeds and return stale @handle seeds due for ownership revalidation."""
+    if not blocked_aliases:
+        return set()
+    fresh_aliases: set[str] = set()
+    for row in blocked_rows.values():
+        v_ts = int(row.get("verifiedAt") or row.get("updatedAt") or 0)
+        if v_ts and (now_ms - v_ts) < revalidate_ms:
+            fresh_aliases.update(row.get("aliases") or ())
+    recheck_keys: set[str] = set()
+    for key in list(seeds.keys()):
+        s = seeds[key]
+        ids = [_norm_channel_id(x or "") for x in (key, s.get("channelId"), s.get("handle"), *(s.get("aliases") or ())) if x]
+        if not any(i in blocked_aliases for i in ids):
+            continue
+        if any(i in fresh_aliases for i in ids) or not str(s.get("channelId") or "").startswith("@"):
+            del seeds[key]
+        else:
+            recheck_keys.add(key)
+    return recheck_keys
+
+
+def detach_handle_from_blocked_rows(blocked_rows: dict[str, dict], handle: str) -> None:
+    """Detach a reassigned @handle from persisted canonical-UC blocked alias rows."""
+    norm_h = _norm_channel_id(handle)
+    if not norm_h.startswith("@"):
+        return
+    for key in list(blocked_rows.keys()):
+        row = blocked_rows[key]
+        aliases = [a for a in (row.get("aliases") or ()) if _norm_channel_id(a) != norm_h]
+        if len(aliases) == len(row.get("aliases") or ()) and _norm_channel_id(row.get("handle") or "") != norm_h:
+            continue
+        row["aliases"] = aliases
+        if _norm_channel_id(row.get("handle") or "") == norm_h:
+            row["handle"] = next((a for a in aliases if a.startswith("@")), "")
+        if not aliases:
+            del blocked_rows[key]
 
 
 def load_cache_state(col, blocked, cutoff: int, now_ms: int = 0) -> tuple[dict[str, dict], set[str], dict[str, dict]]:
@@ -629,11 +680,7 @@ def load_cache_state(col, blocked, cutoff: int, now_ms: int = 0) -> tuple[dict[s
         if not is_alias_doc and int(r.get("updatedAt") or 0) < cutoff:
             continue
         if is_record_blocked(r, blocked):
-            for raw in (r.get("key"), r.get("channelId"), r.get("handle"), *(r.get("aliases") or ())):
-                text = str(raw or "").strip()
-                if text and not text.startswith("blocked_alias:"):
-                    blocked_aliases.add(_norm_channel_id(text))
-            merge_blocked_alias_row(blocked_rows, make_blocked_alias_row(r, ts))
+            record_blocked_alias(r, blocked_aliases, blocked_rows, ts)
             continue
         if is_alias_doc:
             continue

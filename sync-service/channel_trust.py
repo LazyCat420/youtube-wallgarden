@@ -35,6 +35,7 @@ from channel_trust_parse import (
     attach_cached_peers,
     compute_channel_trust_record,
     dedupe_loaded_seeds_by_uc,
+    detach_handle_from_blocked_rows,
     encode_handle_about_url,
     extract_canonical_uc_id,
     extract_description_channel_refs,
@@ -50,16 +51,16 @@ from channel_trust_parse import (
     load_cache_state,
     longevity_bonus as longevity_bonus,
     lookup_cached_seed,
-    make_blocked_alias_row,
-    merge_blocked_alias_row,
     merge_cached_seed_row,
     normalize_channel_name,
     parse_channel_about_html,
     parse_featured_channels_html,
     parse_rss_videos,
     rebuild_preserved_subscribed_seed,
+    record_blocked_alias,
     same_cache_owner,
     seed_trusted_channels,
+    split_recheck_blocked_seeds,
 )
 
 COLLECTION = "trusted_channels"
@@ -419,29 +420,45 @@ def _resolve_target_about_and_rss(
     return pages, {s["key"] for s in targets}, budget_exhausted, unresolved_keys, reassigned_keys
 
 
-def _record_blocked_alias(rec: dict, blocked_aliases: set[str], blocked_rows: dict[str, dict], now_ms: int) -> None:
-    for raw in (rec.get("key"), rec.get("channelId"), rec.get("handle"), *(rec.get("aliases") or ())):
-        norm = _norm_channel_id(raw or "")
-        if norm and not norm.startswith("blocked_alias:"):
-            blocked_aliases.add(norm)
-    merge_blocked_alias_row(blocked_rows, make_blocked_alias_row(rec, now_ms))
+def _filter_reconciled_blocked_seeds(
+    seeds: dict[str, dict], target_keys: set[str], blocked,
+    b_aliases: set[str], b_rows: dict[str, dict], ts: int, recheck: set[str],
+) -> None:
+    for key in list(seeds.keys()):
+        s = seeds[key]
+        cid = str(s.get("channelId") or "")
+        if key in recheck:
+            if not cid.startswith("UC"):
+                del seeds[key]
+                target_keys.discard(key)
+            elif is_record_blocked(s, blocked) or _norm_channel_id(cid) in b_aliases:
+                record_blocked_alias(s, b_aliases, b_rows, ts, verified_at=ts)
+                del seeds[key]
+                target_keys.discard(key)
+            else:
+                detach_handle_from_blocked_rows(b_rows, key)
+                b_aliases.discard(_norm_channel_id(key))
+            continue
+        ids = (key, cid, s.get("handle"), *(s.get("aliases") or ()))
+        if is_record_blocked(s, blocked) or any(_norm_channel_id(x or "") in b_aliases for x in ids if x):
+            record_blocked_alias(s, b_aliases, b_rows, ts, verified_at=ts if cid.startswith("UC") else None)
+            del seeds[key]
+            target_keys.discard(key)
 
 
 def _reconcile_resolved_seeds(
     seeds: dict[str, dict], target_keys: set[str], pages: dict,
     unresolved_keys: set[str], reassigned_keys: set[str], blocked,
     blocked_aliases: set[str] | None = None, blocked_rows: dict[str, dict] | None = None, now_ms: int = 0,
+    recheck_keys: set[str] | None = None,
 ) -> dict[str, str]:
-    b_aliases = blocked_aliases if blocked_aliases is not None else set()
-    b_rows = blocked_rows if blocked_rows is not None else {}
-    ts = int(now_ms or time.time() * 1000)
-    for key in list(seeds.keys()):
-        s = seeds[key]
-        ids = (key, s.get("channelId"), s.get("handle"), *(s.get("aliases") or ()))
-        if is_record_blocked(s, blocked) or any(_norm_channel_id(x or "") in b_aliases for x in ids if x):
-            _record_blocked_alias(s, b_aliases, b_rows, ts)
-            del seeds[key]
-            target_keys.discard(key)
+    _filter_reconciled_blocked_seeds(
+        seeds, target_keys, blocked,
+        blocked_aliases if blocked_aliases is not None else set(),
+        blocked_rows if blocked_rows is not None else {},
+        int(now_ms or time.time() * 1000),
+        recheck_keys or set(),
+    )
     by_uc: dict[str, list[str]] = {}
     for key, seed in seeds.items():
         cid = str(seed.get("channelId") or "")
@@ -536,7 +553,7 @@ def _resolve_pending_handles(
         rcid, rname = resolved["id"], resolved["name"]
         candidate = {"channelId": rcid, "handle": ref, "name": rname}
         if is_record_blocked(candidate, blocked) or _norm_channel_id(rcid) in b_aliases or _norm_channel_id(ref) in b_aliases:
-            _record_blocked_alias(candidate, b_aliases, b_rows, ts)
+            record_blocked_alias(candidate, b_aliases, b_rows, ts, verified_at=ts)
             continue
         if rcid != seed["channelId"] and rcid not in seed_ids and not is_promo_badge_channel(rname):
             _add_1hop_endorsement(
@@ -550,6 +567,7 @@ def _crawl_seeds_and_handles(
     seeds: dict[str, dict], targets: list[dict], blocked, cached_by_key: dict[str, dict], deadline: float, now_ms: int,
     cached_by_alias: dict[str, dict] | None = None,
     blocked_aliases: set[str] | None = None, blocked_rows: dict[str, dict] | None = None,
+    recheck_keys: set[str] | None = None,
 ) -> tuple[dict[str, dict], set[str], int, bool, bool, set[str], dict[str, str]]:
     alias_map = cached_by_alias if cached_by_alias is not None else index_cached_seed_aliases(cached_by_key)
     b_aliases = blocked_aliases if blocked_aliases is not None else set()
@@ -572,7 +590,7 @@ def _crawl_seeds_and_handles(
                 if prev_seed.get("aliases"):
                     seed.setdefault("aliases", set()).update(prev_seed["aliases"])
     merged_remap = _reconcile_resolved_seeds(
-        seeds, target_keys, pages, unresolved_keys, reassigned_keys, blocked, b_aliases, b_rows, now_ms
+        seeds, target_keys, pages, unresolved_keys, reassigned_keys, blocked, b_aliases, b_rows, now_ms, recheck_keys
     )
     cache_to_live = {ck: merged_remap.get(lk, lk) for ck, lk in cache_to_live.items()} | merged_remap
 
@@ -625,11 +643,11 @@ def refresh_trust_graph(
         blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
         seeds = seed_trusted_channels(doc, subscribed_channels=subscribed_channels)
         cached_by_key, blocked_aliases, blocked_rows = load_cache_state(col, blocked, now_ms - TRUST_TTL_MS, now_ms)
-        filter_blocked_alias_seeds(seeds, blocked_aliases)
+        recheck_keys = split_recheck_blocked_seeds(seeds, blocked_aliases, blocked_rows, now_ms, TRUST_TTL_MS)
         cached_by_alias = index_cached_seed_aliases(cached_by_key)
         targets = _select_crawl_targets(list(seeds.values()))
         discovered_1hop, incomplete_keys, crawled, budget_exhausted, target_incomplete, reassigned_keys, cache_to_live = _crawl_seeds_and_handles(
-            seeds, targets, blocked, cached_by_key, deadline, now_ms, cached_by_alias, blocked_aliases, blocked_rows
+            seeds, targets, blocked, cached_by_key, deadline, now_ms, cached_by_alias, blocked_aliases, blocked_rows, recheck_keys
         )
         preserved_1hop = _merge_incomplete_cached_endorsements(
             cached_by_key, seeds, discovered_1hop, incomplete_keys, reassigned_keys, cache_to_live

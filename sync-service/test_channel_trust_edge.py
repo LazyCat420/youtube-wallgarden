@@ -356,6 +356,72 @@ def test_blocked_alias_survives_refresh_bidirectional_uc_lookup_pending_block_an
     assert refs == ["@山", "@한국어음악방송"], f"unexpected intl refs: {refs}"
 
 
+def test_reassigned_handle_revalidates_after_ttl_while_explicit_handle_block_persists():
+    now_ms = int(time.time() * 1000)
+    uc_old = "UC" + "8" * 22
+    uc_new = "UC" + "9" * 22
+    fresh_ts = now_ms - 60_000
+    stale_ts = now_ms - ct.TRUST_TTL_MS - 60_000
+
+    col = FakeCollection([{
+        "key": "@maker", "handle": "@maker", "channelId": uc_old, "tier": "seed",
+        "name": "Old Maker", "updatedAt": fresh_ts, "refreshedAt": fresh_ts,
+    }])
+    doc_uc_blk = {
+        "channels": [{"id": "@maker", "name": "Maker"}],
+        "blocked_channels": {uc_old: {"id": uc_old, "blocked": True}},
+    }
+    orig_http = ct._http_get_text
+    try:
+        # Fresh blocked alias suppresses @maker across multiple refreshes without bumping verifiedAt.
+        calls: list[str] = []
+        ct._http_get_text = lambda url, timeout=5: calls.append(url) or None
+        ct.refresh_trust_graph(doc_uc_blk, col=col, force=True, budget_s=1.0)
+        ct.refresh_trust_graph(doc_uc_blk, col=col, force=True, budget_s=1.0)
+        assert calls == [], "fresh blocked alias must not waste HTTP fetches"
+        alias_doc = col.docs[f"blocked_alias:{uc_old}"]
+        assert alias_doc["verifiedAt"] == fresh_ts
+        assert ct.build_trust_summary(doc_uc_blk, col=col)["seeds"] == 0
+
+        # Once stale past TRUST_TTL_MS, offline check fails closed; same owner refreshes verifiedAt.
+        alias_doc["verifiedAt"] = stale_ts
+        alias_doc["updatedAt"] = stale_ts
+        ct._http_get_text = lambda url, timeout=5: (_ for _ in ()).throw(TimeoutError("offline"))
+        ct.refresh_trust_graph(doc_uc_blk, col=col, force=True, budget_s=0.3)
+        assert ct.build_trust_summary(doc_uc_blk, col=col)["seeds"] == 0
+        assert col.docs[f"blocked_alias:{uc_old}"]["verifiedAt"] == stale_ts
+
+        ct._http_get_text = lambda url, timeout=5: f'{{"externalId":"{uc_old}"}}' if "/about" in url else None
+        ct.refresh_trust_graph(doc_uc_blk, col=col, force=True, budget_s=1.0)
+        assert ct.build_trust_summary(doc_uc_blk, col=col)["seeds"] == 0
+        assert col.docs[f"blocked_alias:{uc_old}"]["verifiedAt"] > stale_ts
+
+        # Once stale again and reassigned to unblocked uc_new, refresh detaches @maker and admits new creator.
+        col.docs[f"blocked_alias:{uc_old}"]["verifiedAt"] = stale_ts
+        col.docs[f"blocked_alias:{uc_old}"]["updatedAt"] = stale_ts
+        def new_owner_http(url, timeout=5):
+            if "/about" in url:
+                return f'<link rel="canonical" href="https://www.youtube.com/channel/{uc_new}">{{"joinedDateText":{{"content":"Joined Jan 1, 2020"}}}}'
+            return "<feed xmlns='http://www.w3.org/2005/Atom'><title>New Maker</title></feed>"
+
+        ct._http_get_text = new_owner_http
+        out = ct.refresh_trust_graph(doc_uc_blk, col=col, force=True, budget_s=2.0)
+        assert out["seeds"] == 1
+        assert col.docs["@maker"]["channelId"] == uc_new
+        assert "@maker" not in (col.docs.get(f"blocked_alias:{uc_old}", {}).get("aliases") or [])
+        assert ct.build_trust_summary(doc_uc_blk, col=col)["seeds"] == 1
+
+        # Explicitly blocked @handle stays excluded even after TTL and reassignment.
+        doc_handle_blk = {
+            "channels": [{"id": "@maker", "name": "Maker"}],
+            "blocked_channels": {"@maker": {"id": "@maker", "blocked": True}},
+        }
+        assert ct.refresh_trust_graph(doc_handle_blk, col=col, force=True, budget_s=1.0)["seeds"] == 0
+        assert ct.build_trust_summary(doc_handle_blk, col=col)["seeds"] == 0
+    finally:
+        ct._http_get_text = orig_http
+
+
 if __name__ == "__main__":
     test_canonical_id_rejects_featured_only_html()
     test_blocked_resolved_handle_excluded_both_directions()
@@ -366,4 +432,5 @@ if __name__ == "__main__":
     test_international_handle_url_encoding_and_reliked_cleared_mined()
     test_alias_blocking_alias_endorsements_refresh_recovery_and_direct_uc_dedupe()
     test_blocked_alias_survives_refresh_bidirectional_uc_lookup_pending_block_and_intl_refs()
+    test_reassigned_handle_revalidates_after_ttl_while_explicit_handle_block_persists()
     print("All channel_trust edge tests passed!")

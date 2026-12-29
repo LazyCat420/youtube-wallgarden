@@ -710,13 +710,56 @@
         }
     }
 
+    function selectClearedMined(mined) {
+        const out = {};
+        if (!mined || typeof mined !== "object") return out;
+        Object.entries(mined).forEach(([vid, rec]) => { if (isMinedTopicsCleared(rec)) out[vid] = rec; });
+        return out;
+    }
+
+    function toOntologyGraphVideo(v, positive, minedMap, normFn, matchLabelFn) {
+        const raw = (v && (v._matchedTopics || v.matchedTopics)) || [];
+        if (!positive || !v) return { ...(v || {}), matchedTopics: raw };
+        if (!isMinedTopicsCleared((minedMap || {})[v.id || ""])) return { ...v, matchedTopics: raw };
+        const labels = effectiveLikedVideoTopics(v.id || "", { v: { ...v, matchedTopics: raw } }, minedMap, normFn, matchLabelFn);
+        const patterns = raw.filter((t) => !matchLabelFn(t));
+        return { ...v, matchedTopics: [...labels, ...patterns] };
+    }
+
+    function reconcileOntologyForClearedMined(graph, cleared, prevMined, nextMined, ratingStates, opts) {
+        if (!graph || !cleared) return false;
+        let changed = false;
+        Object.keys(cleared).forEach((vid) => {
+            if (nextMined[vid] === prevMined[vid] || isMinedTopicsCleared(prevMined[vid])) return;
+            const st = (ratingStates || {})[vid];
+            if (!st || st.r !== 5 || !st.v) return;
+            const base = { id: vid, ...st.v };
+            const prevTopics = (prevMined[vid] && Array.isArray(prevMined[vid].topics)) ? prevMined[vid].topics : [];
+            const prevSet = new Set(prevTopics.map((t) => opts.normalizeTopic(t)));
+            const raw = (base._matchedTopics || base.matchedTopics || []).filter((t) => !prevSet.has(opts.normalizeTopic(t)));
+            const oldRatingV = toOntologyGraphVideo({ ...base, matchedTopics: raw, _matchedTopics: undefined }, true, prevMined, opts.normalizeTopic, opts.isTopicMatchLabel);
+            const newRatingV = toOntologyGraphVideo(base, true, nextMined, opts.normalizeTopic, opts.isTopicMatchLabel);
+            if (oldRatingV.matchedTopics.join("\0") !== newRatingV.matchedTopics.join("\0")) {
+                opts.revertFn(graph, oldRatingV, 5);
+                opts.applyFn(graph, newRatingV, 1);
+                changed = true;
+            }
+            if (prevTopics.length > 0) {
+                opts.revertFn(graph, { ...base, matchedTopics: prevTopics }, 5);
+                changed = true;
+            }
+        });
+        return changed;
+    }
+
     const api = {
         FACET_ASSOCIATION_GRAPH, stripInvisibleTitle, hasUsableTitle, isStandaloneMusicLike,
         isNonMineableLike, analyzeClickbait, specialistViewScore, durationFitScore, scoreUsefulness,
         channelClickbaitGate, getCachedQualityAudit, scheduleQualityChannelAudit, evaluateChannelQualityGate,
         passesHardQualityGates, attributeDislikeTopicFromTitle, computeVideoQualityAdjustments,
         shouldRejectDiscoveryVideo, computeMinedWeightAndRole, isTopicCorroborated, isMinedTopicsCleared,
-        effectiveLikedVideoTopics, countDistinctLikedVideosForTopic, applyOneMinedTopicPlacement,
+        effectiveLikedVideoTopics, selectClearedMined, toOntologyGraphVideo, reconcileOntologyForClearedMined,
+        countDistinctLikedVideosForTopic, applyOneMinedTopicPlacement,
         reconcileTopicCorroborationRecord, reconcileAllTopicsCorroboration, reconcileUncorroboratedAfterCluster,
         buildResetTopicRecord, filterPoolSuggestions, computeTopicOriginMix, isPlaceholderChannelName,
         channelLikeCounterKey, resolveVideoTrust, filterAndRankDiscoverVideos, enqueueMinedTopic
