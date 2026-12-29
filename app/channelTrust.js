@@ -11,16 +11,20 @@
     const GRAPH_TTL_MS = 30 * 60 * 1000;
     const TOPIC_TTL_MS = 20 * 60 * 1000;
     const REFRESH_INTERVAL_MS = 6 * 3600 * 1000;
+    const REFRESH_RETRY_MS = 5 * 60 * 1000;
     const STORAGE_KEY_PREFIX = "wg_channel_trust_v2:";
 
     let _activeProfile = "global";
     let _graphEpoch = 0;
+    let _graphReqSeq = 0;
     let _graphCache = { at: 0, byId: Object.create(null), byName: Object.create(null), summary: null };
     let _incidentalById = Object.create(null);
     let _incidentalByName = Object.create(null);
     const _topicCache = new Map();
     let _graphInFlight = null;
-    let _lastRefreshAt = 0;
+    let _refreshInFlight = null;
+    let _lastRefreshOkAt = 0;
+    let _lastRefreshFailAt = 0;
 
     function normName(name) {
         return String(name || "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -35,11 +39,15 @@
         if (next !== _activeProfile) {
             _activeProfile = next;
             _graphEpoch += 1;
+            _graphReqSeq += 1;
             _graphCache = { at: 0, byId: Object.create(null), byName: Object.create(null), summary: null };
             _incidentalById = Object.create(null);
             _incidentalByName = Object.create(null);
             _topicCache.clear();
             _graphInFlight = null;
+            _refreshInFlight = null;
+            _lastRefreshOkAt = 0;
+            _lastRefreshFailAt = 0;
         }
         return _activeProfile;
     }
@@ -89,11 +97,18 @@
         }
         if (_graphInFlight && !force) return _graphInFlight;
         if (typeof fetch !== "function") return null;
+        const reqProfile = prof;
+        const reqId = ++_graphReqSeq;
+        const startEpoch = _graphEpoch;
         const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
             ? AbortSignal.timeout(5000) : undefined;
-        _graphInFlight = fetch("/sync/trust/graph", signal ? { signal } : undefined)
+        let reqPromise = null;
+        reqPromise = fetch("/sync/trust/graph", signal ? { signal } : undefined)
             .then((resp) => (resp && resp.ok ? resp.json() : null))
             .then((data) => {
+                if (reqProfile !== _activeProfile || reqId !== _graphReqSeq || startEpoch !== _graphEpoch) {
+                    return null;
+                }
                 if (data && Array.isArray(data.topChannels)) {
                     _graphEpoch += 1;
                     _graphCache.at = Date.now();
@@ -102,13 +117,14 @@
                     _incidentalByName = Object.create(null);
                     _topicCache.clear();
                     indexRecords(data.topChannels);
-                    persistSummary(data, prof);
+                    persistSummary(data, reqProfile);
                 }
                 return data;
             })
             .catch(() => null)
-            .finally(() => { _graphInFlight = null; });
-        return _graphInFlight;
+            .finally(() => { if (_graphInFlight === reqPromise) _graphInFlight = null; });
+        _graphInFlight = reqPromise;
+        return reqPromise;
     }
 
     function lookupRecord(cid, nm) {
@@ -180,6 +196,8 @@
         if (cached && cached.epoch === _graphEpoch && (Date.now() - cached.at) < TOPIC_TTL_MS) {
             return cached.videos;
         }
+        const reqEpoch = _graphEpoch;
+        const reqProfile = _activeProfile;
         try {
             const url = "/sync/trust/channels?topic=" + encodeURIComponent(cleanTopic) + "&limit=" + (limit || 10);
             const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
@@ -187,6 +205,7 @@
             const resp = await fetch(url, signal ? { signal } : undefined);
             if (!resp || !resp.ok) return [];
             const data = await resp.json();
+            if (reqEpoch !== _graphEpoch || reqProfile !== _activeProfile) return [];
             if (data && Array.isArray(data.channels)) {
                 data.channels.forEach((ch) => {
                     if (!ch || typeof ch !== "object") return;
@@ -199,7 +218,7 @@
             const videos = (data && Array.isArray(data.videos) ? data.videos : [])
                 .map((v) => mapTrustedVideo(v, cleanTopic))
                 .filter(Boolean);
-            _topicCache.set(cleanTopic, { at: Date.now(), epoch: _graphEpoch, videos });
+            _topicCache.set(cleanTopic, { at: Date.now(), epoch: reqEpoch, videos });
             return videos;
         } catch (_e) {
             return [];
@@ -209,12 +228,18 @@
     function triggerBackgroundRefresh(topics, subscribedChannels, opts) {
         const now = Date.now();
         const force = Boolean(opts && opts.force);
-        if ((!force && now - _lastRefreshAt < REFRESH_INTERVAL_MS) || typeof fetch !== "function") return null;
-        _lastRefreshAt = now;
+        if (typeof fetch !== "function") return null;
+        if (!force) {
+            if (_refreshInFlight) return _refreshInFlight;
+            if (_lastRefreshOkAt && (now - _lastRefreshOkAt) < REFRESH_INTERVAL_MS) return null;
+            if (_lastRefreshFailAt && (now - _lastRefreshFailAt) < REFRESH_RETRY_MS) return null;
+        }
+        const reqProfile = _activeProfile;
         const cleanSubs = Array.isArray(subscribedChannels)
             ? subscribedChannels.slice(0, 80).map((c) => ({ id: String((c && c.id) || ""), name: String((c && c.name) || "") })).filter((c) => c.id || c.name)
             : [];
-        return fetch("/sync/trust/refresh", {
+        let reqPromise = null;
+        reqPromise = fetch("/sync/trust/refresh", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -222,7 +247,28 @@
                 subscribedChannels: cleanSubs,
                 ...(force ? { force: true } : {})
             })
-        }).then((r) => (r && r.ok ? loadTrustGraph(true, _activeProfile) : null)).catch(() => null);
+        }).then(async (r) => {
+            if (!r || !r.ok) {
+                if (reqProfile === _activeProfile) _lastRefreshFailAt = Date.now();
+                return null;
+            }
+            const data = typeof r.json === "function" ? await r.json().catch(() => null) : null;
+            if (reqProfile !== _activeProfile) return null;
+            if (data && data.skipped && data.reason === "in_progress") {
+                _lastRefreshFailAt = Date.now();
+                return null;
+            }
+            _lastRefreshOkAt = Date.now();
+            _lastRefreshFailAt = 0;
+            return loadTrustGraph(true, reqProfile);
+        }).catch(() => {
+            if (reqProfile === _activeProfile) _lastRefreshFailAt = Date.now();
+            return null;
+        }).finally(() => {
+            if (_refreshInFlight === reqPromise) _refreshInFlight = null;
+        });
+        _refreshInFlight = reqPromise;
+        return reqPromise;
     }
 
     function mergeTrustedVideos(target, seenIds, trustedVideos, topic) {
@@ -259,12 +305,15 @@
 
     function resetCache() {
         _graphEpoch += 1;
+        _graphReqSeq += 1;
         _graphCache = { at: 0, byId: Object.create(null), byName: Object.create(null), summary: null };
         _incidentalById = Object.create(null);
         _incidentalByName = Object.create(null);
         _topicCache.clear();
         _graphInFlight = null;
-        _lastRefreshAt = 0;
+        _refreshInFlight = null;
+        _lastRefreshOkAt = 0;
+        _lastRefreshFailAt = 0;
     }
 
     const api = {

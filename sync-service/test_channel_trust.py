@@ -307,6 +307,90 @@ def test_brain_graph_corroboration_and_long_topic():
     assert by_topic["wheel throwing"]["role"] == "core", "0 likes + 2 plays is core"
 
 
+def test_placeholder_channels_excluded_from_seeds_and_cache():
+    now_ms = int(time.time() * 1000)
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "", "channelName": "YouTube Curation", "discoveryTopic": "pottery"}},
+            "v2": {"r": 5, "v": {"channelId": "", "channelName": "Unknown Channel", "discoveryTopic": "pottery"}},
+            "v3": {"r": 5, "v": {"channelId": "UCreal000000000000000000", "channelName": "Real Maker", "discoveryTopic": "pottery"}},
+        },
+        "blocked_channels": {},
+    }
+    seeds = ct.seed_trusted_channels(doc)
+    assert list(seeds.keys()) == ["UCreal000000000000000000"]
+
+    col = FakeCollection([
+        {"key": "youtube curation", "channelId": "", "name": "YouTube Curation", "tier": "seed", "trustScore": 0.9, "updatedAt": now_ms},
+    ])
+    summary = ct.build_trust_summary(doc, col=col)
+    assert [c["name"] for c in summary["topChannels"]] == ["Real Maker"]
+
+
+def test_unliking_last_video_preserves_continuing_subscription_and_endorsement():
+    now_ms = int(time.time() * 1000)
+    col = FakeCollection([
+        {
+            "key": "UCsublike000000000000000",
+            "channelId": "UCsublike000000000000000",
+            "name": "Subscribed Maker",
+            "tier": "seed",
+            "trustScore": 0.95,
+            "joinedYear": 2014,
+            "verified": True,
+            "likes": 1,
+            "topics": ["woodworking"],
+            "provenance": ["Liked channel", "Subscribed channel", "Since 2014"],
+            "updatedAt": now_ms,
+            "refreshedAt": now_ms,
+        },
+        {
+            "key": "UCendorsed00000000000000",
+            "channelId": "UCendorsed00000000000000",
+            "name": "Endorsed Peer",
+            "tier": "endorsed_1hop",
+            "trustScore": 0.78,
+            "endorsedBy": ["UCsublike000000000000000"],
+            "provenance": ["Featured by Subscribed Maker"],
+            "updatedAt": now_ms,
+        },
+    ])
+    # Last like removed (ratings empty), but channel was subscribed.
+    summary = ct.build_trust_summary({"ratings": {}, "blocked_channels": {}}, col=col)
+    by_id = {c["channelId"]: c for c in summary["topChannels"]}
+    assert "UCsublike000000000000000" in by_id, "continuing subscription survives last-like removal"
+    assert by_id["UCsublike000000000000000"]["likes"] == 0
+    assert "Liked channel" not in by_id["UCsublike000000000000000"]["provenance"]
+    assert "Subscribed channel" in by_id["UCsublike000000000000000"]["provenance"]
+    assert "UCendorsed00000000000000" in by_id, "1-hop endorsement from continuing subscription survives"
+
+
+def test_refresh_respects_wall_clock_budget():
+    col = FakeCollection()
+    doc = {
+        "ratings": {
+            f"v{i}": {"r": 5, "v": {"channelId": f"UCseed{i:018d}", "channelName": f"Seed {i}", "discoveryTopic": "rust"}}
+            for i in range(4)
+        },
+        "blocked_channels": {},
+    }
+    orig_http = ct._http_get_text
+    try:
+        def slow_http(url, timeout=5):
+            time.sleep(0.5)
+            return ""
+
+        ct._http_get_text = slow_http
+        t0 = time.monotonic()
+        out = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=0.15)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.45, f"refresh exceeded budget bound: {elapsed:.2f}s"
+        assert out["budgetExhausted"] is True
+        assert out["stored"] == 4, "base seeds still persisted when crawl hits budget"
+    finally:
+        ct._http_get_text = orig_http
+
+
 if __name__ == "__main__":
     test_parse_about_and_featured()
     test_promo_badge_narrowing_and_blocked_polarity()
@@ -317,4 +401,7 @@ if __name__ == "__main__":
     test_query_short_and_non_latin_topics_and_oembed_hn()
     test_refresh_resolves_handle_endorsements_and_prunes_stale()
     test_brain_graph_corroboration_and_long_topic()
+    test_placeholder_channels_excluded_from_seeds_and_cache()
+    test_unliking_last_video_preserves_continuing_subscription_and_endorsement()
+    test_refresh_respects_wall_clock_budget()
     print("All channel_trust and brain_graph tests passed!")

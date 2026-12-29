@@ -148,4 +148,84 @@ console.log("Running Channel Trust Client Tests...\n");
     "startup initSmartFeed triggers background trust refresh with subscribedChannels");
 }
 
+// 3. Delayed topic response arriving after graph refresh or profile switch is discarded
+{
+  let resolveStale = null;
+  const { get } = boot({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/sync/trust/channels")) {
+        return {
+          ok: true,
+          json: () => new Promise((r) => { resolveStale = r; }),
+        };
+      }
+      if (u.includes("/sync/trust/graph")) {
+        return { ok: true, json: async () => ({ totalTrusted: 0, seeds: 0, endorsed1Hop: 0, lastRefreshedAt: Date.now(), topChannels: [] }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+  });
+  const CT = get("WGChannelTrust");
+  CT.resetCache();
+
+  const inflight = CT.fetchTrustedSupplyForTopic("pottery", 5);
+  await Promise.resolve();
+  await CT.loadTrustGraph(true);
+  resolveStale({
+    channels: [{ channelId: "UCstaleCh", name: "Stale Channel", trustScore: 0.9 }],
+    videos: [{ id: "staleVid", title: "Stale Video", channelId: "UCstaleCh", channelName: "Stale Channel" }],
+  });
+  const staleRes = await inflight;
+  assert.deepStrictEqual(Array.from(staleRes), [], "stale topic response returns empty after graph refresh");
+  assert.strictEqual(CT.getChannelTrust("UCstaleCh", "").trustScore, 0, "stale topic response must not repopulate incidental channel trust");
+}
+
+// 4. Failed refresh does not lock out automatic refresh for 6 hours
+{
+  let refreshAttempts = 0;
+  let shouldFail = true;
+  let fakeNow = 1_700_000_000_000;
+  const { get, ctx } = boot({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("/sync/trust/refresh")) {
+        refreshAttempts += 1;
+        if (shouldFail) return { ok: false, status: 504, json: async () => ({}) };
+        return { ok: true, json: async () => ({ seeds: 1, crawled: 1, endorsed1Hop: 0 }) };
+      }
+      if (u.includes("/sync/trust/graph")) {
+        return { ok: true, json: async () => ({ totalTrusted: 1, seeds: 1, endorsed1Hop: 0, lastRefreshedAt: fakeNow, topChannels: [] }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+  });
+  const VmDate = get("Date");
+  const origDateNow = VmDate.now;
+  VmDate.now = () => fakeNow;
+  try {
+    const CT = get("WGChannelTrust");
+    CT.resetCache();
+
+    await CT.triggerBackgroundRefresh(["rust"], []);
+    assert.strictEqual(refreshAttempts, 1, "first failed refresh attempted");
+    // Immediate retry suppressed during short retry window.
+    await CT.triggerBackgroundRefresh(["rust"], []);
+    assert.strictEqual(refreshAttempts, 1, "immediate retry throttled during 5-minute backoff");
+
+    // Advance 6 minutes (well under 6 hours) and succeed.
+    fakeNow += 6 * 60 * 1000;
+    shouldFail = false;
+    await CT.triggerBackgroundRefresh(["rust"], []);
+    assert.strictEqual(refreshAttempts, 2, "failed refresh allows retry after 5-minute backoff instead of 6 hours");
+
+    // After success, suppressed for 6 hours.
+    fakeNow += 60 * 60 * 1000;
+    await CT.triggerBackgroundRefresh(["rust"], []);
+    assert.strictEqual(refreshAttempts, 2, "successful refresh suppresses retries for 6 hours");
+  } finally {
+    VmDate.now = origDateNow;
+  }
+}
+
 console.log("All Channel Trust Client Tests passed!");

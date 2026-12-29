@@ -3367,6 +3367,17 @@ function reconcileTopicOnSignal(phrase, kind) {
     if (t && t.uncorroborated && WGQuality.reconcileTopicCorroborationRecord(t, { normalizeTopic, topicClusterOf, isTopicMatchLabel, ratingStates: state.ratingStates, minedVideos: state.minedVideos, signalTotal: topicSignalTotal, baseWeights: LIKE_MINE_BASE_WEIGHT })) saveTopics();
 }
 
+function reconcileClusterCorroboration(acceptedLabels, acceptedClasses) {
+    if (typeof WGQuality === "undefined" || !WGQuality.reconcileUncorroboratedAfterCluster) return [];
+    const newlyAddedSet = new Set((acceptedLabels || []).map(normalizeTopic));
+    const primarySet = new Set((acceptedLabels || []).filter(p => acceptedClasses && acceptedClasses[p] === "primary").map(normalizeTopic));
+    return WGQuality.reconcileUncorroboratedAfterCluster(state.topics, state.smartFeedTopicsQueue, state.smartFeedUsedTopics, {
+        normalizeTopic, topicClusterOf, isTopicMatchLabel, ratingStates: state.ratingStates, minedVideos: state.minedVideos,
+        signalTotal: topicSignalTotal, baseWeights: LIKE_MINE_BASE_WEIGHT, newlyAddedSet, primarySet
+    });
+}
+const lookupVideoTrust = (v) => (typeof WGQuality !== "undefined" && WGQuality.resolveVideoTrust && typeof WGChannelTrust !== "undefined") ? WGQuality.resolveVideoTrust(WGChannelTrust, v) : null;
+
 function saveTopicSignals() { persistField("topic_signals", state.topicSignals); schedulePushRemoteState(); }
 
 /** Total for one signal kind across ALL browsers. */
@@ -4304,6 +4315,8 @@ function _wgReplayMinedFields(mined) {
         applied++;
     });
     if (applied > 0) {
+        try { ensureTopicClusterIndex(); } catch (e) { /* keep last map */ }
+        reconcileClusterCorroboration();
         pruneTopicPool();
         // One cluster-map revalidation for the whole (pruned) replay,
         // not one rebuild + localStorage round-trip per video.
@@ -6234,14 +6247,17 @@ function parseYouTubeSearchHtml(htmlText, opts) {
     return videos;
 }
 
+const wgIsPlaceholderChannel = (n) => (typeof WGQuality !== "undefined" && WGQuality.isPlaceholderChannelName) ? WGQuality.isPlaceholderChannelName(n) : (!String(n || "").trim() || String(n).trim().toLowerCase() === "youtube curation");
+const wgChannelLikeKey = (v) => (typeof WGQuality !== "undefined" && WGQuality.channelLikeCounterKey) ? WGQuality.channelLikeCounterKey(v) : "";
+
 let _likedChannelCache = null;
 function getLikedChannelAffinity() {
     if (_likedChannelCache) return _likedChannelCache;
     const map = new Map();
     Object.values(state.ratingStates || {}).forEach(st => {
         if (!st || st.r !== 5 || !st.v || !st.v.channelName) return;
-        const key = st.v.channelName.toLowerCase();
-        if (key === "youtube curation") return; // sync placeholder, not a channel
+        const key = st.v.channelName.trim().toLowerCase();
+        if (wgIsPlaceholderChannel(key)) return;
         map.set(key, (map.get(key) || 0) + 1);
     });
     _likedChannelCache = map;
@@ -6921,7 +6937,7 @@ function scoreDiscoveryVideo(video, ctx) {
     const topicLikeAffinity = ctx && ctx.likeCounts
         ? Math.min(1, (ctx.likeCounts[normalizeTopic(topic)] || 0) / 3) : 0;
     const channelQ = channelQualityForVideo(video, ctx);
-    const trustObj = typeof WGChannelTrust !== "undefined" ? (WGChannelTrust.getVideoTrust ? WGChannelTrust.getVideoTrust(video) : WGChannelTrust.getChannelTrust(video.channelId, video.channelName)) : null;
+    const trustObj = lookupVideoTrust(video);
     const viewScore = typeof WGQuality !== "undefined"
         ? WGQuality.specialistViewScore(views, !!(likedChannel || (trustObj && trustObj.trustScore >= 0.5)))
         : Math.min(1, Math.log10(views) / 6.5);
@@ -10900,8 +10916,8 @@ function buildLikedClusters() {
     // Same channel -> same cluster
     const byChannel = new Map();
     likedAll.forEach((v, i) => {
-        const key = (v.channelName || "").toLowerCase();
-        if (!key || key === "youtube curation") return;
+        const key = (v.channelName || "").trim().toLowerCase();
+        if (wgIsPlaceholderChannel(key)) return;
         if (byChannel.has(key)) union(byChannel.get(key), i);
         else byChannel.set(key, i);
     });
@@ -11311,25 +11327,17 @@ function clearFailedLikeExtractionsOnce() {
 function collectUnminedLikes() {
     const chanLikes = new Map();
     Object.values(state.ratingStates || {}).forEach(st => {
-        if (!st || st.r !== 5 || !st.v) return;
-        const k = String(st.v.channelId || st.v.channelName || "").trim().toLowerCase();
+        const k = (st && st.r === 5 && st.v) ? wgChannelLikeKey(st.v) : "";
         if (k) chanLikes.set(k, (chanLikes.get(k) || 0) + 1);
     });
-    return Object.entries(state.ratingStates || {})
-        .filter(([id, st]) => {
-            if (!st || st.r !== 5 || !st.v || !st.v.title ||
-                st.v.title === "Liked Video (Synced)" || (state.minedVideos || {})[id] ||
-                st.v.extractionFailed) {
-                return false;
-            }
-            if (typeof WGQuality !== "undefined" && WGQuality.isNonMineableLike) {
-                const k = String(st.v.channelId || st.v.channelName || "").trim().toLowerCase();
-                if (WGQuality.isNonMineableLike(st.v, null, chanLikes.get(k) || 0)) return false;
-            }
-            return true;
-        })
-        .sort((a, b) => (b[1].t || 0) - (a[1].t || 0))
-        .map(([id, st]) => ({ id, st }));
+    return Object.entries(state.ratingStates || {}).filter(([id, st]) => {
+        if (!st || st.r !== 5 || !st.v || !st.v.title || st.v.title === "Liked Video (Synced)" || (state.minedVideos || {})[id] || st.v.extractionFailed) return false;
+        if (typeof WGQuality !== "undefined" && WGQuality.isNonMineableLike) {
+            const k = wgChannelLikeKey(st.v);
+            if (WGQuality.isNonMineableLike(st.v, null, k ? (chanLikes.get(k) || 0) : 0)) return false;
+        }
+        return true;
+    }).sort((a, b) => (b[1].t || 0) - (a[1].t || 0)).map(([id, st]) => ({ id, st }));
 }
 
 function applyMinedTopics(videoId, ratedTopics, opts) {
@@ -11418,7 +11426,10 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         if (state.ontologyGraph) graphProcessRating(state.ontologyGraph, { ...(st.v || {}), id: videoId, matchedTopics: acceptedLabels }, 1);
     }
     state.minedVideos[videoId] = { t: Date.now(), topics: acceptedLabels, tiers: acceptedTiers, classes: acceptedClasses };
-    if (!(opts && opts.skipClusterIndex)) try { ensureTopicClusterIndex(); } catch (_e) {}
+    if (!(opts && opts.skipClusterIndex)) {
+        try { ensureTopicClusterIndex(); } catch (_e) {}
+        reconcileClusterCorroboration(acceptedLabels, acceptedClasses);
+    }
     invalidateLikedChannelCache();
     if (!quiet && acceptedLabels.length > 0) debug(`[Mining] ${videoId}: ${acceptedLabels.join(", ")}`);
     return added;
@@ -12083,9 +12094,7 @@ function rankScoreFor(v, ctx) {
     let qualityDelta = typeof v._channelDemote === "number" ? v._channelDemote : 0;
     if (typeof WGQuality !== "undefined" && WGQuality) {
         const likedExempt = !!(ctx && ctx.likedChannels && ctx.likedChannels.has((v.channelName || "").toLowerCase()));
-        const trust = (typeof WGChannelTrust !== "undefined" && WGChannelTrust)
-            ? (WGChannelTrust.getVideoTrust ? WGChannelTrust.getVideoTrust(v) : WGChannelTrust.getChannelTrust(v.channelId, v.channelName))
-            : null;
+        const trust = lookupVideoTrust(v);
         const trustedExempt = !!(trust && trust.trustScore >= 0.5);
         const cb = typeof WGQuality.analyzeClickbait === "function"
             ? WGQuality.analyzeClickbait(v, { likedExempt, trustedExempt })
@@ -13327,7 +13336,7 @@ function checkDiscoveryChannelGates(v, ctx, chanName, likedExempt, cq, blockedCh
     }
     const profile = ctx.channelProfiles[channelProfileKey(v)];
     if (!profile || likedExempt || blockedChannel) return true;
-    const trust = typeof WGChannelTrust !== "undefined" ? (WGChannelTrust.getVideoTrust ? WGChannelTrust.getVideoTrust(v) : WGChannelTrust.getChannelTrust(v.channelId, v.channelName)) : null;
+    const trust = lookupVideoTrust(v);
     const trustedExempt = !!(trust && trust.trustScore >= 0.5);
     let verdict = ctx.gossipVerdicts.get(profile);
     if (!verdict) { verdict = shouldDropGossipChannel(profile, ctx.topic, { likedExempt, musicTopic: ctx.gossipMusicTopic, musicArtists: ctx.gossipMusicArtists }); ctx.gossipVerdicts.set(profile, verdict); }
@@ -13379,7 +13388,7 @@ function evaluateDiscoveryVideoGate(v, ctx) {
     if (spamReason) { ctx.spamDropped[spamReason] = (ctx.spamDropped[spamReason] || 0) + 1; ctx.rejectCandidate(v, spamReason); return false; }
     const chanName = (v.channelName || "").toLowerCase();
     const likedExempt = ctx.spamLikedChannels.has(chanName);
-    const trust = typeof WGChannelTrust !== "undefined" ? (WGChannelTrust.getVideoTrust ? WGChannelTrust.getVideoTrust(v) : WGChannelTrust.getChannelTrust(v.channelId, v.channelName)) : null;
+    const trust = lookupVideoTrust(v);
     if (typeof WGQuality !== "undefined" && WGQuality.shouldRejectDiscoveryVideo(v, likedExempt, trust)) {
         ctx.spamDropped.clickbait = (ctx.spamDropped.clickbait || 0) + 1;
         ctx.rejectCandidate(v, "clickbait");
@@ -14207,7 +14216,7 @@ function hydrateFastFanTopic(cache, topic, likedChannels, recentShownIds) {
         const likedExempt = !!(likedChannels && likedChannels.has((v.channelName || "").toLowerCase()));
         if (isRejectedByFacet(v.title || "") || isSpamShapedVideo(v, likedChannels) || discoveryQualityFloorReason(v, floorCtx, likedExempt)) return false;
         if (typeof WGQuality !== "undefined" && WGQuality.passesHardQualityGates) {
-            const trust = typeof WGChannelTrust !== "undefined" && WGChannelTrust.getVideoTrust ? WGChannelTrust.getVideoTrust(v) : null;
+            const trust = lookupVideoTrust(v);
             if (!WGQuality.passesHardQualityGates(v, { likedExempt, trust }).ok) return false;
         }
         const verdict = cachedClassificationFor(v.id, topic);

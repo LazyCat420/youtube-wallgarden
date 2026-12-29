@@ -517,6 +517,21 @@
         };
     }
 
+    const PLACEHOLDER_CHANNEL_NAMES = new Set(["youtube curation", "unknown channel", "unknown"]);
+
+    function isPlaceholderChannelName(name) {
+        const key = String(name || "").trim().toLowerCase();
+        return !key || PLACEHOLDER_CHANNEL_NAMES.has(key);
+    }
+
+    function channelLikeCounterKey(v) {
+        if (!v) return "";
+        const cid = String(v.channelId || "").trim().toLowerCase();
+        if (cid) return cid;
+        const nm = String(v.channelName || "").trim().toLowerCase();
+        return isPlaceholderChannelName(nm) ? "" : nm;
+    }
+
     function resolveVideoTrust(trustMod, video) {
         if (!trustMod) return null;
         if (typeof trustMod.getVideoTrust === "function") return trustMod.getVideoTrust(video);
@@ -628,6 +643,22 @@
         return changed;
     }
 
+    function reconcileUncorroboratedAfterCluster(topics, queue, usedTopics, ctx) {
+        const promoted = [];
+        const normFn = (ctx && ctx.normalizeTopic) || ((s) => String(s || "").trim().toLowerCase());
+        (topics || []).forEach((t) => {
+            if (!t || !t.uncorroborated) return;
+            if (!reconcileTopicCorroborationRecord(t, ctx)) return;
+            promoted.push(t.phrase);
+            const k = normFn(t.phrase);
+            if (ctx && ctx.newlyAddedSet && ctx.newlyAddedSet.has(k)) t.bornRole = "core";
+            if (queue && (queue.includes(t.phrase) || (ctx && ctx.primarySet && ctx.primarySet.has(k)))) {
+                enqueueMinedTopic(queue, usedTopics || [], t.phrase, true);
+            }
+        });
+        return promoted;
+    }
+
     function enqueueMinedTopic(queue, usedTopics, storedPhrase, corroborated) {
         const existingQueueIdx = queue.indexOf(storedPhrase);
         if (corroborated) {
@@ -668,9 +699,13 @@
         applyOneMinedTopicPlacement,
         reconcileTopicCorroborationRecord,
         reconcileAllTopicsCorroboration,
+        reconcileUncorroboratedAfterCluster,
         buildResetTopicRecord,
         filterPoolSuggestions,
         computeTopicOriginMix,
+        isPlaceholderChannelName,
+        channelLikeCounterKey,
+        resolveVideoTrust,
         filterAndRankDiscoverVideos,
         enqueueMinedTopic
     };

@@ -269,4 +269,104 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.ok(idxPicked > 0 && idxClusters > idxPicked, "Discover rail renders Picked for You before Your Clusters");
 }
 
+// 10. Two distinct newly mined phrases that cluster together both promote to core
+//     (both direct applyMinedTopics and batched _wgReplayMinedFields)
+{
+  const { get, state } = boot();
+  const now = Date.now();
+  const bgTopics = [
+    "rust compilers", "linux kernel", "sourdough baking", "chess endgames",
+    "no till gardening", "jazz harmony", "quantum optics", "paper origami",
+    "espresso extraction", "gravel cycling", "amateur astronomy", "native botany",
+    "coastal sailing", "handloom weaving",
+  ];
+  state.topics = bgTopics.map(phrase => ({ phrase, weight: 8, addedAt: now, origin: "hand", role: "core" }));
+  state.ratingStates = {
+    c1: { r: 5, t: now, v: { id: "c1", title: "Ceramic Glaze Firing Cone 6", channelName: "Studio A" } },
+    c2: { r: 5, t: now, v: { id: "c2", title: "Stoneware Glaze Firing Reduction", channelName: "Studio B" } },
+  };
+  get("applyMinedTopics")("c1", [{ topic: "ceramic glaze firing", tier: "A" }], { title: "Ceramic Glaze Firing Cone 6" });
+  const t1 = state.topics.find(t => t.phrase === "ceramic glaze firing");
+  assert.strictEqual(t1.role, "adjacent", "first glaze phrase starts adjacent");
+  assert.strictEqual(t1.uncorroborated, true, "first glaze phrase starts uncorroborated");
+
+  get("applyMinedTopics")("c2", [{ topic: "stoneware glaze firing", tier: "A" }], { title: "Stoneware Glaze Firing Reduction" });
+  const t2 = state.topics.find(t => t.phrase === "stoneware glaze firing");
+  assert.ok(t1 && t2 && t1 !== t2, "two distinct phrases stored separately");
+  const cl1 = get("topicClusterOf")("ceramic glaze firing");
+  const cl2 = get("topicClusterOf")("stoneware glaze firing");
+  assert.ok(cl1 === cl2 && !cl1.startsWith("solo:"), "newly mined phrases share a non-solo cluster");
+  assert.strictEqual(t1.role, "core", "first newly clustered glaze phrase promotes to core");
+  assert.ok(!t1.uncorroborated, "first newly clustered glaze phrase clears uncorroborated");
+  assert.strictEqual(t2.role, "core", "second newly clustered glaze phrase promotes to core");
+  assert.ok(!t2.uncorroborated, "second newly clustered glaze phrase clears uncorroborated");
+
+  // Batched sync replay path (_wgReplayMinedFields) also reconciles newly clustered phrases.
+  const b2 = boot();
+  b2.state.topics = bgTopics.map(phrase => ({ phrase, weight: 8, addedAt: now, origin: "hand", role: "core" }));
+  b2.state.ratingStates = {
+    r1: { r: 5, t: now, v: { id: "r1", title: "Ceramic Glaze Firing Cone 6", channelName: "Studio A" } },
+    r2: { r: 5, t: now, v: { id: "r2", title: "Stoneware Glaze Firing Reduction", channelName: "Studio B" } },
+  };
+  b2.get("_wgReplayMinedFields")({
+    r1: { t: now, topics: ["ceramic glaze firing"], tiers: { "ceramic glaze firing": "A" }, classes: { "ceramic glaze firing": "primary" } },
+    r2: { t: now, topics: ["stoneware glaze firing"], tiers: { "stoneware glaze firing": "A" }, classes: { "stoneware glaze firing": "primary" } },
+  });
+  const rt1 = b2.state.topics.find(t => t.phrase === "ceramic glaze firing");
+  const rt2 = b2.state.topics.find(t => t.phrase === "stoneware glaze firing");
+  assert.strictEqual(rt1.role, "core", "replayed clustered phrase 1 promotes to core");
+  assert.strictEqual(rt2.role, "core", "replayed clustered phrase 2 promotes to core");
+  assert.ok(!rt1.uncorroborated && !rt2.uncorroborated, "replayed clustered phrases clear uncorroborated");
+}
+
+// 11. Placeholder channels ("YouTube Curation" / "Unknown Channel") do not supply false repeat-like evidence
+{
+  const { get, state } = boot();
+  const now = Date.now();
+  state.ratingStates = {
+    ph1: { r: 5, t: now, v: { id: "ph1", title: "Quick Short Gag One", channelName: "YouTube Curation", duration: 45 } },
+    ph2: { r: 5, t: now, v: { id: "ph2", title: "Quick Short Gag Two", channelName: "YouTube Curation", duration: 45 } },
+    uk1: { r: 5, t: now, v: { id: "uk1", title: "Unknown Clip One", channelName: "Unknown Channel", duration: 45 } },
+    uk2: { r: 5, t: now, v: { id: "uk2", title: "Unknown Clip Two", channelName: "Unknown Channel", duration: 45 } },
+    id1: { r: 5, t: now, v: { id: "id1", title: "Real Channel Tip One", channelId: "UCrealTip00000000000000", channelName: "YouTube Curation", duration: 45 } },
+    id2: { r: 5, t: now, v: { id: "id2", title: "Real Channel Tip Two", channelId: "UCrealTip00000000000000", channelName: "YouTube Curation", duration: 45 } },
+  };
+  const unminedIds = Array.from(get("collectUnminedLikes")(), x => x.id).sort();
+  assert.deepStrictEqual(unminedIds, ["id1", "id2"], "placeholder names must not trigger repeat-like exception while genuine channelIds stay counted");
+}
+
+// 12. Shared WGQuality.resolveVideoTrust works with channel-only trust adapter across Home and fast-fan
+{
+  const { get, ctx } = boot();
+  const now = Date.now();
+  const prevTrust = ctx.WGChannelTrust;
+  ctx.WGChannelTrust = {
+    getChannelTrust: (cid) => (cid === "UCtrustedOnly" ? { trustScore: 0.9, tier: "seed", joinedYear: 2012, provenance: ["Liked channel"] } : { trustScore: 0, tier: "unknown", joinedYear: null, provenance: [] }),
+  };
+  try {
+    const trustedSlopTitle = {
+      id: "ffTrust1",
+      title: "STOP Doing This!! 10 Things Nobody Talks About (SHOCKING)",
+      channelId: "UCtrustedOnly",
+      channelName: "Trusted Creator",
+      duration: 600,
+      viewCount: 50000,
+    };
+    const untrustedSlopTitle = {
+      id: "ffUntrust1",
+      title: "STOP Doing This!! 10 Things Nobody Talks About (SHOCKING)",
+      channelId: "UCrandomSlop",
+      channelName: "Random Slop Clips",
+      duration: 600,
+      viewCount: 50000,
+    };
+    const cache = { pottery: { at: now, videos: [trustedSlopTitle, untrustedSlopTitle] } };
+    const hydrated = get("hydrateFastFanTopic")(cache, "pottery", new Set(), new Set());
+    assert.deepStrictEqual(Array.from(hydrated.videos, v => v.id), ["ffTrust1"], "fast-fan hydration uses shared resolveVideoTrust channel fallback");
+    assert.strictEqual(get("WGQuality").resolveVideoTrust(ctx.WGChannelTrust, trustedSlopTitle).trustScore, 0.9, "WGQuality.resolveVideoTrust exported and works with channel-only adapter");
+  } finally {
+    ctx.WGChannelTrust = prevTrust;
+  }
+}
+
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");
