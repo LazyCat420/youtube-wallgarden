@@ -5,8 +5,11 @@
 // the 400 cap evicted the topics the feed actually SERVED first, and an
 // IGNORED topic (shown 8+, never touched) was re-sampled at full weight on
 // every refill, forever.
+import fs from "node:fs";
 import assert from "node:assert";
 import { boot } from "./_boot.mjs";
+
+const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
 
 const DAY = 86400e3;
 const sig = (counts, t) => ({ t: t || Date.now(), c: { cA: counts }, f: {} });
