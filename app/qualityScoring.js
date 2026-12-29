@@ -566,29 +566,42 @@
         });
     }
 
-    function buildResetTopicRecord(k, prev, ctx) {
-        const isHand = Boolean(prev && prev.origin === "hand");
-        const distinctLikes = countDistinctLikedVideosForTopic(ctx.ratingStates, ctx.minedVideos, k, ctx);
-        const corroborated = isTopicCorroborated({ existingHand: isHand, distinctLikes, plays: ctx.plays, opens: ctx.opens });
+    function resolveResetRole(prev, ctx, corroborated, isLikeMined) {
+        if (ctx.retired) return "adjacent";
+        if (corroborated && isLikeMined) return "core";
+        if (prev && ctx.topicRoles.includes(prev.role)) return prev.role;
+        return corroborated ? "core" : "adjacent";
+    }
+
+    function computeResetWeight(prev, ctx, corroborated, isHand) {
+        if (ctx.retired) return 6;
         let weight = (prev && typeof prev.weight === "number")
-            ? prev.weight : Math.max(2, Math.min(16, Math.round(2 + 4 * ctx.likes)));
-        let role = (corroborated && !ctx.retired && (ctx.likes > 0 || (prev && prev.origin === "like-mined")))
-            ? "core"
-            : ((prev && ctx.topicRoles.includes(prev.role)) ? prev.role : (corroborated ? "core" : "adjacent"));
-        let bornRole = (prev && prev.bornRole) ? prev.bornRole : role;
-        if (ctx.likes > 0 && !ctx.retired && corroborated) weight = Math.max(weight, ctx.baseWeights.A);
+            ? prev.weight
+            : Math.max(2, Math.min(16, Math.round(2 + 4 * ctx.likes)));
+        if (ctx.likes > 0 && corroborated) weight = Math.max(weight, ctx.baseWeights.A);
         if (ctx.playProven && corroborated) weight = Math.max(weight, 8);
         if (isHand) weight = Math.max(weight, prev.weight || 5);
-        if (ctx.retired) { role = "adjacent"; bornRole = "adjacent"; weight = 6; }
+        return weight;
+    }
+
+    function buildResetTopicRecord(k, prev, ctx) {
+        const isHand = Boolean(prev && prev.origin === "hand");
+        const isLikeMined = ctx.likes > 0 || Boolean(prev && prev.origin === "like-mined");
+        const distinctLikes = countDistinctLikedVideosForTopic(ctx.ratingStates, ctx.minedVideos, k, ctx);
+        const corroborated = isTopicCorroborated({ existingHand: isHand, distinctLikes, plays: ctx.plays, opens: ctx.opens });
+        const origin = isHand ? "hand" : (isLikeMined ? "like-mined" : "engaged");
+        const role = resolveResetRole(prev, ctx, corroborated, isLikeMined);
+        const bornRole = ctx.retired ? "adjacent" : ((prev && prev.bornRole) || role);
+        const weight = computeResetWeight(prev, ctx, corroborated, isHand);
         const rec = {
             phrase: prev ? prev.phrase : k,
             weight,
             addedAt: (prev && prev.addedAt) || ctx.now,
-            origin: isHand ? "hand" : (ctx.likes > 0 || (prev && prev.origin === "like-mined")) ? "like-mined" : "engaged",
+            origin,
             role,
             bornRole
         };
-        if (rec.origin === "like-mined" && !corroborated && !ctx.retired) {
+        if (origin === "like-mined" && !corroborated && !ctx.retired) {
             rec.uncorroborated = true;
             rec.role = "adjacent";
             rec.bornRole = "adjacent";
