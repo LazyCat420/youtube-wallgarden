@@ -251,7 +251,10 @@
         items.forEach((c) => {
             if (!c || !c.verdict) return;
             const label = String(c.label || "").trim().toUpperCase();
-            if (label && !QUALITY_AUDIT_LABELS.has(label)) return;
+            if (label && !QUALITY_AUDIT_LABELS.has(label)) {
+                if (typeof debug === "function") debug(`[Quality Audit] Ignored unrecognized label "${label}"`);
+                return;
+            }
             const reason = String((c.evidence && c.evidence.why) || "");
             if (c.verdict === "ABSTAIN" && reason === "bad-output") return;
             const nameKey = String(c.name || "").trim().toLowerCase();
@@ -708,40 +711,15 @@
     }
 
     const api = {
-        FACET_ASSOCIATION_GRAPH,
-        stripInvisibleTitle,
-        hasUsableTitle,
-        isStandaloneMusicLike,
-        isNonMineableLike,
-        analyzeClickbait,
-        specialistViewScore,
-        durationFitScore,
-        scoreUsefulness,
-        channelClickbaitGate,
-        getCachedQualityAudit,
-        scheduleQualityChannelAudit,
-        evaluateChannelQualityGate,
-        passesHardQualityGates,
-        attributeDislikeTopicFromTitle,
-        computeVideoQualityAdjustments,
-        shouldRejectDiscoveryVideo,
-        computeMinedWeightAndRole,
-        isTopicCorroborated,
-        isMinedTopicsCleared,
-        effectiveLikedVideoTopics,
-        countDistinctLikedVideosForTopic,
-        applyOneMinedTopicPlacement,
-        reconcileTopicCorroborationRecord,
-        reconcileAllTopicsCorroboration,
-        reconcileUncorroboratedAfterCluster,
-        buildResetTopicRecord,
-        filterPoolSuggestions,
-        computeTopicOriginMix,
-        isPlaceholderChannelName,
-        channelLikeCounterKey,
-        resolveVideoTrust,
-        filterAndRankDiscoverVideos,
-        enqueueMinedTopic
+        FACET_ASSOCIATION_GRAPH, stripInvisibleTitle, hasUsableTitle, isStandaloneMusicLike,
+        isNonMineableLike, analyzeClickbait, specialistViewScore, durationFitScore, scoreUsefulness,
+        channelClickbaitGate, getCachedQualityAudit, scheduleQualityChannelAudit, evaluateChannelQualityGate,
+        passesHardQualityGates, attributeDislikeTopicFromTitle, computeVideoQualityAdjustments,
+        shouldRejectDiscoveryVideo, computeMinedWeightAndRole, isTopicCorroborated, isMinedTopicsCleared,
+        effectiveLikedVideoTopics, countDistinctLikedVideosForTopic, applyOneMinedTopicPlacement,
+        reconcileTopicCorroborationRecord, reconcileAllTopicsCorroboration, reconcileUncorroboratedAfterCluster,
+        buildResetTopicRecord, filterPoolSuggestions, computeTopicOriginMix, isPlaceholderChannelName,
+        channelLikeCounterKey, resolveVideoTrust, filterAndRankDiscoverVideos, enqueueMinedTopic
     };
     if (typeof window !== "undefined") window.WGQuality = api;
     if (typeof globalThis !== "undefined") globalThis.WGQuality = api;

@@ -554,3 +554,82 @@ def dedupe_loaded_seeds_by_uc(by_key: dict[str, dict], active_seed_keys: set[str
             active_seed_keys.discard(dup)
             remap[dup] = primary
     return remap
+
+
+def load_cache_state(col, blocked, cutoff: int) -> tuple[dict[str, dict], set[str]]:
+    if col is None:
+        return {}, set()
+    try:
+        rows = col.find({"updatedAt": {"$gte": cutoff}}, {"_id": 0})
+    except (OSError, RuntimeError, LookupError, TypeError, ValueError):
+        return {}, set()
+    valid: dict[str, dict] = {}
+    blocked_aliases: set[str] = set()
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("key"):
+            continue
+        if is_record_blocked(r, blocked):
+            for raw in (r.get("key"), r.get("channelId"), r.get("handle"), *(r.get("aliases") or ())):
+                norm = _norm_channel_id(raw or "")
+                if norm:
+                    blocked_aliases.add(norm)
+            continue
+        if normalize_channel_name(str(r.get("name") or "")) not in _SYNTHETIC_CHANNEL_NAMES:
+            valid[str(r["key"])] = r
+    return valid, blocked_aliases
+
+
+def filter_blocked_alias_seeds(seeds: dict[str, dict], blocked_aliases: set[str]) -> None:
+    if not blocked_aliases:
+        return
+    for key in list(seeds.keys()):
+        s = seeds[key]
+        ids = (key, s.get("channelId"), s.get("handle"), *(s.get("aliases") or ()))
+        if any(_norm_channel_id(x or "") in blocked_aliases for x in ids if x):
+            del seeds[key]
+
+
+def index_cached_seed_aliases(cached_by_key: dict[str, dict]) -> dict[str, dict]:
+    by_alias: dict[str, dict] = {}
+    for row in cached_by_key.values():
+        if row.get("tier") != "seed":
+            continue
+        for alias in (row.get("handle"), *(row.get("aliases") or ())):
+            norm_a = _norm_channel_id(alias or "")
+            if norm_a and norm_a not in by_alias:
+                by_alias[norm_a] = row
+    return by_alias
+
+
+def lookup_cached_seed(
+    seed: dict, cached_by_key: dict[str, dict], cached_by_alias: dict[str, dict], *, seeds_only: bool = True,
+) -> dict | None:
+    row = cached_by_key.get(seed["key"]) or cached_by_alias.get(_norm_channel_id(seed["key"]))
+    if not row and seed.get("channelId"):
+        row = cached_by_key.get(str(seed["channelId"])) or cached_by_alias.get(_norm_channel_id(seed["channelId"]))
+    if not row:
+        return None
+    return row if (not seeds_only or row.get("tier") == "seed") else None
+
+
+def attach_cached_peers(
+    cached_by_key: dict[str, dict], by_key: dict[str, dict], active_seed_keys: set[str], remap: dict[str, str],
+) -> None:
+    active_cids = {str(by_key[k].get("channelId") or "") for k in active_seed_keys if k in by_key}
+    active_cids.discard("")
+    for key, row in cached_by_key.items():
+        row_cid = str(row.get("channelId") or "")
+        if key in active_seed_keys or key in remap or row.get("tier") == "seed" or (row_cid and row_cid in active_cids):
+            continue
+        endorsed_by = row.get("endorsedBy")
+        if isinstance(endorsed_by, list) and endorsed_by:
+            active_endorsers = sorted({remap.get(s, s) for s in endorsed_by if remap.get(s, s) in active_seed_keys})
+            if not active_endorsers:
+                continue
+            peer = dict(row)
+            peer["endorsedBy"] = active_endorsers
+            peer["endorsements"] = len(active_endorsers)
+            peer["topics"] = sorted({t for s in active_endorsers for t in (by_key.get(s, {}).get("topics") or []) if t})[:15]
+            by_key[key] = compute_channel_trust_record(peer, preserve_updated_at=True)
+        else:
+            by_key[key] = row

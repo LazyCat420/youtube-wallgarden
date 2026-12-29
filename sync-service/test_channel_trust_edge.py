@@ -168,11 +168,91 @@ def test_international_handle_url_encoding_and_reliked_cleared_mined():
     assert url_ko == "https://www.youtube.com/@%ED%95%9C%EA%B5%AD%EC%96%B4/about"
     assert ct.encode_handle_about_url("@%ED%95%9C%EA%B5%AD%EC%96%B4") == url_ko, "avoid double encoding"
 
+    # End-to-end seed crawl requests percent-encoded URL for international @handle.
+    seen_urls: list[str] = []
+    orig_http = ct._http_get_text
+    try:
+        def ko_http(url, timeout=5):
+            seen_urls.append(url)
+            if "/about" in url:
+                return '<link rel="canonical" href="https://www.youtube.com/channel/UCko00000000000000000000">'
+            return "<feed xmlns='http://www.w3.org/2005/Atom'><title>KO</title></feed>"
+
+        ct._http_get_text = ko_http
+        col = FakeCollection()
+        ct.refresh_trust_graph({"channels": [{"id": "@한국어", "name": "한국어 채널"}]}, col=col, force=True, budget_s=4.0)
+        assert url_ko in seen_urls
+        assert col.docs["@한국어"]["channelId"] == "UCko00000000000000000000"
+    finally:
+        ct._http_get_text = orig_http
+
     # Re-liked video (rating.t > mined.t) with explicitly cleared mined topics=[] must stay cleared.
     now_ms = int(time.time() * 1000)
     rec = {"r": 5, "t": now_ms, "v": {"title": "Clip", "matchedTopics": ["k-pop animated parodies"], "discoveryTopic": "standup comedy"}}
     cleared_mined = {"t": now_ms - 10_000, "topics": []}
     assert bg._video_topic_labels(rec, cleared_mined) == ["standup comedy"]
+
+
+def test_alias_blocking_alias_endorsements_refresh_recovery_and_direct_uc_dedupe():
+    now_ms = int(time.time() * 1000)
+    uc = "UC" + "1" * 22
+    alpha_uc = "UC" + "2" * 22
+    peer_uc = "UC" + "5" * 22
+    col = FakeCollection([
+        {
+            "key": uc, "channelId": uc, "handle": "@abc", "aliases": ["@abc"],
+            "tier": "seed", "name": "Maker", "provenance": ["Subscribed channel"],
+            "recentVideos": [{"id": "cachedVid01", "title": "Cached"}], "joinedYear": 2016,
+            "updatedAt": now_ms, "refreshedAt": now_ms - 5000,
+        },
+        {
+            "key": peer_uc, "channelId": peer_uc, "tier": "endorsed_1hop", "name": "Peer",
+            "endorsedBy": [uc], "updatedAt": now_ms, "refreshedAt": now_ms - 5000,
+        },
+    ])
+    live_doc = {"channels": [{"id": "@abc", "name": "Maker"}], "blocked_channels": {}}
+    # Alias-matched live @handle seed retains peer endorsed under cached UC key.
+    s_ok = ct.build_trust_summary(live_doc, col=col)
+    assert s_ok["seeds"] == 1 and s_ok["endorsed1Hop"] == 1
+
+    # Blocking canonical UC excludes live @handle seed and its endorsed peer too.
+    s_blk = ct.build_trust_summary({**live_doc, "blocked_channels": {uc: {"id": uc, "blocked": True}}}, col=col)
+    assert s_blk["seeds"] == 0 and s_blk["endorsed1Hop"] == 0
+
+    # Refresh recovers cached UC + recentVideos + endorsements via alias when handle fetch fails.
+    orig_http = ct._http_get_text
+    try:
+        ct._http_get_text = lambda url, timeout=5: (_ for _ in ()).throw(TimeoutError("offline"))
+        col_rec = FakeCollection(list(col.docs.values()))
+        ct.refresh_trust_graph(live_doc, col=col_rec, force=True, budget_s=0.3)
+        assert col_rec.docs["@abc"]["channelId"] == uc
+        assert col_rec.docs["@abc"]["recentVideos"][0]["id"] == "cachedVid01"
+        assert peer_uc in col_rec.docs and col_rec.docs[peer_uc]["endorsedBy"] == ["@abc"]
+
+        # Direct UC mention from another seed must not duplicate a handle seed restored from cache.
+        def direct_mention_http(url, timeout=5):
+            if alpha_uc in url and "/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2015"}}'
+            if alpha_uc in url and "/feeds/videos.xml" in url:
+                return (
+                    f"<feed xmlns='http://www.w3.org/2005/Atom' xmlns:yt='http://www.youtube.com/xml/schemas/2015'"
+                    f" xmlns:media='http://search.yahoo.com/mrss/'><title>Alpha</title>"
+                    f"<entry><yt:videoId>aVid0000001</yt:videoId><title>T</title>"
+                    f"<media:group><media:description>https://youtube.com/channel/{uc}</media:description></media:group></entry></feed>"
+                )
+            raise TimeoutError("beta offline")
+
+        ct._http_get_text = direct_mention_http
+        col_dup = FakeCollection([{
+            "key": "@beta", "channelId": uc, "handle": "@beta", "tier": "seed", "name": "Beta",
+            "updatedAt": now_ms, "refreshedAt": now_ms - 1000,
+        }])
+        doc_dup = {"channels": [{"id": alpha_uc, "name": "Alpha"}, {"id": "@beta", "name": "Beta"}]}
+        ct.refresh_trust_graph(doc_dup, col=col_dup, force=True, budget_s=0.35)
+        assert col_dup.docs["@beta"]["channelId"] == uc
+        assert uc not in col_dup.docs, "direct UC mention must not duplicate cache-restored handle seed"
+    finally:
+        ct._http_get_text = orig_http
 
 
 if __name__ == "__main__":
@@ -183,4 +263,5 @@ if __name__ == "__main__":
     test_preserved_endorsement_keeps_original_updated_at()
     test_rss_retries_transport_timeout_and_skips_404_and_exhausted_deadline()
     test_international_handle_url_encoding_and_reliked_cleared_mined()
+    test_alias_blocking_alias_endorsements_refresh_recovery_and_direct_uc_dedupe()
     print("All channel_trust edge tests passed!")

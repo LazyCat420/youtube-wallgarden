@@ -356,6 +356,26 @@ console.log("Running Channel Trust Client Tests...\n");
   });
   assert.strictEqual(r404.status, 404);
   assert.strictEqual(calls, 1, "404 terminal absence not retried");
+
+  // Body read rejection inside timed attempt triggers retry and returns completed text.
+  calls = 0;
+  const rBody = await CT.fetchRssWithRetry("/youtube-feed/?channel_id=UC3", {
+    retryDelayMs: 0,
+    fetch: async () => {
+      calls += 1;
+      if (calls === 1) return { ok: true, status: 200, text: async () => { throw new Error("stream stall"); } };
+      return { ok: true, status: 200, text: async () => "<feed><title>Recovered</title></feed>" };
+    },
+  });
+  assert.strictEqual(calls, 2, "body read failure retried once inside timed attempt");
+  assert.strictEqual(await rBody.text(), "<feed><title>Recovered</title></feed>");
+
+  // Verify nginx /youtube-feed/ proxy sends feed-reader User-Agent and Atom Accept header.
+  const fs = await import("node:fs");
+  const nginxSrc = fs.readFileSync(new URL("../nginx.conf", import.meta.url), "utf8");
+  const feedBlock = nginxSrc.match(/location \/youtube-feed\/ \{[\s\S]*?\n    \}/);
+  assert.ok(feedBlock && feedBlock[0].includes("WallgardenFeedReader") && feedBlock[0].includes("application/atom+xml"),
+    "nginx /youtube-feed/ proxy sets feed-reader User-Agent and Atom Accept header");
 }
 
 console.log("All Channel Trust Client Tests passed!");

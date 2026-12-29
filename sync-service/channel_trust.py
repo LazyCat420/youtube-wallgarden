@@ -32,6 +32,7 @@ from channel_trust_parse import (
     _USER_AGENT,
     _merge_seed_pair,
     _norm_channel_id,
+    attach_cached_peers,
     compute_channel_trust_record,
     dedupe_loaded_seeds_by_uc,
     encode_handle_about_url,
@@ -39,12 +40,16 @@ from channel_trust_parse import (
     extract_description_channel_refs,
     extract_hn_youtube_videos,
     extract_reddit_youtube_channels as extract_reddit_youtube_channels,
+    filter_blocked_alias_seeds,
+    index_cached_seed_aliases,
     is_blocked_channel,
     is_preserved_subscribed_seed,
     is_promo_badge_channel,
     is_record_blocked,
     is_valid_atom_feed,
+    load_cache_state,
     longevity_bonus as longevity_bonus,
+    lookup_cached_seed,
     merge_cached_seed_row,
     normalize_channel_name,
     parse_channel_about_html,
@@ -284,27 +289,13 @@ def _collect_seed_rss_and_handles(
                 pending_handles.append((seed, ref))
 
 
-def _load_valid_cache_map(col, blocked, cutoff: int) -> dict[str, dict]:
-    if col is None:
-        return {}
-    try:
-        rows = col.find({"updatedAt": {"$gte": cutoff}}, {"_id": 0})
-    except (OSError, RuntimeError, LookupError, TypeError, ValueError):
-        return {}
-    return {
-        str(r["key"]): r for r in rows
-        if isinstance(r, dict) and r.get("key")
-        and normalize_channel_name(str(r.get("name") or "")) not in _SYNTHETIC_CHANNEL_NAMES
-        and not is_record_blocked(r, blocked)
-    }
-
-
 def _merge_incomplete_cached_endorsements(
     cached_by_key: dict[str, dict], seeds: dict[str, dict], discovered_1hop: dict[str, dict],
     incomplete_keys: set[str], reassigned_keys: set[str] | None = None,
+    cache_to_live_key: dict[str, str] | None = None,
 ) -> list[dict]:
     seed_ids = _seed_identity_set(seeds)
-    reassigned = reassigned_keys or set()
+    reassigned, key_map = reassigned_keys or set(), cache_to_live_key or {}
     preserved: list[dict] = []
     for key, row in cached_by_key.items():
         if row.get("tier") != "endorsed_1hop" or _norm_channel_id(key) in seed_ids or _norm_channel_id(row.get("channelId") or "") in seed_ids:
@@ -312,7 +303,10 @@ def _merge_incomplete_cached_endorsements(
         raw_by = row.get("endorsedBy")
         if not isinstance(raw_by, list) or not raw_by:
             continue
-        keep_by = [s for s in raw_by if s in incomplete_keys and s not in reassigned and s in seeds]
+        keep_by = sorted({
+            key_map.get(s, s) for s in raw_by
+            if key_map.get(s, s) in incomplete_keys and key_map.get(s, s) not in reassigned and key_map.get(s, s) in seeds
+        })
         if not keep_by:
             continue
         if key in discovered_1hop:
@@ -322,8 +316,8 @@ def _merge_incomplete_cached_endorsements(
                 discovered_1hop[key]["topics"].update(seeds[s].get("topics") or ())
         else:
             kept = dict(row)
-            kept["endorsedBy"] = sorted(set(keep_by))
-            kept["endorsements"] = len(kept["endorsedBy"])
+            kept["endorsedBy"] = keep_by
+            kept["endorsements"] = len(keep_by)
             kept["topics"] = sorted({t for s in keep_by for t in (seeds[s].get("topics") or ()) if t})[:15]
             preserved.append(compute_channel_trust_record(kept, preserve_updated_at=True))
     return preserved
@@ -361,13 +355,13 @@ def _select_crawl_targets(records: list[dict]) -> list[dict]:
 
 
 def _resolve_target_about_and_rss(
-    targets: list[dict], cached_by_key: dict[str, dict], deadline: float,
+    targets: list[dict], cached_by_key: dict[str, dict], cached_by_alias: dict[str, dict], deadline: float,
 ) -> tuple[dict, set[str], bool, set[str], set[str]]:
     page_tasks = {}
     for seed in targets:
         key, cid = seed["key"], seed["channelId"]
-        prev = cached_by_key.get(key)
-        cached_uc = str(prev.get("channelId") or "") if (prev and prev.get("tier") == "seed") else ""
+        prev = lookup_cached_seed(seed, cached_by_key, cached_by_alias)
+        cached_uc = str(prev.get("channelId") or "") if prev else ""
         if cid.startswith("UC"):
             page_tasks[(key, "about")] = lambda t, c=cid: _safe_http_get(f"https://www.youtube.com/channel/{c}/about", timeout=t)
             page_tasks[(key, "rss")] = lambda t, c=cid, d=deadline: _safe_http_get_rss(f"https://www.youtube.com/feeds/videos.xml?channel_id={c}", timeout=t, deadline=d)
@@ -389,8 +383,8 @@ def _resolve_target_about_and_rss(
         if not canonical_uc:
             unresolved_keys.add(key)
             continue
-        prev = cached_by_key.get(key)
-        cached_uc = str(prev.get("channelId") or "") if (prev and prev.get("tier") == "seed") else ""
+        prev = lookup_cached_seed(seed, cached_by_key, cached_by_alias)
+        cached_uc = str(prev.get("channelId") or "") if prev else ""
         seed["handle"] = cid
         seed["channelId"] = canonical_uc
         if cached_uc.startswith("UC") and canonical_uc != cached_uc:
@@ -409,7 +403,7 @@ def _resolve_target_about_and_rss(
 def _reconcile_resolved_seeds(
     seeds: dict[str, dict], target_keys: set[str], pages: dict,
     unresolved_keys: set[str], reassigned_keys: set[str], blocked,
-) -> None:
+) -> dict[str, str]:
     for key in list(seeds.keys()):
         if is_record_blocked(seeds[key], blocked):
             del seeds[key]
@@ -419,6 +413,7 @@ def _reconcile_resolved_seeds(
         cid = str(seed.get("channelId") or "")
         if cid.startswith("UC"):
             by_uc.setdefault(cid, []).append(key)
+    merged_remap: dict[str, str] = {}
     for cid, keys in by_uc.items():
         if len(keys) < 2:
             continue
@@ -427,6 +422,7 @@ def _reconcile_resolved_seeds(
             if dup == primary:
                 continue
             _merge_seed_pair(seeds[primary], seeds.pop(dup))
+            merged_remap[dup] = primary
             if dup in target_keys:
                 target_keys.discard(dup)
                 target_keys.add(primary)
@@ -439,6 +435,7 @@ def _reconcile_resolved_seeds(
             if dup in reassigned_keys:
                 reassigned_keys.discard(dup)
                 reassigned_keys.add(primary)
+    return merged_remap
 
 
 def _apply_seed_crawl_result(
@@ -509,19 +506,29 @@ def _resolve_pending_handles(
 
 def _crawl_seeds_and_handles(
     seeds: dict[str, dict], targets: list[dict], blocked, cached_by_key: dict[str, dict], deadline: float, now_ms: int,
-) -> tuple[dict[str, dict], set[str], int, bool, bool, set[str]]:
+    cached_by_alias: dict[str, dict] | None = None,
+) -> tuple[dict[str, dict], set[str], int, bool, bool, set[str], dict[str, str]]:
+    alias_map = cached_by_alias if cached_by_alias is not None else index_cached_seed_aliases(cached_by_key)
     pages, target_keys, budget_exhausted, unresolved_keys, reassigned_keys = _resolve_target_about_and_rss(
-        targets, cached_by_key, deadline
+        targets, cached_by_key, alias_map, deadline
     )
-    _reconcile_resolved_seeds(seeds, target_keys, pages, unresolved_keys, reassigned_keys, blocked)
+    cache_to_live: dict[str, str] = {}
+    for seed in seeds.values():
+        prev_seed = lookup_cached_seed(seed, cached_by_key, alias_map)
+        if prev_seed:
+            cache_to_live[str(prev_seed["key"])] = seed["key"]
+            if str(seed.get("channelId") or "").startswith("@") and str(prev_seed.get("channelId") or "").startswith("UC"):
+                seed["handle"] = seed["channelId"]
+                seed["channelId"] = prev_seed["channelId"]
+    merged_remap = _reconcile_resolved_seeds(seeds, target_keys, pages, unresolved_keys, reassigned_keys, blocked)
+    cache_to_live = {ck: merged_remap.get(lk, lk) for ck, lk in cache_to_live.items()} | merged_remap
 
     seed_ids = _seed_identity_set(seeds)
     discovered_1hop: dict[str, dict] = {}
     pending_handles: list[tuple[dict, str]] = []
     crawled, incomplete_keys = 0, set()
     for seed in seeds.values():
-        prev = cached_by_key.get(seed["key"])
-        prev_seed = prev if (prev and prev.get("tier") == "seed") else None
+        prev_seed = lookup_cached_seed(seed, cached_by_key, alias_map)
         did_crawl, is_incomplete = _apply_seed_crawl_result(
             seed, pages, prev_seed, seed_ids, blocked, discovered_1hop, pending_handles, now_ms, unresolved_keys
         )
@@ -532,12 +539,15 @@ def _crawl_seeds_and_handles(
 
     if _resolve_pending_handles(pending_handles, seeds, blocked, discovered_1hop, incomplete_keys, deadline):
         budget_exhausted = True
+    final_seed_ids = _seed_identity_set(seeds)
+    for k in [k for k in discovered_1hop if _norm_channel_id(k) in final_seed_ids]:
+        del discovered_1hop[k]
     target_incomplete = False
     for key in target_keys:
         if key in incomplete_keys:
             seeds[key]["refreshPartial"] = True
             target_incomplete = True
-    return discovered_1hop, incomplete_keys, crawled, budget_exhausted, target_incomplete, reassigned_keys
+    return discovered_1hop, incomplete_keys, crawled, budget_exhausted, target_incomplete, reassigned_keys, cache_to_live
 
 
 def refresh_trust_graph(
@@ -561,12 +571,16 @@ def refresh_trust_graph(
         deadline = time.monotonic() + max(0.1, float(budget_s))
         blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
         seeds = seed_trusted_channels(doc, subscribed_channels=subscribed_channels)
-        cached_by_key = _load_valid_cache_map(col, blocked, now_ms - TRUST_TTL_MS)
+        cached_by_key, blocked_aliases = load_cache_state(col, blocked, now_ms - TRUST_TTL_MS)
+        filter_blocked_alias_seeds(seeds, blocked_aliases)
+        cached_by_alias = index_cached_seed_aliases(cached_by_key)
         targets = _select_crawl_targets(list(seeds.values()))
-        discovered_1hop, incomplete_keys, crawled, budget_exhausted, target_incomplete, reassigned_keys = _crawl_seeds_and_handles(
-            seeds, targets, blocked, cached_by_key, deadline, now_ms
+        discovered_1hop, incomplete_keys, crawled, budget_exhausted, target_incomplete, reassigned_keys, cache_to_live = _crawl_seeds_and_handles(
+            seeds, targets, blocked, cached_by_key, deadline, now_ms, cached_by_alias
         )
-        preserved_1hop = _merge_incomplete_cached_endorsements(cached_by_key, seeds, discovered_1hop, incomplete_keys, reassigned_keys)
+        preserved_1hop = _merge_incomplete_cached_endorsements(
+            cached_by_key, seeds, discovered_1hop, incomplete_keys, reassigned_keys, cache_to_live
+        )
         fresh_records = [compute_channel_trust_record(e) for e in list(seeds.values()) + list(discovered_1hop.values())]
         for rec in fresh_records:
             if rec["tier"] != "seed" and not rec.get("refreshedAt"):
@@ -590,64 +604,35 @@ def refresh_trust_graph(
         _refresh_lock.release()
 
 
-def _index_cached_seed_aliases(cached_by_key: dict[str, dict]) -> dict[str, dict]:
-    by_alias: dict[str, dict] = {}
-    for row in cached_by_key.values():
-        if row.get("tier") != "seed":
-            continue
-        for alias in (row.get("handle"), *(row.get("aliases") or ())):
-            norm_a = _norm_channel_id(alias or "")
-            if norm_a and norm_a not in by_alias:
-                by_alias[norm_a] = row
-    return by_alias
-
-
-def _attach_cached_peers(
-    cached_by_key: dict[str, dict], by_key: dict[str, dict], active_seed_keys: set[str], remap: dict[str, str],
-) -> None:
-    active_cids = {str(by_key[k].get("channelId") or "") for k in active_seed_keys if k in by_key}
-    active_cids.discard("")
-    for key, row in cached_by_key.items():
-        row_cid = str(row.get("channelId") or "")
-        if key in active_seed_keys or key in remap or row.get("tier") == "seed" or (row_cid and row_cid in active_cids):
-            continue
-        endorsed_by = row.get("endorsedBy")
-        if isinstance(endorsed_by, list) and endorsed_by:
-            active_endorsers = sorted({remap.get(s, s) for s in endorsed_by if remap.get(s, s) in active_seed_keys})
-            if not active_endorsers:
-                continue
-            peer = dict(row)
-            peer["endorsedBy"] = active_endorsers
-            peer["endorsements"] = len(active_endorsers)
-            peer["topics"] = sorted({t for s in active_endorsers for t in (by_key.get(s, {}).get("topics") or []) if t})[:15]
-            by_key[key] = compute_channel_trust_record(peer, preserve_updated_at=True)
-        else:
-            by_key[key] = row
-
-
 def load_cached_trust_records(doc: dict, col=None, subscribed_channels: list | None = None) -> list[dict]:
     """Return live cached trusted_channels merged with in-doc seed channels."""
     now_ms = int(time.time() * 1000)
     blocked = doc.get("blocked_channels") if isinstance(doc.get("blocked_channels"), (dict, list)) else {}
     live_seeds = seed_trusted_channels(doc, subscribed_channels=subscribed_channels)
+    cached_by_key, blocked_aliases = load_cache_state(col, blocked, now_ms - TRUST_TTL_MS)
+    filter_blocked_alias_seeds(live_seeds, blocked_aliases)
     by_key: dict[str, dict] = {k: compute_channel_trust_record(seed) for k, seed in live_seeds.items()}
 
-    cached_by_key = _load_valid_cache_map(col, blocked, now_ms - TRUST_TTL_MS)
     if cached_by_key:
-        cached_by_alias = _index_cached_seed_aliases(cached_by_key)
+        cached_by_alias = index_cached_seed_aliases(cached_by_key)
         active_seed_keys = set(live_seeds.keys())
         matched_cache_keys: set[str] = set()
+        alias_remap: dict[str, str] = {}
         for key, live in live_seeds.items():
-            row = cached_by_key.get(key) or cached_by_alias.get(_norm_channel_id(key))
+            row = lookup_cached_seed(live, cached_by_key, cached_by_alias, seeds_only=False)
             if row:
                 by_key[key] = merge_cached_seed_row(live, row)
-                matched_cache_keys.add(str(row["key"]))
+                rk = str(row["key"])
+                matched_cache_keys.add(rk)
+                if rk != key:
+                    alias_remap[rk] = key
         for key, row in cached_by_key.items():
             if key not in live_seeds and key not in matched_cache_keys and subscribed_channels is None and is_preserved_subscribed_seed(row):
                 active_seed_keys.add(key)
                 by_key[key] = rebuild_preserved_subscribed_seed(row)
-        remap = dedupe_loaded_seeds_by_uc(by_key, active_seed_keys)
-        _attach_cached_peers(cached_by_key, by_key, active_seed_keys, remap)
+        dedup_remap = dedupe_loaded_seeds_by_uc(by_key, active_seed_keys)
+        full_remap = {ck: dedup_remap.get(lk, lk) for ck, lk in alias_remap.items()} | dedup_remap
+        attach_cached_peers(cached_by_key, by_key, active_seed_keys, full_remap)
     return sorted(by_key.values(), key=lambda r: (-float(r.get("trustScore") or 0), r.get("name") or ""))
 
 

@@ -461,10 +461,23 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.strictEqual(store.has("wg_channel_quality_audit_v1"), false, "legacy v1 audit cache key removed on load");
   assert.strictEqual(Q.getCachedQualityAudit({ name: "Bad Abstain" }), null, "bad-output ABSTAIN is not honored from cache");
   let audited = 0;
-  ctx.fetch = async () => { audited += 1; return { ok: true, json: async () => ({ mode: "quality", classifications: [] }) }; };
+  const diagLogs = [];
+  ctx.debug = (msg) => diagLogs.push(String(msg));
+  ctx.fetch = async () => {
+    audited += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        mode: "quality",
+        classifications: [{ name: "Legacy Chan", label: "AISlopFarm", verdict: "DROP" }],
+      }),
+    };
+  };
   Q.scheduleQualityChannelAudit(new Map([["legacy chan", { name: "Legacy Chan", titles: ["a", "b", "c"] }]]));
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(audited, 1, "legacy v1 entry does not block fresh quality audit");
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Legacy Chan" }), null, "unrecognized quality label is not cached");
+  assert.ok(diagLogs.some((m) => m.includes("AISLOPFARM")), "unrecognized quality label logs diagnostic via debug()");
 }
 
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");

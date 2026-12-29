@@ -383,7 +383,11 @@
         const controller = (!externalSignal && typeof AbortController !== "undefined") ? new AbortController() : null;
         const tid = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
         try {
-            return await fetchFn(url, { signal: externalSignal || (controller ? controller.signal : undefined) });
+            const resp = await fetchFn(url, { signal: externalSignal || (controller ? controller.signal : undefined) });
+            const ok = Boolean(resp && resp.ok);
+            const status = resp ? Number(resp.status || 0) : 0;
+            const body = ok && resp && typeof resp.text === "function" ? await resp.text() : "";
+            return { ok, status, body, text: async () => body };
         } finally {
             if (tid) clearTimeout(tid);
         }

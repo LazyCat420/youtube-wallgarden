@@ -3368,7 +3368,7 @@ function reconcileClusterCorroboration(acceptedLabels, acceptedClasses) {
         signalTotal: topicSignalTotal, baseWeights: LIKE_MINE_BASE_WEIGHT, newlyAddedSet, primarySet
     });
 }
-const wgIsMinedTopicsCleared = (m) => (typeof WGQuality !== "undefined" && WGQuality.isMinedTopicsCleared) ? WGQuality.isMinedTopicsCleared(m) : Boolean(m && Array.isArray(m.topics) && m.topics.length === 0);
+const wgIsMinedTopicsCleared = (m) => WGQuality.isMinedTopicsCleared(m);
 const lookupVideoTrust = (v) => (typeof WGQuality !== "undefined" && WGQuality.resolveVideoTrust && typeof WGChannelTrust !== "undefined") ? WGQuality.resolveVideoTrust(WGChannelTrust, v) : null;
 
 function saveTopicSignals() { persistField("topic_signals", state.topicSignals); schedulePushRemoteState(); }
@@ -11021,13 +11021,7 @@ function buildTopicLikeCounts(now) {
         const id = rKeys[i];
         const st = ratings[id];
         if (!st || st.r !== 5) continue;
-        const labels = (typeof WGQuality !== "undefined" && WGQuality.effectiveLikedVideoTopics)
-            ? WGQuality.effectiveLikedVideoTopics(id, st, mined, normalizeTopic, isTopicMatchLabel)
-            : new Set([
-                ...(st.v && st.v.discoveryTopic ? [normalizeTopic(st.v.discoveryTopic)] : []),
-                ...(!wgIsMinedTopicsCleared(mined[id]) ? ((st.v && st.v.matchedTopics) || []).filter(isTopicMatchLabel).map(normalizeTopic) : []),
-                ...((mined[id] && mined[id].topics) || []).map(normalizeTopic)
-            ]);
+        const labels = WGQuality.effectiveLikedVideoTopics(id, st, mined, normalizeTopic, isTopicMatchLabel);
         let weight = 1;
         if (typeof st.t === "number" && st.t > 1e11) {
             const ageMs = Math.max(0, refNow - st.t);
