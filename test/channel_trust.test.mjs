@@ -300,4 +300,137 @@ console.log("Running Channel Trust Client Tests...\n");
   assert.strictEqual(refreshCount, 1, "Home skips refresh when summary is complete and fresh");
 }
 
+// 6. Case-insensitive @handle lookup, server-shaped unresolved handle row, canonical UC extractor, and RSS retry
+{
+  const { get, ctx } = boot({
+    fetch: async (url) => {
+      if (String(url).includes("/sync/trust/graph")) {
+        return {
+          ok: true,
+          json: async () => ({
+            totalTrusted: 2, seeds: 2, endorsed1Hop: 0, lastRefreshedAt: Date.now(), incomplete: false,
+            topChannels: [
+              {
+                key: "UC1LpsuAUaKoMzzJSEt5WImw", handle: "@Asianometry", aliases: ["@Asianometry"],
+                channelId: "UC1LpsuAUaKoMzzJSEt5WImw", name: "Asianometry", tier: "seed", trustScore: 0.94,
+              },
+              {
+                key: "@UnresolvedMaker", channelId: "@UnresolvedMaker",
+                name: "Unresolved Maker", tier: "seed", trustScore: 0.85,
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+  });
+  const CT = get("WGChannelTrust");
+  CT.resetCache();
+  await CT.loadTrustGraph(true);
+  assert.strictEqual(CT.getChannelTrust("@Asianometry", "").trustScore, 0.94, "lookup by exact @handle hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("@asianometry", "").trustScore, 0.94, "case-insensitive @handle hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("UC1LpsuAUaKoMzzJSEt5WImw", "").trustScore, 0.94, "lookup by canonical UC hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("@unresolvedmaker", "").trustScore, 0.85, "server-shaped handle-only seed hits case-insensitively");
+
+  // Browser canonical ID extraction handles reversed link attributes, externalId, and ignores featured-only HTML.
+  const canFn = get("canonicalChannelIdFromHtml");
+  assert.strictEqual(canFn("<link href='https://www.youtube.com/channel/UC12345678901234567890ab' rel='canonical'>"), "UC12345678901234567890ab");
+  assert.strictEqual(canFn('{"gridChannelRenderer":{"channelId":"UCfeat000000000000000000","title":{"simpleText":"F"}}}{"externalId":"UCown0000000000000000000"}'), "UCown0000000000000000000");
+  assert.strictEqual(canFn('{"gridChannelRenderer":{"channelId":"UCfeat000000000000000000","title":{"simpleText":"F"}}}'), null);
+  assert.strictEqual(CT.encodeHandlePath("@한국어"), "@%ED%95%9C%EA%B5%AD%EC%96%B4");
+
+  // Browser RSS helper retries initial 503 once and does not retry terminal 404.
+  let calls = 0;
+  const r503 = await CT.fetchRssWithRetry("/youtube-feed/?channel_id=UC1", {
+    retryDelayMs: 0,
+    fetch: async () => { calls += 1; return calls === 1 ? { ok: false, status: 503 } : { ok: true, status: 200, text: async () => "<feed/>" }; },
+  });
+  assert.strictEqual(r503.ok, true);
+  assert.strictEqual(calls, 2, "503 retried once and succeeded");
+
+  calls = 0;
+  const r404 = await CT.fetchRssWithRetry("/youtube-feed/?channel_id=UC2", {
+    retryDelayMs: 0,
+    fetch: async () => { calls += 1; return { ok: false, status: 404 }; },
+  });
+  assert.strictEqual(r404.status, 404);
+  assert.strictEqual(calls, 1, "404 terminal absence not retried");
+
+  // Body read rejection inside timed attempt triggers retry and returns completed text.
+  calls = 0;
+  const rBody = await CT.fetchRssWithRetry("/youtube-feed/?channel_id=UC3", {
+    retryDelayMs: 0,
+    fetch: async () => {
+      calls += 1;
+      if (calls === 1) return { ok: true, status: 200, text: async () => { throw new Error("stream stall"); } };
+      return { ok: true, status: 200, text: async () => "<feed><title>Recovered</title></feed>" };
+    },
+  });
+  assert.strictEqual(calls, 2, "body read failure retried once inside timed attempt");
+  assert.strictEqual(await rBody.text(), "<feed><title>Recovered</title></feed>");
+
+  // Verify real browser RSS callers (fetchChannelFeedOnDemand + syncFeeds) retry initial 503 via fetchRssWithRetry.
+  let onDemandCalls = 0;
+  let syncCalls = 0;
+  const atomXml =
+    '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">' +
+    "<title>Pottery</title><entry><yt:videoId>vidOnDem001</yt:videoId><title>Kiln Test</title>" +
+    "<published>2026-01-01T00:00:00Z</published></entry></feed>";
+  const fakeDomParser = class {
+    parseFromString(xml) {
+      const mId = xml.match(/<yt:videoId>([^<]+)<\/yt:videoId>/);
+      const mTitle = xml.match(/<entry>[\s\S]*?<title>([^<]+)<\/title>/);
+      const entry = {
+        querySelector: (sel) => (sel === "videoId" ? { textContent: mId?.[1] || "" } : sel === "title" ? { textContent: mTitle?.[1] || "" } : sel === "published" ? { textContent: "2026-01-01T00:00:00Z" } : null),
+        getElementsByTagName: () => [],
+      };
+      return {
+        querySelector: (sel) => (sel === "feed > title" ? { textContent: "Pottery" } : null),
+        querySelectorAll: (sel) => (sel === "feed > entry" && mId ? [entry] : []),
+      };
+    }
+  };
+  const hDom = boot({
+    fetch: async (url) => {
+      if (String(url).includes("/youtube-feed/?channel_id=UCondemand00000000000000")) {
+        onDemandCalls += 1;
+        return onDemandCalls === 1
+          ? { ok: false, status: 503, text: async () => "" }
+          : { ok: true, status: 200, text: async () => atomXml };
+      }
+      if (String(url).includes("/youtube-feed/?channel_id=UCsyncfeed00000000000000")) {
+        syncCalls += 1;
+        return syncCalls === 1
+          ? { ok: false, status: 503, text: async () => "" }
+          : { ok: true, status: 200, text: async () => atomXml };
+      }
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
+    },
+  });
+  hDom.ctx.DOMParser = fakeDomParser;
+  hDom.ctx.graphGetDislikedChannels = () => [];
+  hDom.ctx.navigateToChannel = () => {};
+  hDom.ctx.updateStatusText = () => {};
+  hDom.ctx.renderAll = () => {};
+  hDom.ctx.renderFeed = () => {};
+  hDom.ctx.renderChannelList = () => {};
+  const origSetTimeout = hDom.ctx.setTimeout;
+  hDom.ctx.setTimeout = (fn) => origSetTimeout(fn, 0);
+  await hDom.get("fetchChannelFeedOnDemand")("UCondemand00000000000000", "Pottery");
+  assert.strictEqual(onDemandCalls, 2, "fetchChannelFeedOnDemand retries initial 503");
+  assert.strictEqual(hDom.state.tempChannelFeeds["UCondemand00000000000000"]?.videos?.[0]?.id, "vidOnDem001");
+  hDom.state.channels = [{ id: "UCsyncfeed00000000000000", name: "Pottery" }];
+  await hDom.get("syncFeeds")(true);
+  assert.strictEqual(syncCalls, 2, "syncFeeds retries initial 503");
+  assert.strictEqual(hDom.state.cache.videos["UCsyncfeed00000000000000"]?.[0]?.id, "vidOnDem001");
+
+  // Verify nginx /youtube-feed/ proxy sends feed-reader User-Agent and Atom Accept header.
+  const fs = await import("node:fs");
+  const nginxSrc = fs.readFileSync(new URL("../nginx.conf", import.meta.url), "utf8");
+  const feedBlock = nginxSrc.match(/location \/youtube-feed\/ \{[\s\S]*?\n    \}/);
+  assert.ok(feedBlock && feedBlock[0].includes("WallgardenFeedReader") && feedBlock[0].includes("application/atom+xml"),
+    "nginx /youtube-feed/ proxy sets feed-reader User-Agent and Atom Accept header");
+}
+
 console.log("All Channel Trust Client Tests passed!");

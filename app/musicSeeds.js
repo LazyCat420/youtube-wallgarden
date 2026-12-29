@@ -47,23 +47,76 @@
             .forEach((item) => artists.add(item.a));
     }
 
+    const MUSIC_SEEDS_VERSION = 2;
+    const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+    function extractVideoId(row) {
+        const direct = row.youtube_id || row.video_id || "";
+        if (direct) return String(direct);
+        const ref = String(row.track_id || row.path || "");
+        const m = ref.match(/^youtube:\/\/([A-Za-z0-9_-]{11})$/i);
+        if (m) return m[1];
+        const fallback = row.id != null ? String(row.id).trim() : "";
+        return YOUTUBE_ID_RE.test(fallback) ? fallback : "";
+    }
+
+    function indexDiscoveredNodes(nodes, cleanArtist, blockedArtists) {
+        const groupByRawId = new Map();
+        const nameByRawId = new Map();
+        const genreIds = new Set();
+        const genreCleanNames = new Set();
+        const artistNodes = [];
+        nodes.forEach((node) => {
+            if (!node) return;
+            const rawId = String(node.id || "").trim().toLowerCase();
+            const grp = String(node.group || "").trim().toLowerCase();
+            const nm = cleanArtist(node.name || node.id || "");
+            if (rawId && grp) groupByRawId.set(rawId, grp);
+            if (rawId && nm) nameByRawId.set(rawId, nm);
+            if (grp === "genre") {
+                if (rawId) genreIds.add(rawId);
+                const cleanId = cleanArtist(node.id || "");
+                if (cleanId) genreCleanNames.add(cleanId);
+                if (nm) genreCleanNames.add(nm);
+                return;
+            }
+            if (!nm || blockedArtists.has(nm)) return;
+            const score = finiteNonNeg(node.play_count) * 5 + finiteNonNeg(node.youtubeLikes) * 4 + finiteNonNeg(node.tasteScore) * 3;
+            artistNodes.push({ a: nm, score });
+        });
+        return { groupByRawId, nameByRawId, genreIds, genreCleanNames, artistNodes };
+    }
+
+    function addDiscoveredLinks(links, idx, cleanArtist, blockedArtists, artists) {
+        const isGenre = (rawVal, cleaned) => {
+            const rawLower = String(rawVal || "").trim().toLowerCase();
+            if (rawLower && idx.groupByRawId.has(rawLower)) return idx.groupByRawId.get(rawLower) === "genre";
+            return (rawLower && idx.genreIds.has(rawLower)) || (cleaned && idx.genreCleanNames.has(cleaned));
+        };
+        const resolve = (rawVal) => idx.nameByRawId.get(String(rawVal || "").trim().toLowerCase()) || cleanArtist(rawVal || "");
+        const seedSet = new Set(Array.from(artists));
+        let linkedAdded = 0;
+        links.forEach((link) => {
+            if (!link || linkedAdded >= 40) return;
+            const s = resolve(link.source);
+            const t = resolve(link.target);
+            if (!s || !t || isGenre(link.source, s) || isGenre(link.target, t)) return;
+            const cand = seedSet.has(s) ? t : (seedSet.has(t) ? s : "");
+            if (cand && !blockedArtists.has(cand) && !artists.has(cand)) {
+                artists.add(cand);
+                linkedAdded += 1;
+            }
+        });
+    }
+
     function addDiscoveredGraph(discovered, cleanArtist, blockedArtists, artists, addTrackRow) {
         unwrapList(discovered, "tracks").forEach((r) => addTrackRow(r, false));
         const nodes = discovered && Array.isArray(discovered.nodes) ? discovered.nodes : [];
-        nodes.slice(0, 80).forEach((node) => {
-            if (!node) return;
-            const a = cleanArtist(node.name || node.id || "");
-            if (a && !blockedArtists.has(a)) artists.add(a);
-        });
+        const idx = indexDiscoveredNodes(nodes, cleanArtist, blockedArtists);
+        const scored = idx.artistNodes.filter((n) => n.score > 0).sort((x, y) => (y.score - x.score) || x.a.localeCompare(y.a));
+        (scored.length > 0 ? scored.slice(0, 60) : idx.artistNodes.slice(0, 40)).forEach((item) => artists.add(item.a));
         const links = discovered && Array.isArray(discovered.links) ? discovered.links : [];
-        const seedSet = new Set(Array.from(artists));
-        links.forEach((link) => {
-            if (!link) return;
-            const s = cleanArtist(link.source || "");
-            const t = cleanArtist(link.target || "");
-            if (s && t && seedSet.has(s) && !blockedArtists.has(t)) artists.add(t);
-            else if (s && t && seedSet.has(t) && !blockedArtists.has(s)) artists.add(s);
-        });
+        addDiscoveredLinks(links, idx, cleanArtist, blockedArtists, artists);
     }
 
     function parseMusicPlayerPayloads(payloads, cleanArtist, nonMusicRe) {
@@ -84,7 +137,7 @@
             const a = cleanArtist(row.artist || row.channel || row.source_artist || "");
             if (a && !blockedArtists.has(a)) artists.add(a);
             const title = (row.title || "").trim();
-            const vid = row.youtube_id || row.video_id || row.id || "";
+            const vid = extractVideoId(row);
             const playCount = finiteNonNeg(row.play_count);
             const completion = clampUnit(row.avg_completion);
             if (a && title && !blockedArtists.has(a) && !(nonMusicRe && nonMusicRe.test(title))) {
@@ -104,6 +157,7 @@
 
         tracks.sort((x, y) => (y.score - x.score) || (y.playCount - x.playCount));
         return {
+            v: MUSIC_SEEDS_VERSION,
             artists: Array.from(artists),
             tracks: tracks.slice(0, 40).map(({ artist, title, videoId, playCount, completion }) => ({
                 artist, title, videoId, playCount, completion
@@ -119,7 +173,8 @@
             const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
             const tid = controller ? setTimeout(() => controller.abort(), 4000) : null;
             try {
-                const resp = await fetchFn(url, controller ? { signal: controller.signal } : undefined);
+                const host = typeof window !== "undefined" ? window : globalThis;
+                const resp = await fetchFn.call(host, url, controller ? { signal: controller.signal } : undefined);
                 if (tid) clearTimeout(tid);
                 if (resp && resp.ok) return await resp.json();
             } catch (_e) {
@@ -137,7 +192,7 @@
         return parseMusicPlayerPayloads({ favorites, recent, popular, artistStats, discovered }, cleanArtist, nonMusicRe);
     }
 
-    const api = { parseMusicPlayerPayloads, fetchAndParseMusicPlayerSeeds };
+    const api = { MUSIC_SEEDS_VERSION, parseMusicPlayerPayloads, fetchAndParseMusicPlayerSeeds };
     if (typeof window !== "undefined") window.WGMusicSeeds = api;
     if (typeof globalThis !== "undefined") globalThis.WGMusicSeeds = api;
 }

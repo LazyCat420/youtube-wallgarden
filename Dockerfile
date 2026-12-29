@@ -28,7 +28,7 @@ RUN apt-get update \
 WORKDIR /app/sync
 COPY sync-service/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY sync-service/main.py sync-service/brain_graph.py sync-service/feed_candidates.py sync-service/signal_merge.py sync-service/channel_trust.py ./
+COPY sync-service/main.py sync-service/brain_graph.py sync-service/feed_candidates.py sync-service/signal_merge.py sync-service/channel_trust.py sync-service/channel_trust_parse.py ./
 
 # nginx site config (its /sync/ location proxies to 127.0.0.1:8017)
 COPY nginx.conf /etc/nginx/conf.d/default.conf

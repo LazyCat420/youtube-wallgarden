@@ -43,6 +43,7 @@ const ctx = {
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(new URL("../app/qualityScoring.js", import.meta.url), "utf8"), ctx);
 vm.runInContext(src, ctx);
 
 // `const state` / `function isBurned` live in the VM's lexical scope, not on

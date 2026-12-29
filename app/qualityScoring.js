@@ -58,9 +58,14 @@
     const LONGFORM_MUSIC_ALLOW_RE = /\b(full concert|live concert|live at|live on kexp|tiny desk|kexp|full album|documentary|making of|session|mix|hour|playlist)\b/i;
     const STANDALONE_MUSIC_RE = /\b(official (?:music )?video|official audio|lyric video|visualizer|freestyle|single|audio)\b/i;
 
-    const QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v1";
+    const QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v2";
+    const LEGACY_QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v1";
     const QUALITY_AUDIT_TTL_MS = 30 * 86400e3;
     const QUALITY_AUDIT_MAX_PER_FETCH = 5;
+    const QUALITY_AUDIT_LABELS = new Set([
+        "HUMAN_PRACTITIONER", "MUSIC_ARTIST", "MUSIC_MEDIA",
+        "AI_SLOP_FARM", "CLICKBAIT_GRIFT", "CLIP_FARM", "OTHER", "MIXED"
+    ]);
     let _qualityAuditCache = null;
     const _qualityAuditInFlight = new Set();
 
@@ -208,9 +213,18 @@
         return { drop: false, ambiguous, demote: cbRate >= 0.25 ? -4 : 0, reason: null, cbRate };
     }
 
+    function isValidQualityAuditEntry(entry, now) {
+        if (!entry || !entry.t || (now - entry.t) > QUALITY_AUDIT_TTL_MS) return false;
+        if (entry.mode !== "quality") return false;
+        const label = String(entry.label || "").trim().toUpperCase();
+        if (label && !QUALITY_AUDIT_LABELS.has(label)) return false;
+        return !(entry.verdict === "ABSTAIN" && entry.reason === "bad-output");
+    }
+
     function loadQualityAuditCache() {
         if (_qualityAuditCache) return _qualityAuditCache;
         try {
+            if (typeof localStorage !== "undefined") localStorage.removeItem(LEGACY_QUALITY_AUDIT_CACHE_KEY);
             const raw = typeof localStorage !== "undefined" ? localStorage.getItem(QUALITY_AUDIT_CACHE_KEY) : null;
             _qualityAuditCache = raw ? JSON.parse(raw) : {};
         } catch (_e) { _qualityAuditCache = {}; }
@@ -221,14 +235,11 @@
     function getCachedQualityAudit(profile) {
         if (!profile) return null;
         const cache = loadQualityAuditCache();
-        const keys = [
-            String(profile.name || "").trim().toLowerCase(),
-            String(profile.channelId || "").trim().toLowerCase()
-        ].filter(Boolean);
+        const keys = [String(profile.name || "").trim().toLowerCase(), String(profile.channelId || "").trim().toLowerCase()].filter(Boolean);
         const now = Date.now();
         for (let i = 0; i < keys.length; i += 1) {
             const entry = cache[keys[i]];
-            if (entry && entry.t && (now - entry.t) <= QUALITY_AUDIT_TTL_MS) return entry;
+            if (isValidQualityAuditEntry(entry, now)) return entry;
         }
         return null;
     }
@@ -239,17 +250,21 @@
         const now = Date.now();
         items.forEach((c) => {
             if (!c || !c.verdict) return;
+            const label = String(c.label || "").trim().toUpperCase();
+            if (label && !QUALITY_AUDIT_LABELS.has(label)) {
+                if (typeof debug === "function") debug(`[Quality Audit] Ignored unrecognized label "${label}"`);
+                return;
+            }
+            const reason = String((c.evidence && c.evidence.why) || "");
+            if (c.verdict === "ABSTAIN" && reason === "bad-output") return;
             const nameKey = String(c.name || "").trim().toLowerCase();
             if (!nameKey) return;
-            const rec = { verdict: c.verdict, label: c.label || "", reason: (c.evidence && c.evidence.why) || "", t: now };
+            const rec = { mode: "quality", verdict: c.verdict, label, reason, t: now };
             cache[nameKey] = rec;
             const matched = byLowerName.get(nameKey);
             const idKey = matched && matched.channelId ? matched.channelId.toLowerCase() : "";
             if (idKey) cache[idKey] = rec;
-            if (c.verdict === "DROP") {
-                droppedKeys.add(nameKey);
-                if (idKey) droppedKeys.add(idKey);
-            }
+            if (c.verdict === "DROP") { droppedKeys.add(nameKey); if (idKey) droppedKeys.add(idKey); }
         });
         try {
             if (typeof localStorage !== "undefined") localStorage.setItem(QUALITY_AUDIT_CACHE_KEY, JSON.stringify(cache));
@@ -290,7 +305,11 @@
         })
             .then((r) => (r && r.ok ? r.json() : null))
             .then((data) => {
-                const items = data && Array.isArray(data.classifications) ? data.classifications : [];
+                if (!data || data.mode !== "quality") {
+                    if (data && typeof debug === "function") debug("[Quality Audit] Ignored non-quality classifier response");
+                    return;
+                }
+                const items = Array.isArray(data.classifications) ? data.classifications : [];
                 if (items.length) applyAuditClassifications(items, byLowerName, onDropKeys);
             })
             .catch(() => { /* fail-open */ })
@@ -381,6 +400,32 @@
         return Boolean(ev.existingHand || likes >= 2 || (likes >= 1 && (plays > 0 || opens > 0)) || plays >= 2);
     }
 
+    function isMinedTopicsCleared(minedEntry) {
+        return Boolean(minedEntry && Array.isArray(minedEntry.topics) && minedEntry.topics.length === 0);
+    }
+
+    function effectiveLikedVideoTopics(id, st, minedVideos, normFn, matchLabelFn, incomingId, incomingPhrase) {
+        const labels = new Set();
+        const v = (st && st.v) || {};
+        if (v.discoveryTopic) labels.add(normFn(v.discoveryTopic));
+        const minedEntry = (minedVideos || {})[id];
+        if (!isMinedTopicsCleared(minedEntry)) {
+            (v.matchedTopics || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
+        }
+        ((minedEntry && minedEntry.topics) || []).forEach((t) => labels.add(normFn(t)));
+        if (id === incomingId && incomingPhrase) labels.add(incomingPhrase);
+        return labels;
+    }
+
+    function labelsMatchTopic(labels, target, targetCluster, clusterFn) {
+        if (labels.has(target)) return true;
+        if (!targetCluster || targetCluster.startsWith("solo:") || typeof clusterFn !== "function") return false;
+        for (const lbl of labels) {
+            if (clusterFn(lbl) === targetCluster) return true;
+        }
+        return false;
+    }
+
     function countDistinctLikedVideosForTopic(ratingStates, minedVideos, phrase, opts) {
         const o = opts || {};
         const normFn = o.normalizeTopic || ((s) => String(s || "").trim().toLowerCase());
@@ -392,20 +437,10 @@
         const incomingId = o.incomingId || "";
         const incomingPhrase = o.incomingPhrase ? normFn(o.incomingPhrase) : "";
         let count = 0;
-
         Object.entries(ratingStates || {}).forEach(([id, st]) => {
             if (!st || st.r !== 5) return;
-            const labels = new Set();
-            if (st.v && st.v.discoveryTopic) labels.add(normFn(st.v.discoveryTopic));
-            ((st.v && st.v.matchedTopics) || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
-            (((minedVideos || {})[id] || {}).topics || []).forEach((t) => labels.add(normFn(t)));
-            if (id === incomingId && incomingPhrase) labels.add(incomingPhrase);
-            if (labels.has(target)) { count += 1; return; }
-            if (targetCluster && !targetCluster.startsWith("solo:") && typeof clusterFn === "function") {
-                for (const lbl of labels) {
-                    if (clusterFn(lbl) === targetCluster) { count += 1; return; }
-                }
-            }
+            const labels = effectiveLikedVideoTopics(id, st, minedVideos, normFn, matchLabelFn, incomingId, incomingPhrase);
+            if (labelsMatchTopic(labels, target, targetCluster, clusterFn)) count += 1;
         });
         return count;
     }
@@ -675,39 +710,82 @@
         }
     }
 
+    function selectClearedMined(mined) {
+        const out = {};
+        if (!mined || typeof mined !== "object") return out;
+        Object.entries(mined).forEach(([vid, rec]) => { if (isMinedTopicsCleared(rec)) out[vid] = rec; });
+        return out;
+    }
+
+    function toOntologyGraphVideo(v, positive, minedMap, normFn, matchLabelFn) {
+        const raw = (v && (v._matchedTopics || v.matchedTopics)) || [];
+        if (!positive || !v) return { ...(v || {}), matchedTopics: raw };
+        if (!isMinedTopicsCleared((minedMap || {})[v.id || ""])) return { ...v, matchedTopics: raw };
+        const labels = effectiveLikedVideoTopics(v.id || "", { v: { ...v, matchedTopics: raw } }, minedMap, normFn, matchLabelFn);
+        const patterns = raw.filter((t) => !matchLabelFn(t));
+        return { ...v, matchedTopics: [...labels, ...patterns] };
+    }
+
+    function applyMinedOntologyUpdate(graph, st, videoId, acceptedLabels, opts) {
+        if (!st || st.r !== 5 || !acceptedLabels.length) return;
+        const existing = (st.v && st.v.matchedTopics) || [];
+        const existingNorm = new Set(existing.map((t) => opts.normalizeTopic(t)));
+        const added = acceptedLabels.filter((l) => !existingNorm.has(opts.normalizeTopic(l)));
+        if (!added.length) return;
+        if (graph && existing.length > 0) {
+            opts.revertFn(graph, { ...(st.v || {}), id: videoId, matchedTopics: existing }, 5);
+        }
+        const merged = [...existing, ...added];
+        if (st.v) st.v.matchedTopics = merged;
+        if (graph) {
+            opts.applyFn(graph, { ...(st.v || {}), id: videoId, matchedTopics: existing.length > 0 ? merged : added }, 1);
+        }
+    }
+
+    function reconcileClearedMinedState(stateObj, cleared, prevMined, opts) {
+        let graphChanged = false;
+        let likedChanged = false;
+        const nextMined = stateObj.minedVideos || {};
+        const clearedPhrases = new Set();
+        Object.keys(cleared || {}).forEach((vid) => {
+            if (nextMined[vid] === prevMined[vid] || isMinedTopicsCleared(prevMined[vid])) return;
+            ((prevMined[vid] && prevMined[vid].topics) || []).forEach((t) => clearedPhrases.add(opts.normalizeTopic(t)));
+            const st = (stateObj.ratingStates || {})[vid];
+            if (!stateObj.ontologyGraph || !st || st.r !== 5 || !st.v) return;
+            const base = { id: vid, ...st.v };
+            const oldV = toOntologyGraphVideo(base, true, prevMined, opts.normalizeTopic, opts.isTopicMatchLabel);
+            const newV = toOntologyGraphVideo(base, true, nextMined, opts.normalizeTopic, opts.isTopicMatchLabel);
+            if (oldV.matchedTopics.join("\0") !== newV.matchedTopics.join("\0")) {
+                opts.revertFn(stateObj.ontologyGraph, oldV, 5);
+                opts.applyFn(stateObj.ontologyGraph, newV, 1);
+                graphChanged = true;
+            }
+        });
+        const meta = stateObj.likedTopicsMeta || {};
+        if (clearedPhrases.size > 0 && Array.isArray(stateObj.likedTopics)) {
+            const supported = new Set();
+            Object.values(nextMined).forEach((m) => ((m && m.topics) || []).forEach((t) => supported.add(opts.normalizeTopic(t))));
+            const drop = new Set([...clearedPhrases].filter((p) => p && meta[p] && meta[p].viaMine && !supported.has(p)));
+            if (drop.size > 0) {
+                stateObj.likedTopics = stateObj.likedTopics.filter((t) => !drop.has(opts.normalizeTopic(t)));
+                drop.forEach((p) => delete meta[p]);
+                likedChanged = true;
+            }
+        }
+        return { graphChanged, likedChanged };
+    }
+
     const api = {
-        FACET_ASSOCIATION_GRAPH,
-        stripInvisibleTitle,
-        hasUsableTitle,
-        isStandaloneMusicLike,
-        isNonMineableLike,
-        analyzeClickbait,
-        specialistViewScore,
-        durationFitScore,
-        scoreUsefulness,
-        channelClickbaitGate,
-        getCachedQualityAudit,
-        scheduleQualityChannelAudit,
-        evaluateChannelQualityGate,
-        passesHardQualityGates,
-        attributeDislikeTopicFromTitle,
-        computeVideoQualityAdjustments,
-        shouldRejectDiscoveryVideo,
-        computeMinedWeightAndRole,
-        isTopicCorroborated,
-        countDistinctLikedVideosForTopic,
-        applyOneMinedTopicPlacement,
-        reconcileTopicCorroborationRecord,
-        reconcileAllTopicsCorroboration,
-        reconcileUncorroboratedAfterCluster,
-        buildResetTopicRecord,
-        filterPoolSuggestions,
-        computeTopicOriginMix,
-        isPlaceholderChannelName,
-        channelLikeCounterKey,
-        resolveVideoTrust,
-        filterAndRankDiscoverVideos,
-        enqueueMinedTopic
+        FACET_ASSOCIATION_GRAPH, stripInvisibleTitle, hasUsableTitle, isStandaloneMusicLike,
+        isNonMineableLike, analyzeClickbait, specialistViewScore, durationFitScore, scoreUsefulness,
+        channelClickbaitGate, getCachedQualityAudit, scheduleQualityChannelAudit, evaluateChannelQualityGate,
+        passesHardQualityGates, attributeDislikeTopicFromTitle, computeVideoQualityAdjustments,
+        shouldRejectDiscoveryVideo, computeMinedWeightAndRole, isTopicCorroborated, isMinedTopicsCleared,
+        effectiveLikedVideoTopics, selectClearedMined, toOntologyGraphVideo, applyMinedOntologyUpdate,
+        reconcileClearedMinedState, countDistinctLikedVideosForTopic, applyOneMinedTopicPlacement,
+        reconcileTopicCorroborationRecord, reconcileAllTopicsCorroboration, reconcileUncorroboratedAfterCluster,
+        buildResetTopicRecord, filterPoolSuggestions, computeTopicOriginMix, isPlaceholderChannelName,
+        channelLikeCounterKey, resolveVideoTrust, filterAndRankDiscoverVideos, enqueueMinedTopic
     };
     if (typeof window !== "undefined") window.WGQuality = api;
     if (typeof globalThis !== "undefined") globalThis.WGQuality = api;

@@ -100,4 +100,62 @@ console.log("Running Music Player Hydration Tests...\n");
   assert.ok(state.musicPlayerSeeds.blockedArtists.includes("stale artist"), "blocked-only response records blocked artist");
 }
 
+// 3. Real /music-api shapes: genre ID/name exclusion, generic id vs track_id, scored nodes, and v2 cache invalidation
+{
+  const { get, state, ctx, store } = boot();
+  ctx.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/music-api/music/history/recent")) {
+      return {
+        ok: true,
+        json: async () => ([
+          { id: 42, track_id: "youtube://iTu7cPQ1X4s", artist: "Cecil Payne", title: "Slide Hampton", source: "youtube" },
+          { id: 99, artist: "Sun Ra", title: "Round Midnight" },
+        ]),
+      };
+    }
+    if (u.includes("/music-api/graph/discovered")) {
+      return {
+        ok: true,
+        json: async () => ({
+          nodes: [
+            { id: "synthwave", name: "synthwave", group: "genre", tasteScore: 0 },
+            { id: "hip-hop", name: "Hip Hop", group: "genre", tasteScore: 0 },
+            { id: "Unplayed Manual", name: "Unplayed Manual", group: "artist", tasteScore: 0, youtubeLikes: 0 },
+            { id: "MF Doom", name: "MF Doom", group: "artist", tasteScore: 0.45, youtubeLikes: 2 },
+          ],
+          links: [
+            { source: "synthwave", target: "Timecop1983" },
+            { source: "MF Doom", target: "hip-hop" },
+          ],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ([]) };
+  };
+
+  // Pre-v2 cached seeds without `v: 2` must NOT short-circuit fresh hydration.
+  state.musicPlayerSeeds = { artists: ["hip-hop", "stale"], tracks: [], blockedArtists: [], updatedAt: Date.now() };
+  await get("hydrateMusicPlayerSeeds")(false);
+  const seeds = state.musicPlayerSeeds;
+  assert.strictEqual(seeds.v, 2, "hydrated seeds stamped with schema v:2");
+  assert.ok(seeds.artists.includes("mf doom"), "scored artist node retained");
+  assert.ok(!seeds.artists.includes("synthwave") && !seeds.artists.includes("hip hop") && !seeds.artists.includes("hip-hop"), "genre IDs and names must not leak into artists");
+  assert.ok(!seeds.artists.includes("unplayed manual"), "zero-score manual node skipped when scored artist nodes exist");
+  const cecil = seeds.tracks.find((t) => t.artist === "cecil payne");
+  const sunRa = seeds.tracks.find((t) => t.artist === "sun ra");
+  assert.strictEqual(cecil && cecil.videoId, "iTu7cPQ1X4s", "youtube:// track_id wins over generic numeric row id");
+  assert.strictEqual(sunRa && sunRa.videoId, "", "non-YouTube numeric id does not populate videoId");
+
+  // loadState drops pre-v2 stored music_player_seeds.
+  store.set("wallgarden_default_music_player_seeds", JSON.stringify({ artists: ["hip-hop"], tracks: [], updatedAt: Date.now() }));
+  store.set("wallgarden_default_channels", "[]");
+  store.set("wallgarden_default_topics", "[]");
+  store.set("wallgarden_default_blocked_channels", "[]");
+  ctx.hydrateBootSettingsUI = () => {};
+  ctx.migrateTopicsToGraph = () => {};
+  get("loadState")();
+  assert.strictEqual(state.musicPlayerSeeds, null, "loadState invalidates pre-v2 cached music seeds");
+}
+
 console.log("All Music Player Hydration Tests passed!");

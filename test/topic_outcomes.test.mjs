@@ -5,57 +5,8 @@
 // never rejected them by hand, so they appear in no blacklist — only the
 // counters know they failed. These tests pin that definition, because loosening
 // it turns the block into noise and tightening it makes it always empty.
-import fs from "node:fs";
-import vm from "node:vm";
 import assert from "node:assert";
-
-const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
-
-const stubEl = new Proxy({}, {
-  get: (t, k) => k === "classList" ? { add(){}, remove(){}, toggle(){} }
-    : k === "dataset" ? {} : k === "style" ? {}
-    : typeof k === "string" && ["appendChild","addEventListener","removeChild","insertBefore","setAttribute","append","remove","click","focus"].includes(k) ? () => {}
-    : k === "children" ? [] : k === "innerHTML" ? "" : undefined,
-  set: () => true,
-});
-const doc = {
-  addEventListener: () => {}, getElementById: () => null,
-  querySelector: () => null, querySelectorAll: () => [],
-  createElement: () => stubEl, body: stubEl, documentElement: stubEl,
-};
-
-function boot() {
-  const store = new Map();
-  const ctx = {
-    console, document: doc,
-    window: { addEventListener: () => {}, removeEventListener: () => {}, location: { href: "" } },
-    setTimeout, clearTimeout, setInterval: () => 0, clearInterval,
-    fetch: async () => ({ ok: true, json: async () => ({}) }),
-    IntersectionObserver: class { observe(){} unobserve(){} disconnect(){} },
-    AbortSignal: { timeout: () => null },
-    localStorage: {
-      getItem: k => (store.has(k) ? store.get(k) : null),
-      setItem: (k, v) => store.set(k, String(v)),
-      removeItem: k => store.delete(k),
-    },
-    graphUpsertNode: () => "n", graphUpsertEdge: () => "e",
-    graphPropagateNegative: () => {}, graphProcessRating: () => {},
-    graphProcessWatch: () => {}, graphScoreVideo: () => 0,
-  };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(src, ctx);
-  const get = (name) => vm.runInContext(name, ctx);
-  const state = get("state");
-  for (const k of Object.keys(state)) delete state[k];
-  Object.assign(state, {
-    topicSignals: {}, topics: [], burnedQueries: [], dislikedTopics: [],
-    likedTopics: [], minedVideos: {}, ratingStates: {}, groundingVerdicts: {},
-    smartFeedUsedTopics: [], smartFeedTopicsQueue: [], queue: [],
-    ontologyGraph: { nodes: {}, edges: {} }, settings: {}, searchHistory: [],
-  });
-  return { get, state, ctx };
-}
+import { boot } from "./_boot.mjs";
 
 /** Build a ledger entry with the given per-kind counts. */
 const sig = (counts) => ({ t: 1, c: { cA: counts }, f: {}, lastPlayAt: counts.play ? Date.now() : 0 });

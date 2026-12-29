@@ -5,59 +5,8 @@
 // the 400 cap evicted the topics the feed actually SERVED first, and an
 // IGNORED topic (shown 8+, never touched) was re-sampled at full weight on
 // every refill, forever.
-import fs from "node:fs";
-import vm from "node:vm";
 import assert from "node:assert";
-
-const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
-
-const stubEl = new Proxy({}, {
-  get: (t, k) => k === "classList" ? { add(){}, remove(){}, toggle(){} }
-    : k === "dataset" ? {} : k === "style" ? {}
-    : typeof k === "string" && ["appendChild","addEventListener","removeChild","insertBefore","setAttribute","append","remove","click","focus"].includes(k) ? () => {}
-    : k === "children" ? [] : k === "innerHTML" ? "" : undefined,
-  set: () => true,
-});
-const doc = {
-  addEventListener: () => {}, getElementById: () => null,
-  querySelector: () => null, querySelectorAll: () => [],
-  createElement: () => stubEl, body: stubEl, documentElement: stubEl,
-};
-
-function boot() {
-  const store = new Map();
-  const ctx = {
-    console, document: doc,
-    window: { addEventListener: () => {}, removeEventListener: () => {}, location: { href: "" } },
-    setTimeout, clearTimeout, setInterval: () => 0, clearInterval,
-    fetch: async () => ({ ok: true, json: async () => ({}) }),
-    IntersectionObserver: class { observe(){} unobserve(){} disconnect(){} },
-    AbortSignal: { timeout: () => null },
-    localStorage: {
-      getItem: k => (store.has(k) ? store.get(k) : null),
-      setItem: (k, v) => store.set(k, String(v)),
-      removeItem: k => store.delete(k),
-    },
-    graphUpsertNode: () => "n", graphUpsertEdge: () => "e",
-    graphPropagateNegative: () => {}, graphProcessRating: () => {},
-    graphProcessWatch: () => {}, graphScoreVideo: () => 0,
-  };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(src, ctx);
-  const get = (name) => vm.runInContext(name, ctx);
-  const state = get("state");
-  for (const k of Object.keys(state)) delete state[k];
-  Object.assign(state, {
-    topicSignals: {}, agentQueue: [], topics: [], burnedQueries: [],
-    dislikedTopics: [], dislikedTopicsMeta: {}, likedTopics: [],
-    smartFeedTopicsQueue: [], smartFeedUsedTopics: [], smartFeedVideos: [],
-    smartFeedSuggestionPool: [], minedVideos: {}, ratingStates: {},
-    groundingVerdicts: {}, searchHistory: [], cache: { videos: {} },
-    ontologyGraph: { nodes: {}, edges: {} }, settings: {}, videoRatings: {},
-  });
-  return { get, state };
-}
+import { boot } from "./_boot.mjs";
 
 const DAY = 86400e3;
 const sig = (counts, t) => ({ t: t || Date.now(), c: { cA: counts }, f: {} });
@@ -112,7 +61,7 @@ console.log("Running Pool Hygiene Tests...\n");
   state.topics = [{ phrase: "long dead", weight: 0.5, addedAt: Date.now() - 22 * DAY }];
   get("pruneTopicPool")();
   assert.strictEqual(state.topics.length, 0, "0.5-weight + 22 days stale must evict");
-  const log = JSON.parse(vm ? get("localStorage").getItem("wallgarden_default_topic_evict_log") : "[]");
+  const log = JSON.parse(get("localStorage").getItem("wallgarden_default_topic_evict_log") || "[]");
   assert.ok(log.length === 1 && [...log[0].evicted].includes("long dead"), "eviction is logged");
   console.log("✅ stale floor-sitters evicted, with an inspectable log");
 }

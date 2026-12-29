@@ -141,8 +141,8 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   const { get, state, store } = boot();
   const Q = get("WGQuality");
   const now = Date.now();
-  store.set("wg_channel_quality_audit_v1", JSON.stringify({
-    "ai slop tube": { verdict: "DROP", label: "AI_SLOP", t: now },
+  store.set("wg_channel_quality_audit_v2", JSON.stringify({
+    "ai slop tube": { mode: "quality", verdict: "DROP", label: "AI_SLOP_FARM", t: now },
   }));
   state.videoRatings = { vDisliked: -5 };
   state.watchedHistory = { vWatched: now };
@@ -385,6 +385,213 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   ctx.generateTopicsForSeeds = async (seeds) => { seededWith = seeds; return []; };
   await get("maybeRunExploreDrip")();
   assert.deepStrictEqual(Array.from(seededWith || []), ["kefir grains"], "explore drip ignores remote frontier seed absent from positive local topics");
+}
+
+// 14. scheduleQualityChannelAudit ignores legacy gossip responses without mode:"quality" and skips bad-output ABSTAIN caching
+{
+  const { get, ctx } = boot();
+  const Q = get("WGQuality");
+  const dropped = [];
+  ctx.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      classifications: [{ name: "Legacy Resp Chan", label: "GOSSIP", verdict: "DROP", evidence: { why: "gossip 2/2" } }],
+      failed: false,
+    }),
+  });
+  Q.scheduleQualityChannelAudit(new Map([["legacy resp chan", { name: "Legacy Resp Chan", channelId: "UCleg1", titles: ["t1", "t2", "t3"] }]]), (ks) => dropped.push(...ks));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Legacy Resp Chan", channelId: "UCleg1" }), null, "response missing mode:quality must not poison audit cache");
+  assert.strictEqual(dropped.length, 0, "legacy gossip response must not trigger quality DROP eviction");
+
+  ctx.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      mode: "quality",
+      classifications: [
+        { name: "Slop Farm", label: "AI_SLOP_FARM", verdict: "DROP", evidence: { why: "AI_SLOP_FARM 3/3" } },
+        { name: "Malformed Chan", label: "MIXED", verdict: "ABSTAIN", evidence: { why: "bad-output" } },
+      ],
+    }),
+  });
+  const batch = new Map([
+    ["slop farm", { name: "Slop Farm", channelId: "UCslop1", titles: ["t1", "t2", "t3"] }],
+    ["malformed chan", { name: "Malformed Chan", channelId: "UCbad1", titles: ["t1", "t2", "t3"] }],
+  ]);
+  Q.scheduleQualityChannelAudit(batch, (ks) => dropped.push(...ks));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Slop Farm", channelId: "UCslop1" })?.verdict, "DROP", "valid quality DROP is cached");
+  assert.ok(dropped.includes("ucslop1"), "valid quality DROP triggers eviction callback");
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Malformed Chan", channelId: "UCbad1" }), null, "bad-output ABSTAIN must not be cached for 30 days");
+
+  // Cleared minedVideos entry suppresses stale matchedTopics across corroboration, like counts, earned set, anchors, and reset (even if re-liked later).
+  const now = Date.now();
+  const cnt = Q.countDistinctLikedVideosForTopic(
+    { v1: { r: 5, t: now, v: { matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } } },
+    { v1: { t: now - 5000, topics: [] } },
+    "k-pop animated parodies",
+  );
+  assert.strictEqual(cnt, 0, "cleared minedVideos entry suppresses stale matchedTopics even after re-like");
+
+  const bClr = boot();
+  bClr.state.ratingStates = {
+    v1: { r: 5, t: now, v: { id: "v1", title: "Comedy Clip", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+  };
+  bClr.state.likedVideos = [bClr.state.ratingStates.v1.v];
+  bClr.state.minedVideos = { v1: { t: now - 5000, topics: [] } };
+  assert.strictEqual(bClr.get("buildTopicLikeCounts")()["k-pop animated parodies"], undefined, "buildTopicLikeCounts ignores cleared matchedTopics");
+  assert.ok(bClr.get("buildTopicLikeCounts")()["standup comedy"] >= 0.9, "buildTopicLikeCounts keeps independent discoveryTopic");
+  assert.ok(!bClr.get("earnedTopicPhrases")(now).has("k-pop animated parodies"), "earnedTopicPhrases excludes cleared matchedTopics");
+  assert.ok(bClr.get("earnedTopicPhrases")(now).has("standup comedy"), "earnedTopicPhrases keeps independent discoveryTopic");
+  assert.ok(!bClr.get("collectPositiveAnchorTokens")().has("parodies"), "collectPositiveAnchorTokens excludes cleared matchedTopics");
+
+  // Combined remote ratings + cleared mined bundle and later re-like must not create ontology nodes/edges for cleared phrases.
+  const fs = await import("node:fs");
+  const vm = await import("node:vm");
+  const bOnt = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bOnt.ctx);
+  bOnt.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  bOnt.get("_wgApplyRemoteFields")({
+    ratings: {
+      vClr1: {
+        r: 5, t: now - 1000,
+        v: { channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" },
+      },
+    },
+    mined: { vClr1: { t: now - 1000, topics: [] } },
+  });
+  const badNodeId = bOnt.get("makeNodeId")("k-pop animated parodies");
+  const goodNodeId = bOnt.get("makeNodeId")("standup comedy");
+  assert.strictEqual(bOnt.state.ontologyGraph.nodes[badNodeId], undefined, "cleared matchedTopic must not create ontology node from remote bundle");
+  assert.ok(bOnt.state.ontologyGraph.nodes[goodNodeId]?.weight > 0, "independent discoveryTopic still updates ontology");
+  assert.ok(!Object.values(bOnt.state.ontologyGraph.edges).some((e) => e.source === badNodeId || e.target === badNodeId), "no CO_LIKED edge for cleared topic");
+  assert.strictEqual(bOnt.state.likedVideos[0]?.id, "vClr1", "rebuilt likedVideos restores authoritative rating-map id");
+  assert.ok(!bOnt.get("collectPositiveAnchorTokens")().has("parodies"), "positive anchors exclude cleared phrase on ID-less remote rating");
+
+  // Later re-like (both remote and local positive graph helper) must keep cleared matchedTopic out of ontology.
+  bOnt.get("_wgApplyRemoteRatings")({ vClr1: { r: 0, t: now - 500, v: { id: "vClr1" } } });
+  bOnt.get("_wgApplyRemoteRatings")({
+    vClr1: { r: 5, t: now, v: { id: "vClr1", channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+  });
+  bOnt.get("recordPositiveGraphRating")({ id: "vClr1", channelId: "UCclr1", channelName: "Comic", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" });
+  assert.strictEqual(bOnt.state.ontologyGraph.nodes[badNodeId], undefined, "re-like after clear must not resurrect cleared ontology node");
+
+  // Staged clear on an already-credited like reverts ontology weight/edges, invalidates warmed topic-like cache, and ignores nonnumeric timestamps.
+  const bRev = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bRev.ctx);
+  bRev.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  const badId2 = bRev.get("makeNodeId")("k-pop animated parodies");
+  const goodId2 = bRev.get("makeNodeId")("standup comedy");
+  bRev.get("_wgApplyRemoteFields")({
+    ratings: {
+      vExist: { r: 5, t: now - 5000, v: { id: "vExist", channelId: "UCex1", channelName: "Ex", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+    },
+    mined: { vExist: { t: now - 5000, topics: ["old mined phrase"] } },
+  });
+  assert.ok(bRev.get("buildTopicLikeCounts")()["k-pop animated parodies"] >= 0.9, "warmed cache starts with existing topic like count");
+  assert.ok(bRev.state.ontologyGraph.nodes[badId2]?.weight > 0, "ontology initially credited existing topic");
+  bRev.get("_wgApplyRemoteFields")({ mined: { vExist: { t: "bad-ts", topics: [] } } });
+  assert.ok(bRev.get("buildTopicLikeCounts")()["k-pop animated parodies"] >= 0.9, "nonnumeric clear timestamp rejected by LWW merge");
+  bRev.get("_wgApplyRemoteFields")({ mined: { vExist: { t: now - 2000, topics: [] } } });
+  assert.strictEqual(bRev.get("buildTopicLikeCounts")()["k-pop animated parodies"], undefined, "warmed topic-like cache invalidated immediately on staged clear");
+  assert.strictEqual(bRev.state.ontologyGraph.nodes[badId2].weight, 0, "cleared topic ontology node reverted to 0 while rating stays positive");
+  assert.strictEqual(bRev.state.ontologyGraph.nodes[bRev.get("makeNodeId")("old mined phrase")].weight, 0, "cleared mined phrase node reverted to 0");
+  assert.ok(Object.values(bRev.state.ontologyGraph.edges).filter((e) => e.source === badId2 || e.target === badId2).every((e) => e.weight === 0), "cleared topic edges reverted to 0");
+  assert.ok(bRev.state.ontologyGraph.nodes[goodId2].weight > 0, "independent discoveryTopic weight preserved");
+
+  // Combined clear + unlike reverts previously credited ontology nodes and edges cleanly to 0.
+  const bUnl = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bUnl.ctx);
+  bUnl.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  const badId3 = bUnl.get("makeNodeId")("k-pop animated parodies");
+  const goodId3 = bUnl.get("makeNodeId")("standup comedy");
+  bUnl.get("_wgApplyRemoteFields")({
+    ratings: {
+      vUnl: { r: 5, t: now - 5000, v: { id: "vUnl", channelId: "UCunl1", channelName: "Unl", matchedTopics: ["k-pop animated parodies"], discoveryTopic: "standup comedy" } },
+    },
+  });
+  bUnl.get("_wgApplyRemoteFields")({
+    ratings: { vUnl: { r: 0, t: now, v: { id: "vUnl" } } },
+    mined: { vUnl: { t: now, topics: [] } },
+  });
+  assert.strictEqual(bUnl.state.ontologyGraph.nodes[badId3].weight, 0, "combined clear + unlike reverts cleared topic weight to 0");
+  assert.strictEqual(bUnl.state.ontologyGraph.nodes[goodId3].weight, 0, "combined clear + unlike reverts discovery topic weight to 0");
+  assert.ok(Object.values(bUnl.state.ontologyGraph.edges).every((e) => e.weight === 0), "combined clear + unlike reverts all ontology edges to 0");
+
+  // Overlapping matched + tier-A mined topic: clear + unlike reverts ontology cleanly to 0 and prunes auto-mined likedTopics while keeping explicit likes.
+  const bOv = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bOv.ctx);
+  bOv.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  bOv.state.likedTopics = ["explicit pottery"];
+  const ovBad = "k-pop animated parodies";
+  const ovBadId = bOv.get("makeNodeId")(ovBad);
+  bOv.get("_wgApplyRemoteFields")({
+    ratings: { x: { r: 5, t: now - 5000, v: { matchedTopics: [ovBad], channelId: "UCex1" } } },
+    mined: { x: { t: now - 4000, topics: [ovBad], tiers: { [ovBad]: "A" } } },
+  });
+  bOv.get("_wgApplyRemoteFields")({
+    ratings: { x: { r: 0, t: now, v: { id: "x" } } },
+    mined: { x: { t: now, topics: [] } },
+  });
+  assert.strictEqual(bOv.state.ontologyGraph.nodes[ovBadId].weight, 0, "overlapping matched+mined clear+unlike reverts node weight to 0");
+  assert.ok(Object.values(bOv.state.ontologyGraph.edges).every((e) => e.weight === 0), "overlapping matched+mined clear+unlike reverts all edges to 0");
+  assert.ok(!bOv.state.likedTopics.includes(ovBad), "cleared tier-A auto-mined phrase removed from likedTopics");
+  assert.ok(!bOv.get("collectPositiveAnchorTokens")().has("parodies"), "cleared tier-A phrase removed from positive anchors");
+  assert.ok(bOv.state.likedTopics.includes("explicit pottery"), "explicit user likedTopic preserved");
+
+  // Local empty mining AND local all-filtered mining both reconcile ontology before a later unlike.
+  const bLoc = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bLoc.ctx);
+  bLoc.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  bLoc.state.burnedQueries.push({ phrase: "burned topic", tokens: ["burned", "topic"], sig: "burned topic" });
+  const locBadId = bLoc.get("makeNodeId")(ovBad);
+  bLoc.get("_wgApplyRemoteFields")({
+    ratings: {
+      x: { r: 5, t: now - 5000, v: { matchedTopics: [ovBad], channelId: "UCex1" } },
+      y: { r: 5, t: now - 5000, v: { matchedTopics: [ovBad], channelId: "UCex2" } },
+    },
+  });
+  bLoc.get("applyMinedTopics")("x", []);
+  bLoc.get("applyMinedTopics")("y", [{ topic: "burned topic", tier: "A" }]);
+  bLoc.get("_wgApplyRemoteFields")({
+    ratings: { x: { r: 0, t: now, v: { id: "x" } }, y: { r: 0, t: now, v: { id: "y" } } },
+  });
+  assert.strictEqual(bLoc.state.ontologyGraph.nodes[locBadId].weight, 0, "local empty and all-filtered mining reconcile ontology to 0");
+  assert.ok(Object.values(bLoc.state.ontologyGraph.edges).every((e) => e.weight === 0), "local empty mining leaves zero residual edges after unlike");
+}
+
+// 15. Legacy v1 gossip DROP & bad-output ABSTAIN are purged on boot and allow fresh quality audit
+{
+  const { get, ctx, store } = boot();
+  const now = Date.now();
+  store.set("wg_channel_quality_audit_v1", JSON.stringify({
+    "legacy chan": { verdict: "DROP", label: "GOSSIP", t: now },
+  }));
+  store.set("wg_channel_quality_audit_v2", JSON.stringify({
+    "bad abstain": { mode: "quality", verdict: "ABSTAIN", label: "MIXED", reason: "bad-output", t: now },
+  }));
+  const Q = get("WGQuality");
+  assert.strictEqual(Q.evaluateChannelQualityGate({}, { name: "Legacy Chan" }, {}).drop, false, "legacy v1 gossip DROP is ignored");
+  assert.strictEqual(store.has("wg_channel_quality_audit_v1"), false, "legacy v1 audit cache key removed on load");
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Bad Abstain" }), null, "bad-output ABSTAIN is not honored from cache");
+  let audited = 0;
+  const diagLogs = [];
+  ctx.debug = (msg) => diagLogs.push(String(msg));
+  ctx.fetch = async () => {
+    audited += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        mode: "quality",
+        classifications: [{ name: "Legacy Chan", label: "AISlopFarm", verdict: "DROP" }],
+      }),
+    };
+  };
+  Q.scheduleQualityChannelAudit(new Map([["legacy chan", { name: "Legacy Chan", titles: ["a", "b", "c"] }]]));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(audited, 1, "legacy v1 entry does not block fresh quality audit");
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Legacy Chan" }), null, "unrecognized quality label is not cached");
+  assert.ok(diagLogs.some((m) => m.includes("AISLOPFARM")), "unrecognized quality label logs diagnostic via debug()");
 }
 
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");

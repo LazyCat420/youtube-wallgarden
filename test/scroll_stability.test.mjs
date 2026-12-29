@@ -222,6 +222,7 @@ const ctx = {
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(new URL("../app/qualityScoring.js", import.meta.url), "utf8"), ctx);
 vm.runInContext(src, ctx);
 
 const get = (name) => vm.runInContext(name, ctx);

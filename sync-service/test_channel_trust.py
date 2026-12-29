@@ -28,7 +28,12 @@ class FakeCollection:
     def bulk_write(self, ops, ordered=False):
         for op in ops:
             key = op._filter["key"]
-            self.docs[key] = dict(op._doc["$set"])
+            if isinstance(op._doc, dict) and "$set" in op._doc:
+                existing = dict(self.docs.get(key) or {})
+                existing.update(op._doc["$set"])
+                self.docs[key] = existing
+            else:
+                self.docs[key] = dict(op._doc)
 
     def delete_many(self, flt):
         if not flt:
@@ -41,19 +46,31 @@ class FakeCollection:
 
 
 def test_parse_about_and_featured():
+    thumb = '{"thumbnails":[{"url":"//yt3.googleusercontent.com/abc=s88","width":88,"height":88},{"url":"//yt3.googleusercontent.com/def=s176","width":176,"height":176}]}'
     html = (
+        '<link rel="canonical" href="https://www.youtube.com/channel/UCself000000000000000000">'
         '{"aboutChannelViewModel":{"joinedDateText":{"content":"Joined Apr 14, 2010"}}}'
         '{"tooltip":"Verified"}'
-        '{"gridChannelRenderer":{"channelId":"UC12345678901234567890ab","title":{"simpleText":"Charles Dowding"}}}'
+        '{"gridChannelRenderer":{"channelId":"UC12345678901234567890ab","thumbnail":' + thumb + ',"title":{"simpleText":"Charles Dowding"}}}'
+        '{"gridChannelRenderer":{"channelId":"UC98765432109876543210cd","thumbnail":' + thumb + ',"title":{"runs":[{"text":"Paste Magazine"}]}}}'
         '{"gridChannelRenderer":{"channelId":"UCself000000000000000000","title":{"simpleText":"Self"}}}'
     )
+    assert ct.extract_canonical_uc_id(html) == "UCself000000000000000000"
     info = ct.parse_channel_about_html(html)
     assert info["joinedYear"] == 2010
     assert info["verified"] is True
     featured = ct.parse_featured_channels_html(html, self_channel_id="UCself000000000000000000")
-    assert len(featured) == 1
-    assert featured[0]["id"] == "UC12345678901234567890ab"
-    assert featured[0]["name"] == "Charles Dowding"
+    assert [(f["id"], f["name"]) for f in featured] == [
+        ("UC12345678901234567890ab", "Charles Dowding"),
+        ("UC98765432109876543210cd", "Paste Magazine"),
+    ]
+    # Canonical ID extraction ignores an earlier featured channelId in favor of canonical link / externalId.
+    featured_first_html = (
+        '{"gridChannelRenderer":{"channelId":"UCfeat000000000000000000","title":{"simpleText":"Featured"}}}'
+        '<link rel="canonical" href="https://www.youtube.com/channel/UCowner00000000000000000">'
+        '{"externalId":"UCowner00000000000000000"}'
+    )
+    assert ct.extract_canonical_uc_id(featured_first_html) == "UCowner00000000000000000"
 
 
 def test_promo_badge_narrowing_and_blocked_polarity():
@@ -587,6 +604,95 @@ def test_refresh_respects_wall_clock_budget():
         ct._http_get_text = orig_http
 
 
+def test_handle_seed_crawl_rss_retry_and_partial_clear():
+    import urllib.error
+
+    col = FakeCollection()
+    doc = {
+        "ratings": {
+            "v1": {"r": 5, "v": {"channelId": "@Asianometry", "channelName": "Asianometry", "discoveryTopic": "semiconductor lithography"}},
+            "v2": {"r": 5, "v": {"channelId": "UCgone404000000000000000", "channelName": "No Feed Creator", "discoveryTopic": "optics"}},
+        },
+        "blocked_channels": {},
+    }
+    orig_http = ct._http_get_text
+    ct._last_refresh_ms = 0
+    rss_calls = {"UC1LpsuAUaKoMzzJSEt5WImw": 0}
+    fail_all_rss = [True]
+    try:
+        def fake_http(url, timeout=5):
+            if "@Asianometry/about" in url:
+                return (
+                    '{"gridChannelRenderer":{"channelId":"UCbGy2YOZaQ2ZqCkixSokTKQ","thumbnail":{"thumbnails":[{"url":"x"}]},"title":{"simpleText":"Sharp Tech Podcast"}}}'
+                    '<link rel="canonical" href="https://www.youtube.com/channel/UC1LpsuAUaKoMzzJSEt5WImw">'
+                    '{"joinedDateText":{"content":"Joined May 1, 2017"}}'
+                )
+            if "UCgone404000000000000000/about" in url:
+                return '{"joinedDateText":{"content":"Joined Feb 1, 2018"}}'
+            if "UCgone404000000000000000" in url:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if "UC1LpsuAUaKoMzzJSEt5WImw" in url:
+                rss_calls["UC1LpsuAUaKoMzzJSEt5WImw"] += 1
+                if fail_all_rss[0]:
+                    raise urllib.error.HTTPError(url, 503, "Unavailable", {}, None)
+                return """<?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+                  <title>Asianometry</title>
+                  <entry><yt:videoId>asmlVid0001</yt:videoId><title>EUV Optics</title><published>2026-06-01T00:00:00Z</published></entry>
+                </feed>"""
+            return ""
+
+        ct._http_get_text = fake_http
+        out1 = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=4.0)
+        assert out1["partial"] is True and out1["endorsed1Hop"] == 1
+        assert col.docs["@Asianometry"]["channelId"] == "UC1LpsuAUaKoMzzJSEt5WImw"
+        assert col.docs["@Asianometry"]["handle"] == "@Asianometry"
+        assert col.docs["@Asianometry"].get("refreshPartial") is True
+        assert "refreshPartial" not in col.docs["UCgone404000000000000000"], "404 RSS is terminal absence, not partial"
+        assert "UCbGy2YOZaQ2ZqCkixSokTKQ" in col.docs, "featured channel discovered from @handle seed"
+        assert ct.build_trust_summary(doc, col=col)["incomplete"] is True
+
+        # Second refresh succeeds on RSS -> ReplaceOne removes sticky refreshPartial and clears incomplete.
+        fail_all_rss[0] = False
+        out2 = ct.refresh_trust_graph(doc, col=col, force=True, budget_s=4.0)
+        assert out2["partial"] is False
+        assert "refreshPartial" not in col.docs["@Asianometry"], "successful refresh must clear prior refreshPartial in Mongo"
+        summary2 = ct.build_trust_summary(doc, col=col)
+        assert summary2["incomplete"] is False
+        assert summary2["endorsed1Hop"] == 1
+    finally:
+        ct._http_get_text = orig_http
+
+
+def test_cleared_mined_topics_and_corroborated_ranking():
+    now_ms = int(time.time() * 1000)
+    doc = {
+        "ratings": {
+            "halluc": {"r": 5, "t": now_ms - 5000, "v": {"title": "Comedy Clip", "matchedTopics": ["k-pop animated parodies"]}},
+            "c1": {"r": 5, "t": now_ms - 2000, "v": {"discoveryTopic": "rust memory layout"}},
+            "c2": {"r": 5, "t": now_ms - 1000, "v": {"discoveryTopic": "rust memory layout"}},
+            "s1": {"r": 5, "t": now_ms - 1000, "v": {"discoveryTopic": "single like novelty"}},
+        },
+        "mined": {
+            "halluc": {"t": now_ms, "topics": []},
+        },
+    }
+    res = bg.rank_brain_topics(doc, n=10, now_ms=now_ms, deterministic=True)
+    by_topic = {r["topic"]: r for r in res["recommendations"]}
+    assert "k-pop animated parodies" not in by_topic, "explicitly cleared mined entry must suppress stale matchedTopics"
+    assert by_topic["rust memory layout"]["score"] > by_topic["single like novelty"]["score"], "corroborated topic must outrank single unengaged like"
+
+    # Recomputing endorsed_1hop score when one of two endorsers is unliked.
+    col = FakeCollection([
+        {"key": "UCpeer000000000000000000", "channelId": "UCpeer000000000000000000", "name": "Peer", "tier": "endorsed_1hop",
+         "trustScore": 0.99, "endorsements": 2, "endorsedBy": ["UCa000000000000000000000", "UCb000000000000000000000"], "updatedAt": now_ms},
+    ])
+    doc_one = {"ratings": {"v1": {"r": 5, "v": {"channelId": "UCa000000000000000000000", "channelName": "Seed A", "discoveryTopic": "rust"}}}}
+    recs = ct.load_cached_trust_records(doc_one, col=col)
+    peer = next(r for r in recs if r["key"] == "UCpeer000000000000000000")
+    assert peer["endorsements"] == 1 and peer["trustScore"] < 0.85, "shrinking active endorsers recomputes endorsements and trustScore"
+
+
 if __name__ == "__main__":
     test_parse_about_and_featured()
     test_promo_badge_narrowing_and_blocked_polarity()
@@ -603,4 +709,6 @@ if __name__ == "__main__":
     test_failed_handle_lookup_before_deadline_preserves_cached_endorsement()
     test_handle_and_hn_requests_respect_wall_clock_deadline()
     test_refresh_respects_wall_clock_budget()
+    test_handle_seed_crawl_rss_retry_and_partial_clear()
+    test_cleared_mined_topics_and_corroborated_ranking()
     print("All channel_trust and brain_graph tests passed!")
