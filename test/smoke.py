@@ -29,8 +29,8 @@ APP_DIR = (pathlib.Path(__file__).resolve().parent.parent / "app").resolve()
 # Backend + third-party hosts the boot path pokes; all stubbed to empty 200s so
 # nothing hangs and the app takes its normal fetch-failure branches.
 STUB_MARKERS = ("/api/", "/prism/", "/vault/", "/scraper/", "/youtube",
-                "/reddit/", "/sync/", "open-meteo", "ipapi.co", "googleapis.com",
-                "allorigins")
+                "/reddit/", "/sync/", "/music-api/", "open-meteo", "ipapi.co",
+                "googleapis.com", "allorigins")
 
 # Seed enough state that buildSuggestionGroups() produces pills. Keys mirror
 # getProfileKey("<x>") -> wallgarden_default_<x>.
