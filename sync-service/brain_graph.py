@@ -438,12 +438,8 @@ def extract_discriminating_facets(
         doc or {}, extra_positive_phrases, now, exclude_phrase=norm
     )
 
-    protected = [w for w in tokens if w in pos_tokens]
     unprotected = [w for w in tokens if w not in pos_tokens]
-
     extracted: dict[str, dict] = {}
-    has_positive_anchor = len(protected) > 0
-
     for w in unprotected:
         if w in FACET_ASSOCIATION_GRAPH:
             raw_aliases = FACET_ASSOCIATION_GRAPH.get(w, [w])

@@ -22,9 +22,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-
-from signal_merge import _as_epoch_ms
+from datetime import datetime
 
 DB_NAME = os.environ.get("WALLGARDEN_MONGO_DB", "wallgarden")
 COLLECTION = "trusted_channels"
