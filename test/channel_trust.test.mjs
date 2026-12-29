@@ -300,4 +300,30 @@ console.log("Running Channel Trust Client Tests...\n");
   assert.strictEqual(refreshCount, 1, "Home skips refresh when summary is complete and fresh");
 }
 
+// 6. Resolved @handle seed indexes both handle and canonical UC channelId
+{
+  const { get } = boot({
+    fetch: async (url) => {
+      if (String(url).includes("/sync/trust/graph")) {
+        return {
+          ok: true,
+          json: async () => ({
+            totalTrusted: 1, seeds: 1, endorsed1Hop: 0, lastRefreshedAt: Date.now(), incomplete: false,
+            topChannels: [{
+              key: "@Asianometry", handle: "@Asianometry", channelId: "UC1LpsuAUaKoMzzJSEt5WImw",
+              name: "Asianometry", tier: "seed", trustScore: 0.94, joinedYear: 2017, provenance: ["Liked channel"],
+            }],
+          }),
+        };
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+  });
+  const CT = get("WGChannelTrust");
+  CT.resetCache();
+  await CT.loadTrustGraph(true);
+  assert.strictEqual(CT.getChannelTrust("@Asianometry", "").trustScore, 0.94, "lookup by @handle hits resolved seed");
+  assert.strictEqual(CT.getChannelTrust("UC1LpsuAUaKoMzzJSEt5WImw", "").trustScore, 0.94, "lookup by canonical UC hits resolved seed");
+}
+
 console.log("All Channel Trust Client Tests passed!");

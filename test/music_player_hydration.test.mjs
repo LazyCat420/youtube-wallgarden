@@ -100,4 +100,44 @@ console.log("Running Music Player Hydration Tests...\n");
   assert.ok(state.musicPlayerSeeds.blockedArtists.includes("stale artist"), "blocked-only response records blocked artist");
 }
 
+// 3. Real /music-api shapes: genre nodes/links excluded from artists, track_id youtube:// extracted, scored nodes preferred
+{
+  const { get, state, ctx } = boot();
+  ctx.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/music-api/music/history/recent")) {
+      return {
+        ok: true,
+        json: async () => ([
+          { track_id: "youtube://iTu7cPQ1X4s", artist: "Cecil Payne", title: "Slide Hampton", source: "youtube" },
+        ]),
+      };
+    }
+    if (u.includes("/music-api/graph/discovered")) {
+      return {
+        ok: true,
+        json: async () => ({
+          nodes: [
+            { id: "synthwave", name: "synthwave", group: "genre", tasteScore: 0 },
+            { id: "Hip Hop", name: "Hip Hop", group: "genre", tasteScore: 0 },
+            { id: "Unplayed Manual", name: "Unplayed Manual", group: "artist", tasteScore: 0, youtubeLikes: 0 },
+            { id: "MF Doom", name: "MF Doom", group: "artist", tasteScore: 0.45, youtubeLikes: 2 },
+          ],
+          links: [
+            { source: "synthwave", target: "Timecop1983" },
+            { source: "Hip Hop", target: "MF Doom" },
+          ],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ([]) };
+  };
+  await get("hydrateMusicPlayerSeeds")(true);
+  const seeds = state.musicPlayerSeeds;
+  assert.ok(seeds.artists.includes("mf doom"), "scored artist node retained");
+  assert.ok(!seeds.artists.includes("synthwave") && !seeds.artists.includes("hip hop"), "genre nodes/links must not leak into artists");
+  assert.ok(!seeds.artists.includes("unplayed manual"), "zero-score manual node skipped when scored artist nodes exist");
+  assert.strictEqual(seeds.tracks[0].videoId, "iTu7cPQ1X4s", "youtube:// track_id parsed into videoId");
+}
+
 console.log("All Music Player Hydration Tests passed!");

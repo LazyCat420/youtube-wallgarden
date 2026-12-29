@@ -43,13 +43,20 @@
         return _activeProfile;
     }
 
+    function indexChannelIds(map, rec) {
+        const keys = [rec.channelId, rec.handle, rec.key];
+        for (let i = 0; i < keys.length; i += 1) {
+            const k = String(keys[i] || "").trim();
+            if (k && (i < 2 || k.startsWith("UC") || k.startsWith("@"))) map[k] = rec;
+        }
+    }
+
     function indexRecords(records) {
         const byId = Object.create(null);
         const byName = Object.create(null);
         (Array.isArray(records) ? records : []).forEach((rec) => {
             if (!rec || typeof rec !== "object") return;
-            const cid = String(rec.channelId || "").trim();
-            if (cid) byId[cid] = rec;
+            indexChannelIds(byId, rec);
             const nm = normName(rec.name);
             if (nm && (!byName[nm] || !byName[nm].channelId)) byName[nm] = rec;
         });
@@ -201,7 +208,7 @@
                 data.channels.forEach((ch) => {
                     if (!ch || typeof ch !== "object") return;
                     const cid = String(ch.channelId || "").trim();
-                    if (cid) _incidentalById[cid] = ch;
+                    indexChannelIds(_incidentalById, ch);
                     const nm = normName(ch.name);
                     if (nm && (!cid || !_incidentalByName[nm])) _incidentalByName[nm] = ch;
                 });

@@ -10301,7 +10301,7 @@ async function hydrateMusicPlayerSeeds(force) {
     _musicPlayerHydratePromise = (async () => {
         try {
             const parsed = typeof WGMusicSeeds !== "undefined" && WGMusicSeeds.fetchAndParseMusicPlayerSeeds
-                ? await WGMusicSeeds.fetchAndParseMusicPlayerSeeds(fetch, cleanArtist, WG_NON_MUSIC_PREFIX_RE)
+                ? await WGMusicSeeds.fetchAndParseMusicPlayerSeeds((u, o) => fetch(u, o), cleanArtist, WG_NON_MUSIC_PREFIX_RE)
                 : null;
             if (parsed) {
                 state.musicPlayerSeeds = parsed;

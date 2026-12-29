@@ -260,19 +260,18 @@ def _video_topic_labels(
     raw_labels: list[str] = []
     if isinstance(video_meta.get("discoveryTopic"), str):
         raw_labels.append(video_meta["discoveryTopic"])
+    mined_topics = mined_entry.get("topics") if isinstance(mined_entry, dict) else None
+    cleared = isinstance(mined_topics, list) and not mined_topics and _as_int(mined_entry.get("t")) > _as_int(rec.get("t"))
     matched = video_meta.get("matchedTopics")
-    if isinstance(matched, list):
+    if isinstance(matched, list) and not cleared:
         for mt in matched:
             if not isinstance(mt, str):
                 continue
             norm_mt = normalize_phrase(mt)
-            if not norm_mt or norm_mt.startswith("disliked:") or norm_mt in AUDIT_MATCH_MARKERS:
-                continue
-            raw_labels.append(norm_mt)
-    if isinstance(mined_entry, dict):
-        mined_topics = mined_entry.get("topics")
-        if isinstance(mined_topics, list):
-            raw_labels.extend(mt for mt in mined_topics if isinstance(mt, str))
+            if norm_mt and not norm_mt.startswith("disliked:") and norm_mt not in AUDIT_MATCH_MARKERS:
+                raw_labels.append(norm_mt)
+    if isinstance(mined_topics, list):
+        raw_labels.extend(mt for mt in mined_topics if isinstance(mt, str))
 
     labels: list[str] = []
     seen: set[str] = set()
@@ -518,14 +517,14 @@ def rank_brain_topics(doc: dict, n: int = 30, now_ms: float | None = None, deter
         if likes < 0.5 and imp >= FRONTIER_MAX_IMPRESSIONS and play == 0 and open_c == 0:
             continue
         unengaged_imp = max(0, imp - play - open_c)
-        alpha_post = 1.0 + 2.0 * likes + 1.2 * play + 0.5 * open_c
+        like_cnt = int(topic_like_count.get(topic, 0))
+        corroborated = like_cnt >= 2 or play >= 2 or (like_cnt >= 1 and (play >= 1 or open_c >= 1))
+        alpha_post = 1.0 + (2.0 if corroborated else 0.75) * likes + 1.2 * play + 0.5 * open_c
         beta_post = 1.0 + 0.15 * unengaged_imp + 3.0 * dislikes
         mean_post = alpha_post / (alpha_post + beta_post)
         ts_draw = mean_post if deterministic else rng.betavariate(alpha_post, beta_post)
         ppr_score = ppr.get(topic, 0.0)
         combined = 0.55 * ts_draw + 0.45 * min(1.0, ppr_score * 15.0)
-        like_cnt = int(topic_like_count.get(topic, 0))
-        corroborated = like_cnt >= 2 or play >= 2 or (like_cnt >= 1 and (play >= 1 or open_c >= 1))
         item = {
             "topic": topic, "score": round(combined, 4), "ppr": round(ppr_score, 5),
             "posteriorMean": round(mean_post, 4), "likes": round(likes, 3),

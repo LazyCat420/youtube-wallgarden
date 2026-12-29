@@ -47,22 +47,50 @@
             .forEach((item) => artists.add(item.a));
     }
 
+    function extractVideoId(row) {
+        const direct = row.youtube_id || row.video_id || row.id || "";
+        if (direct) return String(direct);
+        const ref = String(row.track_id || row.path || "");
+        const m = ref.match(/^youtube:\/\/([A-Za-z0-9_-]{11})$/i);
+        return m ? m[1] : "";
+    }
+
     function addDiscoveredGraph(discovered, cleanArtist, blockedArtists, artists, addTrackRow) {
         unwrapList(discovered, "tracks").forEach((r) => addTrackRow(r, false));
         const nodes = discovered && Array.isArray(discovered.nodes) ? discovered.nodes : [];
-        nodes.slice(0, 80).forEach((node) => {
+        const genreNames = new Set();
+        const artistNodes = [];
+        nodes.forEach((node) => {
             if (!node) return;
-            const a = cleanArtist(node.name || node.id || "");
-            if (a && !blockedArtists.has(a)) artists.add(a);
+            const nm = cleanArtist(node.name || node.id || "");
+            if (!nm) return;
+            if (String(node.group || "").toLowerCase() === "genre") {
+                genreNames.add(nm);
+                return;
+            }
+            if (blockedArtists.has(nm)) return;
+            const score = finiteNonNeg(node.play_count) * 5 + finiteNonNeg(node.youtubeLikes) * 4 + finiteNonNeg(node.tasteScore) * 3;
+            artistNodes.push({ a: nm, score });
         });
+        const scored = artistNodes.filter((n) => n.score > 0).sort((x, y) => (y.score - x.score) || x.a.localeCompare(y.a));
+        const chosen = scored.length > 0 ? scored.slice(0, 60) : artistNodes.slice(0, 40);
+        chosen.forEach((item) => artists.add(item.a));
+
         const links = discovered && Array.isArray(discovered.links) ? discovered.links : [];
         const seedSet = new Set(Array.from(artists));
+        let linkedAdded = 0;
         links.forEach((link) => {
-            if (!link) return;
+            if (!link || linkedAdded >= 40) return;
             const s = cleanArtist(link.source || "");
             const t = cleanArtist(link.target || "");
-            if (s && t && seedSet.has(s) && !blockedArtists.has(t)) artists.add(t);
-            else if (s && t && seedSet.has(t) && !blockedArtists.has(s)) artists.add(s);
+            if (!s || !t || genreNames.has(s) || genreNames.has(t)) return;
+            if (seedSet.has(s) && !blockedArtists.has(t) && !artists.has(t)) {
+                artists.add(t);
+                linkedAdded += 1;
+            } else if (seedSet.has(t) && !blockedArtists.has(s) && !artists.has(s)) {
+                artists.add(s);
+                linkedAdded += 1;
+            }
         });
     }
 
@@ -84,7 +112,7 @@
             const a = cleanArtist(row.artist || row.channel || row.source_artist || "");
             if (a && !blockedArtists.has(a)) artists.add(a);
             const title = (row.title || "").trim();
-            const vid = row.youtube_id || row.video_id || row.id || "";
+            const vid = extractVideoId(row);
             const playCount = finiteNonNeg(row.play_count);
             const completion = clampUnit(row.avg_completion);
             if (a && title && !blockedArtists.has(a) && !(nonMusicRe && nonMusicRe.test(title))) {
@@ -119,7 +147,8 @@
             const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
             const tid = controller ? setTimeout(() => controller.abort(), 4000) : null;
             try {
-                const resp = await fetchFn(url, controller ? { signal: controller.signal } : undefined);
+                const host = typeof window !== "undefined" ? window : globalThis;
+                const resp = await fetchFn.call(host, url, controller ? { signal: controller.signal } : undefined);
                 if (tid) clearTimeout(tid);
                 if (resp && resp.ok) return await resp.json();
             } catch (_e) {

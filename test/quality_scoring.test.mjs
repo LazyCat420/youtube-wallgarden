@@ -387,4 +387,51 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.deepStrictEqual(Array.from(seededWith || []), ["kefir grains"], "explore drip ignores remote frontier seed absent from positive local topics");
 }
 
+// 14. scheduleQualityChannelAudit ignores legacy gossip responses without mode:"quality" and skips bad-output ABSTAIN caching
+{
+  const { get, ctx } = boot();
+  const Q = get("WGQuality");
+  const dropped = [];
+  ctx.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      classifications: [{ name: "Legacy Resp Chan", label: "GOSSIP", verdict: "DROP", evidence: { why: "gossip 2/2" } }],
+      failed: false,
+    }),
+  });
+  Q.scheduleQualityChannelAudit(new Map([["legacy resp chan", { name: "Legacy Resp Chan", channelId: "UCleg1", titles: ["t1", "t2", "t3"] }]]), (ks) => dropped.push(...ks));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Legacy Resp Chan", channelId: "UCleg1" }), null, "response missing mode:quality must not poison audit cache");
+  assert.strictEqual(dropped.length, 0, "legacy gossip response must not trigger quality DROP eviction");
+
+  ctx.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      mode: "quality",
+      classifications: [
+        { name: "Slop Farm", label: "AI_SLOP_FARM", verdict: "DROP", evidence: { why: "AI_SLOP_FARM 3/3" } },
+        { name: "Malformed Chan", label: "MIXED", verdict: "ABSTAIN", evidence: { why: "bad-output" } },
+      ],
+    }),
+  });
+  const batch = new Map([
+    ["slop farm", { name: "Slop Farm", channelId: "UCslop1", titles: ["t1", "t2", "t3"] }],
+    ["malformed chan", { name: "Malformed Chan", channelId: "UCbad1", titles: ["t1", "t2", "t3"] }],
+  ]);
+  Q.scheduleQualityChannelAudit(batch, (ks) => dropped.push(...ks));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Slop Farm", channelId: "UCslop1" })?.verdict, "DROP", "valid quality DROP is cached");
+  assert.ok(dropped.includes("ucslop1"), "valid quality DROP triggers eviction callback");
+  assert.strictEqual(Q.getCachedQualityAudit({ name: "Malformed Chan", channelId: "UCbad1" }), null, "bad-output ABSTAIN must not be cached for 30 days");
+
+  // Cleared minedVideos entry suppresses stale matchedTopics in countDistinctLikedVideosForTopic.
+  const now = Date.now();
+  const cnt = Q.countDistinctLikedVideosForTopic(
+    { v1: { r: 5, t: now - 5000, v: { matchedTopics: ["k-pop animated parodies"] } } },
+    { v1: { t: now, topics: [] } },
+    "k-pop animated parodies",
+  );
+  assert.strictEqual(cnt, 0, "cleared minedVideos entry suppresses stale matchedTopics in client corroboration count");
+}
+
 console.log("All Quality Scoring & Channel Trust Gate Tests passed!");

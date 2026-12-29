@@ -51,6 +51,7 @@ from brain_graph import (
     rank_brain_topics,
 )
 from channel_trust import (
+    COLLECTION as TRUST_COLLECTION,
     build_trust_summary,
     query_trusted_channels,
     refresh_trust_graph,
@@ -82,7 +83,7 @@ if not MONGO_URI:
 _client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
 _db = _client[DB_NAME]
 _state = _db["state"]
-_trust_collection = _db["trusted_channels"]
+_trust_collection = _db[TRUST_COLLECTION]
 
 app = FastAPI(title="Wallgarden Sync", version="2.0.0")
 

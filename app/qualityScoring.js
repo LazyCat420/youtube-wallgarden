@@ -61,6 +61,10 @@
     const QUALITY_AUDIT_CACHE_KEY = "wg_channel_quality_audit_v1";
     const QUALITY_AUDIT_TTL_MS = 30 * 86400e3;
     const QUALITY_AUDIT_MAX_PER_FETCH = 5;
+    const QUALITY_AUDIT_LABELS = new Set([
+        "HUMAN_PRACTITIONER", "MUSIC_ARTIST", "MUSIC_MEDIA",
+        "AI_SLOP_FARM", "CLICKBAIT_GRIFT", "CLIP_FARM", "OTHER", "MIXED"
+    ]);
     let _qualityAuditCache = null;
     const _qualityAuditInFlight = new Set();
 
@@ -239,9 +243,13 @@
         const now = Date.now();
         items.forEach((c) => {
             if (!c || !c.verdict) return;
+            const label = String(c.label || "").trim().toUpperCase();
+            if (label && !QUALITY_AUDIT_LABELS.has(label)) return;
+            const reason = String((c.evidence && c.evidence.why) || "");
+            if (c.verdict === "ABSTAIN" && reason === "bad-output") return;
             const nameKey = String(c.name || "").trim().toLowerCase();
             if (!nameKey) return;
-            const rec = { verdict: c.verdict, label: c.label || "", reason: (c.evidence && c.evidence.why) || "", t: now };
+            const rec = { verdict: c.verdict, label, reason, t: now };
             cache[nameKey] = rec;
             const matched = byLowerName.get(nameKey);
             const idKey = matched && matched.channelId ? matched.channelId.toLowerCase() : "";
@@ -290,7 +298,8 @@
         })
             .then((r) => (r && r.ok ? r.json() : null))
             .then((data) => {
-                const items = data && Array.isArray(data.classifications) ? data.classifications : [];
+                if (!data || data.mode !== "quality") return;
+                const items = Array.isArray(data.classifications) ? data.classifications : [];
                 if (items.length) applyAuditClassifications(items, byLowerName, onDropKeys);
             })
             .catch(() => { /* fail-open */ })
@@ -397,8 +406,13 @@
             if (!st || st.r !== 5) return;
             const labels = new Set();
             if (st.v && st.v.discoveryTopic) labels.add(normFn(st.v.discoveryTopic));
-            ((st.v && st.v.matchedTopics) || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
-            (((minedVideos || {})[id] || {}).topics || []).forEach((t) => labels.add(normFn(t)));
+            const minedEntry = (minedVideos || {})[id];
+            const minedTopics = minedEntry && Array.isArray(minedEntry.topics) ? minedEntry.topics : null;
+            const clearedMined = Boolean(minedTopics && minedTopics.length === 0 && Number(minedEntry.t || 0) > Number(st.t || 0));
+            if (!clearedMined) {
+                ((st.v && st.v.matchedTopics) || []).forEach((t) => { if (matchLabelFn(t)) labels.add(normFn(t)); });
+            }
+            (minedTopics || []).forEach((t) => labels.add(normFn(t)));
             if (id === incomingId && incomingPhrase) labels.add(incomingPhrase);
             if (labels.has(target)) { count += 1; return; }
             if (targetCluster && !targetCluster.startsWith("solo:") && typeof clusterFn === "function") {
