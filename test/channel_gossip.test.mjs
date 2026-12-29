@@ -533,7 +533,7 @@ console.log("Running Channel Gossip Gate Tests...\n");
 
     recordChannelNegative("Jazz Podcast", "UCjazzpod", "dislike", ["Artist responds to fan questions"]);
     const learnedRanked = gate(videos, "joinery", policyFor("joinery"));
-    assert.strictEqual(learnedRanked.length, 3, "learned signature does not drop a non-gossip channel outside music topics");
+    assert.strictEqual(learnedRanked.length, 0, "user-negative learned channel signature drops across all topics");
 
     const brandVideos = [
         video("tmz1", "TMZ", "UCtmz", "Artist responds to fan questions"),

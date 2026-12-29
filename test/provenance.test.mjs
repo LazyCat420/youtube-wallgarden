@@ -23,7 +23,7 @@ const setupLike = (b, id, title) => {
   b.state.cache.videos[id] = { id, title };
 };
 
-// 2. Applying a mine: side -> adjacent <=6, primary -> core.
+// 2. Applying a single uncorroborated mine: enters adjacent (side <=6, primary 7).
 {
   const b = boot();
   setupLike(b, "MdMHIwh_Lss", TITLE);
@@ -33,9 +33,9 @@ const setupLike = (b, id, title) => {
   assert.ok(peat, "side topic stays in the pool (low-priority, not removed)");
   assert.strictEqual(peat.role, "adjacent");
   assert.ok(peat.weight <= 6, "side weight <= 6, got " + peat.weight);
-  assert.strictEqual(hide.role, "core");
-  assert.ok(hide.weight >= 10, "primary keeps like band, got " + hide.weight);
-  console.log("✅ side mined topic enters adjacent <=6; primary core");
+  assert.strictEqual(hide.role, "adjacent");
+  assert.strictEqual(hide.weight, 7, "uncorroborated primary enters at 7, got " + hide.weight);
+  console.log("✅ single uncorroborated mine enters adjacent (side <=6, primary 7)");
 }
 
 // 3. Promotion: 2 liked videos carrying the side phrase -> promoted.
@@ -80,10 +80,11 @@ const setupLike = (b, id, title) => {
 {
   const b = boot();
   const old = now - 400 * DAY;
-  b.state.ratingStates = { v1: { r: 5, t: old, v: { id: "v1", title: "x" } }, v2: { r: 5, t: now, v: { id: "v2", title: "y" } } };
+  b.state.ratingStates = { v1: { r: 5, t: old, v: { id: "v1", title: "x" } }, v2: { r: 5, t: now, v: { id: "v2", title: "y" } }, v3: { r: 5, t: now, v: { id: "v3", title: "z" } } };
   b.state.minedVideos = {
     v1: { t: old, topics: ["peat bog survival"], tiers: { "peat bog survival": "A" } },
     v2: { t: now, topics: ["raku firing"], tiers: { "raku firing": "A" } },
+    v3: { t: now, topics: ["raku firing"], tiers: { "raku firing": "A" } },
   };
   b.state.topics = [
     { phrase: "peat bog survival", weight: 12, addedAt: old, origin: "like-mined", role: "core" },

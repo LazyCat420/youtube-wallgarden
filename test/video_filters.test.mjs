@@ -44,6 +44,8 @@ function boot() {
   };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(new URL("../app/qualityScoring.js", import.meta.url), "utf8"), ctx);
+  vm.runInContext(fs.readFileSync(new URL("../app/channelTrust.js", import.meta.url), "utf8"), ctx);
   vm.runInContext(src, ctx);
   const get = (name) => vm.runInContext(name, ctx);
   const state = get("state");
@@ -421,7 +423,8 @@ console.log("Running Video Filter Tests...\n");
       c.get("localStorage").setItem(key("channels"), "[]");
       c.get("localStorage").setItem(key("topics"), "[]");
       c.get("localStorage").setItem(key("blocked_channels"), "[]");
-      c.get("localStorage").setItem(key("pool_version"), JSON.stringify("6"));
+      c.get("localStorage").setItem(key("settings"), JSON.stringify({ useYtdlp: true, muteShorts: false }));
+      c.get("localStorage").setItem(key("pool_version"), JSON.stringify("7"));
       c.get("globalThis").hydrateBootSettingsUI = () => {};
       c.get("globalThis").migrateTopicsToGraph = () => {};
       c.get("loadState")();

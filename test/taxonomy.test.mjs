@@ -27,7 +27,7 @@ console.log("Running Taxonomy Tests...\n");
 
 // 1. The shape is valid: unique ids, labels, >=2-word queries everywhere.
 {
-  assert.strictEqual(TAX.version, 1, "taxonomy version must be 1");
+  assert.strictEqual(TAX.version, 2, "taxonomy version must be 2");
   assert.ok(Array.isArray(TAX.categories) && TAX.categories.length > 0, "categories must be a non-empty array");
   const result = vm.runInContext("JSON.stringify(WGTaxonomy.validate())", ctx);
   const verdict = JSON.parse(result);

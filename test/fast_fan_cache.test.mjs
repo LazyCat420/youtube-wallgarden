@@ -62,7 +62,7 @@ const storedRows = (topic, now, n = 4, extra = {}) => Array.from({ length: n }, 
   _fetchRank: i, _rankScore: 10 - i * 0.2, ...extra,
 }));
 const seed = (store, normalize, entries) => store.set(STORE_KEY, JSON.stringify({
-  v: 1, topics: Object.fromEntries(entries.map(([t, at, videos]) => [normalize(t), { at, videos }])),
+  v: 2, topics: Object.fromEntries(entries.map(([t, at, videos]) => [normalize(t), { at, videos }])),
 }));
 
 // 1. Cache hit: three stored topics (queued LAST) are picked first by the cold
@@ -186,8 +186,8 @@ const seed = (store, normalize, entries) => store.set(STORE_KEY, JSON.stringify(
     "[]",
     "null",
     JSON.stringify({ v: 99, topics: {} }),
-    JSON.stringify({ v: 1, topics: "nope" }),
-    JSON.stringify({ v: 1, topics: { "quillon0 varnish0": { at: "x", videos: 5 }, "quillon1 varnish1": null } }),
+    JSON.stringify({ v: 2, topics: "nope" }),
+    JSON.stringify({ v: 2, topics: { "quillon0 varnish0": { at: "x", videos: 5 }, "quillon1 varnish1": null } }),
   ];
   for (const raw of variants) {
     const s = setup();
@@ -201,7 +201,7 @@ const seed = (store, normalize, entries) => store.set(STORE_KEY, JSON.stringify(
     await round;
     ctx.clearTimeout(get("smartFeedPreloadTimeout"));
     assert.ok(state.smartFeedVideos.length > 0, `${raw}: the network paints the first row`);
-    assert.strictEqual(JSON.parse(store.get(STORE_KEY)).v, 1, `${raw}: the store is rewritten in the current shape`);
+    assert.strictEqual(JSON.parse(store.get(STORE_KEY)).v, 2, `${raw}: the store is rewritten in the current shape`);
   }
 
   // Junk rows in a live entry: skipped, the good row still hydrates.

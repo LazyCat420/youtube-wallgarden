@@ -4,6 +4,9 @@
 import fs from "node:fs";
 import vm from "node:vm";
 
+const qualitySrc = fs.readFileSync(new URL("../app/qualityScoring.js", import.meta.url), "utf8");
+const trustSrc = fs.readFileSync(new URL("../app/channelTrust.js", import.meta.url), "utf8");
+const musicSeedsSrc = fs.readFileSync(new URL("../app/musicSeeds.js", import.meta.url), "utf8");
 const src = fs.readFileSync(new URL("../app/app.js", import.meta.url), "utf8");
 
 const stubEl = new Proxy({}, {
@@ -35,7 +38,7 @@ export function boot(overrides = {}) {
     requestIdleCallback: overrides.requestIdleCallback || ((fn) => { fn({ didTimeout: false, timeRemaining: () => 50 }); return 1; }),
     fetch: overrides.fetch || (async (url, opts) => { fetchCalls.push({ url, opts }); return { ok: true, json: async () => ({}) }; }),
     IntersectionObserver: class { observe(){} unobserve(){} disconnect(){} },
-    AbortSignal: { timeout: () => null },
+    AbortSignal: overrides.AbortSignal || (typeof AbortSignal !== "undefined" ? AbortSignal : { timeout: () => undefined }),
     AbortController: overrides.AbortController || AbortController,
     localStorage: overrides.localStorage || {
       getItem: k => (store.has(k) ? store.get(k) : null),
@@ -50,6 +53,14 @@ export function boot(overrides = {}) {
   if (overrides.selfWindow) { ctx.window = ctx; ctx.self = ctx; }
   ctx.globalThis = ctx;
   vm.createContext(ctx);
+  vm.runInContext(qualitySrc, ctx);
+  vm.runInContext(trustSrc, ctx);
+  vm.runInContext(musicSeedsSrc, ctx);
+  if (ctx.window && ctx.window !== ctx) {
+    if (ctx.window.WGQuality) ctx.WGQuality = ctx.window.WGQuality;
+    if (ctx.window.WGChannelTrust) ctx.WGChannelTrust = ctx.window.WGChannelTrust;
+    if (ctx.window.WGMusicSeeds) ctx.WGMusicSeeds = ctx.window.WGMusicSeeds;
+  }
   vm.runInContext(src, ctx);
   const get = (name) => vm.runInContext(name, ctx);
   const state = get("state");

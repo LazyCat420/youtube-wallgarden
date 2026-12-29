@@ -10,7 +10,7 @@ FROM node:20-alpine AS minifier
 WORKDIR /build
 COPY app/ app/
 RUN npx --yes terser@5.27.0 app/app.js -o app/app.min.js --compress --mangle \
-    && for f in ontology.js ontologyRenderer.js taxonomy.js eraWindow.js discoverPersonalize.js discoverFeed.js; do \
+    && for f in ontology.js ontologyRenderer.js taxonomy.js eraWindow.js discoverPersonalize.js discoverFeed.js qualityScoring.js channelTrust.js musicSeeds.js; do \
          npx --yes terser@5.27.0 "app/$f" -o "app/$f" --compress --mangle || exit 1; \
        done \
     && npx --yes clean-css-cli@5.6.3 app/app.css -o app/app.min.css
@@ -28,7 +28,7 @@ RUN apt-get update \
 WORKDIR /app/sync
 COPY sync-service/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY sync-service/main.py sync-service/brain_graph.py sync-service/feed_candidates.py sync-service/signal_merge.py ./
+COPY sync-service/main.py sync-service/brain_graph.py sync-service/feed_candidates.py sync-service/signal_merge.py sync-service/channel_trust.py ./
 
 # nginx site config (its /sync/ location proxies to 127.0.0.1:8017)
 COPY nginx.conf /etc/nginx/conf.d/default.conf
@@ -45,6 +45,9 @@ COPY --from=minifier /build/app/taxonomy.js /usr/share/nginx/html/taxonomy.js
 COPY --from=minifier /build/app/eraWindow.js /usr/share/nginx/html/eraWindow.js
 COPY --from=minifier /build/app/discoverPersonalize.js /usr/share/nginx/html/discoverPersonalize.js
 COPY --from=minifier /build/app/discoverFeed.js /usr/share/nginx/html/discoverFeed.js
+COPY --from=minifier /build/app/qualityScoring.js /usr/share/nginx/html/qualityScoring.js
+COPY --from=minifier /build/app/channelTrust.js /usr/share/nginx/html/channelTrust.js
+COPY --from=minifier /build/app/musicSeeds.js /usr/share/nginx/html/musicSeeds.js
 
 # Run both processes
 COPY supervisord.conf /etc/supervisor/conf.d/wallgarden.conf

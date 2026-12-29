@@ -64,8 +64,8 @@ console.log("Running Topic Dedupe Tests...\n");
   console.log("✅ brainstorm insert collapses into the like-mined survivor");
 }
 
-// 3. Mined near-duplicate promotion: the survivor becomes like-mined core and
-// minedVideos records the EXISTING phrase so replay dedupes the same way.
+// 3. Mined near-duplicate merge: first like keeps brainstorm survivor adjacent/uncorroborated,
+// second distinct like promotes it to core; minedVideos records the EXISTING phrase so replay dedupes.
 {
   const { get, state } = boot();
   state.topics = [{ phrase: "woodworking hand tools", weight: 4, origin: "brainstorm", addedAt: now, role: "adjacent", bornRole: "adjacent" }];
@@ -74,20 +74,28 @@ console.log("Running Topic Dedupe Tests...\n");
   assert.strictEqual(added, 0, "no second topic inserted");
   assert.strictEqual(state.topics.length, 1);
   const promoted = state.topics[0];
-  assert.strictEqual(promoted.origin, "like-mined", "mined phrase promotes the survivor");
-  assert.strictEqual(promoted.role, "core");
-  assert.strictEqual(promoted.bornRole, "core");
-  assert.strictEqual(promoted.weight, 10, "max(existing 4, mined A weight 10)");
+  assert.strictEqual(promoted.origin, "like-mined", "mined phrase claims the survivor");
+  assert.strictEqual(promoted.role, "adjacent", "first like on brainstorm near-dup stays adjacent");
+  assert.strictEqual(promoted.uncorroborated, true, "first like marks survivor uncorroborated");
+  assert.strictEqual(promoted.weight, 7, "uncorroborated A-tier near-dup weight is 7");
   assert.deepStrictEqual(plain(state.minedVideos.vid1.topics), ["woodworking hand tools"],
     "minedVideos stores the EXISTING phrase -> replay dedupes");
   assert.ok(state.likedTopics.includes("woodworking hand tools"), "A-tier lands in likedTopics under the survivor phrase");
   assert.ok(state.smartFeedTopicsQueue.includes("woodworking hand tools"));
 
-  // Replay the same extraction: exact match now, still one topic.
+  // Replay the same extraction: exact match now, still one uncorroborated topic.
   const again = get("applyMinedTopics")("vid1", [{ topic: "Hand Woodworking Tools", tier: "A" }]);
   assert.strictEqual(again, 0);
   assert.strictEqual(state.topics.length, 1, "replay dedupes to the same single string");
-  console.log("✅ mined near-duplicate promotes the survivor; replay stays deduped");
+  assert.strictEqual(promoted.role, "adjacent", "replaying same video does not self-corroborate");
+
+  // Second distinct liked video corroborates and promotes survivor to core.
+  state.ratingStates.vid2 = { r: 5, t: now, v: { title: "Hand Plane Tuning", matchedTopics: [] } };
+  get("applyMinedTopics")("vid2", [{ topic: "Hand Woodworking Tools", tier: "A" }]);
+  assert.strictEqual(promoted.role, "core", "second distinct like promotes survivor to core");
+  assert.ok(!promoted.uncorroborated, "second distinct like clears uncorroborated");
+  assert.ok(promoted.weight >= 10, `corroborated weight >= 10, got ${promoted.weight}`);
+  console.log("✅ mined near-duplicate follows 2-evidence rule; replay stays deduped");
 }
 
 // 4. Hand-add merge contract: hand wins generated origins, never an earned one.

@@ -1796,6 +1796,27 @@ function scrapeWatchMusicCredits(watchRoot = document) {
     return (credits.song || credits.artist || credits.album) ? credits : null;
 }
 
+const PROMO_BADGE_CHANNEL_RE = /\bS\d+\s*E\d+\b|^(?:HBO Max|STARZ|Showtime|Paramount\+|Fox Nation|Peacock|Prime Video|Apple TV\+|Crunchyroll|AMC\+|MGM\+|Discovery\+|Max)(?:\s*[•·|—-]|\s*$)|^(?:Drama|Comedy|Documentary|Action|Thriller|Horror|Sci-Fi|Animation)\s*[•·]\s*(?:S\d+|19\d\d|20\d\d|\d+\s*(?:min|hr|h|m)\b)/i;
+const isPromoBadgeChannelName = (name) => { const c = String(name || '').trim(); return !c || PROMO_BADGE_CHANNEL_RE.test(c); };
+function scrapeWatchPageChannel(watchRoot, surface) {
+    if (surface === 'ytm') {
+        const ytmEl = document.querySelector('ytmusic-player-bar .byline a');
+        if (ytmEl) return { channelName: ytmEl.textContent.trim(), channelId: channelIdFromHref(ytmEl.getAttribute('href')) };
+    }
+    const selectors = surface === 'shorts'
+        ? ['ytd-reel-video-renderer[is-active] ytd-channel-name a', 'ytd-reel-video-renderer[is-active] a[href^="/@"]']
+        : ['ytd-watch-metadata #owner ytd-channel-name a', 'ytd-watch-metadata #channel-name a', 'ytd-video-owner-renderer #channel-name a', '#above-the-fold #owner-name a'];
+    const channelEl = queryFirstMatching(watchRoot, selectors);
+    let channelName = (channelEl && !isPromoBadgeChannelName(channelEl.textContent)) ? channelEl.textContent.trim() : '';
+    let channelId = channelName ? channelIdFromHref(channelEl.getAttribute('href')) : '';
+    if (!/^UC[A-Za-z0-9_-]{20,}$/.test(channelId) && typeof document !== 'undefined' && document.querySelector) {
+        const meta = ((watchRoot && watchRoot.querySelector && watchRoot.querySelector('meta[itemprop="channelId"]')) || document.querySelector('meta[itemprop="channelId"]'))?.getAttribute?.('content')?.trim() || '';
+        const metaVid = document.querySelector('meta[itemprop="identifier"]')?.getAttribute?.('content')?.trim() || '', urlVid = (typeof window !== 'undefined' && window.location?.search) ? (new URLSearchParams(window.location.search).get('v') || '') : '';
+        if ((!metaVid || !urlVid || metaVid === urlVid) && /^UC[A-Za-z0-9_-]{20,}$/.test(meta)) channelId = meta;
+    }
+    return { channelName, channelId };
+}
+
 function scrapeVideoMetadata() {
     const host = window.location.hostname || '';
     const surface = host.includes('music.youtube.com')
@@ -1818,27 +1839,7 @@ function scrapeVideoMetadata() {
     }
     if (!title) title = (document.title || '').replace(/\s*-\s*YouTube(?:\s+Music)?$/, '').trim();
 
-    let channelName = '';
-    let channelId = '';
-    if (surface === 'ytm') {
-        const ytmChannelEl = document.querySelector('ytmusic-player-bar .byline a');
-        if (ytmChannelEl) {
-            channelName = ytmChannelEl.textContent.trim();
-            channelId = channelIdFromHref(ytmChannelEl.getAttribute('href'));
-        }
-    }
-    if (!channelName) {
-        const channelEl = queryFirstMatching(watchRoot, [
-            'ytd-watch-metadata #channel-name a',
-            'ytd-video-owner-renderer #channel-name a',
-            '#owner-name a',
-            'ytd-channel-name a'
-        ]);
-        if (channelEl) {
-            channelName = channelEl.textContent.trim();
-            channelId = channelIdFromHref(channelEl.getAttribute('href'));
-        }
-    }
+    const { channelName, channelId } = scrapeWatchPageChannel(watchRoot, surface);
 
     const progressEl = watchRoot.querySelector('.ytp-time-duration');
     const duration = progressEl ? parseDurationText(progressEl.textContent) : 0;

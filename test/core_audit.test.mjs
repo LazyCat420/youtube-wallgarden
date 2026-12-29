@@ -112,7 +112,7 @@ console.log("Running Core Audit Tests...\n");
 
     const topic = state.topics.find(t => t.phrase === "kiln building");
     assert.strictEqual(topic.origin, "like-mined", "non-earned origin is stamped like-mined");
-    assert.ok(topic.weight >= 10, "primary mined weight applies");
+    assert.ok(topic.weight >= 7, "uncorroborated primary mined weight applies");
   }
   console.log("✅ (c) applyMinedTopics preserves hand/engaged origins");
 }
@@ -357,7 +357,13 @@ console.log("Running Core Audit Tests...\n");
   // Static checks for sw.js, index.html, app.css
   const fs = await import("node:fs");
   const swSrc = fs.readFileSync(new URL("../app/sw.js", import.meta.url), "utf8");
-  assert.ok(swSrc.includes("wallgarden-v7"), "sw.js CACHE_NAME bumped to wallgarden-v7");
+  assert.ok(/const\s+CACHE_NAME\s*=\s*["']wallgarden-v8["']/.test(swSrc), "sw.js CACHE_NAME exact wallgarden-v8");
+  const dockerSrc = fs.readFileSync(new URL("../Dockerfile", import.meta.url), "utf8");
+  assert.ok(dockerSrc.includes("sync-service/channel_trust.py"), "Dockerfile copies sync-service/channel_trust.py");
+  ["qualityScoring.js", "channelTrust.js", "musicSeeds.js"].forEach(script => {
+    assert.ok(dockerSrc.includes(`COPY --from=minifier /build/app/${script} /usr/share/nginx/html/${script}`),
+      `Dockerfile ships minified ${script}`);
+  });
   assert.ok(!/event\.respondWith\(\s*caches\.match\(event\.request\)\.then\(/.test(swSrc),
     "sw.js must register event.waitUntil synchronously outside caches.match().then()");
   assert.ok(swSrc.includes("event.waitUntil(handled.then(() => cacheWritePromise"),

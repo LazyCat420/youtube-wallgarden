@@ -87,10 +87,10 @@ console.log("Running Finance Trust Tests...\n");
   console.log("✅ q lift: +0.10*trust, ±1 cap respected, non-finance unchanged");
 }
 
-// 3. Supply: finance channels get 5 channels x 8 uploads; others stay 3 x 6.
+// 3. Supply: finance channels get 5 channels x 8 uploads; others get 5 x 6.
 {
   const fin = ["UCf1", "UCf2", "UCf3", "UCf4", "UCf5", "UCf6"];
-  const wood = ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5"];
+  const wood = ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5", "UCw6"];
   const nameOf = id => (id.startsWith("UCf") ? "Fin " + id.slice(3) : "Wood " + id.slice(3));
   const calls = [];
   const { get, state } = boot({ fetch: async (url, opts) => {
@@ -113,10 +113,10 @@ console.log("Running Finance Trust Tests...\n");
   const financeCalls = collect.filter(c => fin.includes(c.body.channels[0]));
   const woodCalls = collect.filter(c => wood.includes(c.body.channels[0]));
   assert.strictEqual(financeCalls.length, 5, "finance supply cap is 5 channels");
-  assert.strictEqual(woodCalls.length, 3, "non-finance supply stays at 3 channels");
+  assert.strictEqual(woodCalls.length, 5, "non-finance supply cap is 5 channels");
   financeCalls.forEach(c => assert.strictEqual(c.body.limit, 8, "finance channel fetches 8 uploads"));
   woodCalls.forEach(c => assert.strictEqual(c.body.limit, 6, "non-finance channel fetches 6 uploads"));
-  assert.strictEqual(added.length, 8, "all selected uploads merged");
+  assert.strictEqual(added.length, 10, "all selected uploads merged");
   const finRow = state.smartFeedSuggestionPool.find(v => fin.includes(v.channelId));
   const woodRow = state.smartFeedSuggestionPool.find(v => wood.includes(v.channelId));
   assert.strictEqual(finRow._form, "liked-channel-finance", "finance supply row tagged");
@@ -124,7 +124,7 @@ console.log("Running Finance Trust Tests...\n");
   get("recordFeedShown")([finRow], "slate");
   assert.strictEqual(state.feedMix.shown[state.feedMix.shown.length - 1].form, "liked-channel-finance",
     "ledger separates the finance arm");
-  console.log("✅ supply: finance 5x8, non-finance 3x6, _form tag reaches the ledger");
+  console.log("✅ supply: finance 5x8, non-finance 5x6, _form tag reaches the ledger");
 }
 
 // 4. A channel shown >= 3 times in the last 7 days is skipped; older rows and
@@ -160,7 +160,7 @@ console.log("Running Finance Trust Tests...\n");
   console.log("✅ 7-day shown cap: >=3 skips the channel, stale rows ignored");
 }
 
-// 5. Non-finance path unchanged: no finance likes -> 3 channels x 6 uploads.
+// 5. Non-finance path: no finance likes -> 5 channels x 6 uploads (6 eligible exercises cap).
 {
   const calls = [];
   const { get, state } = boot({ fetch: async (url, opts) => {
@@ -174,17 +174,17 @@ console.log("Running Finance Trust Tests...\n");
   } });
   state.ratingStates = {};
   state.minedVideos = {};
-  ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5"].forEach((cid, i) => {
+  ["UCw1", "UCw2", "UCw3", "UCw4", "UCw5", "UCw6"].forEach((cid, i) => {
     state.ratingStates["l" + i] = like(cid, "Wood " + cid.slice(3));
     state.minedVideos["l" + i] = { t: now, topics: ["woodworking hand tools"] };
   });
   const added = await get("fetchLikedChannelUploads")();
   const collect = calls.filter(c => c.url === "/scraper/collect");
-  assert.strictEqual(collect.length, 3, "still 3 channels");
+  assert.strictEqual(collect.length, 5, "non-finance cap is 5 channels");
   collect.forEach(c => assert.strictEqual(c.body.limit, 6, "still 6 uploads"));
-  assert.strictEqual(added.length, 3);
+  assert.strictEqual(added.length, 5);
   added.forEach(v => assert.strictEqual(v._form, "liked-channel", "non-finance form unchanged"));
-  console.log("✅ non-finance path: 3x6, form unchanged");
+  console.log("✅ non-finance path: 5x6, form unchanged");
 }
 
 console.log("\nAll Finance Trust tests passed!\n");

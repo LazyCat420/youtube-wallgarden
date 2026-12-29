@@ -41,9 +41,19 @@ console.log("Running Discovery Reset Tests...\n");
 
   const raku = state.topics.find(t => t.phrase === "raku firing");
   assert.strictEqual(raku.origin, "like-mined");
-  assert.strictEqual(raku.role, "core");
-  assert.ok(raku.weight >= 10, `like-mined reset weight must stay in the like band, got ${raku.weight}`);
+  assert.strictEqual(raku.role, "adjacent", "single-like reset topic stays adjacent under two-evidence rule");
+  assert.strictEqual(raku.uncorroborated, true, "single-like reset topic keeps uncorroborated flag");
+  assert.ok(raku.weight <= 7, `single-like reset weight must stay <= 7, got ${raku.weight}`);
   assert.strictEqual(state.topics.find(t => t.phrase === "hand pick").origin, "hand");
+
+  // 2-like corroborated topic stays core across reset.
+  state.ratingStates.v2 = like("v2", { matchedTopics: ["raku firing"] });
+  state.minedVideos.v2 = { t: now, topics: ["raku firing"], tiers: { "raku firing": "A" } };
+  get("resetDiscoveryFeed")({ keepLikes: true });
+  const raku2 = state.topics.find(t => t.phrase === "raku firing");
+  assert.strictEqual(raku2.role, "core", "two-like corroborated reset topic stays core");
+  assert.ok(!raku2.uncorroborated, "two-like corroborated reset topic clears uncorroborated");
+  assert.ok(raku2.weight >= 10, `corroborated reset weight must stay >= 10, got ${raku2.weight}`);
 
   assert.deepStrictEqual(plain(state.topicSignals), {}, "signal ledger is cleared");
   assert.deepStrictEqual(plain(state.smartFeedSuggestionPool), [], "pool is cleared");
@@ -91,7 +101,7 @@ console.log("Running Discovery Reset Tests...\n");
   console.log("✅ generated topics are capped at adjacent; like-earned stay core");
 }
 
-// 4. Mining weights: like-mined beats the brainstorm cap, remote replay keeps tier.
+// 4. Mining weights: 2-evidence rule (uncorroborated A=7, B=6; corroborated A=10), remote replay keeps tier.
 {
   const { get, state } = boot();
   state.smartFeedTopicsQueue = [];
@@ -100,30 +110,33 @@ console.log("Running Discovery Reset Tests...\n");
   const a = state.topics.find(t => t.phrase === "raku firing");
   const b = state.topics.find(t => t.phrase === "ash glaze");
   assert.strictEqual(a.origin, "like-mined");
-  assert.strictEqual(a.weight, 10);
-  assert.strictEqual(b.weight, 9);
-  assert.ok(a.weight > 6 && b.weight > 6, "both tiers outrank the brainstorm cap");
+  assert.strictEqual(a.weight, 7);
+  assert.strictEqual(b.weight, 6);
   assert.deepStrictEqual(plain(state.minedVideos.vidA.tiers), { "raku firing": "A" }, "tiers are persisted for replay");
 
   // Remote replay path: applyMinedTopics with the stored tier must not fall to B/4.
   state.topics = [];
   get("applyMinedTopics")("vidC", [{ topic: "kiln building", tier: "A", weight: 8, class: "primary" }], { quiet: true });
-  assert.strictEqual(state.topics.find(t => t.phrase === "kiln building").weight, 10);
-  console.log("✅ mined weights sit above the brainstorm cap and tiers survive sync");
+  assert.strictEqual(state.topics.find(t => t.phrase === "kiln building").weight, 7);
+  console.log("✅ mined weights follow 2-evidence rule and tiers survive sync");
 }
 
-// 5. A fresh like drops pending brainstorm entries and fronts the mined topic.
+// 5. A corroborated like drops pending brainstorm entries and fronts the mined topic.
 {
   const { get, state } = boot();
   state.topics = [
     { phrase: "old guess", weight: 6, addedAt: now, origin: "brainstorm" },
     { phrase: "raku firing", weight: 6, addedAt: now, origin: "brainstorm" },
   ];
+  state.ratingStates = {
+    vid0: { r: 5, t: now - 1000, v: { id: "vid0", title: "Raku Firing Intro", matchedTopics: ["raku firing"] } },
+    vidA: { r: 5, t: now, v: { id: "vidA", title: "Raku Firing" } },
+  };
   state.smartFeedTopicsQueue = ["old guess", "raku firing"];
   get("applyMinedTopics")("vidA", [{ topic: "raku firing", tier: "A", weight: 8 }], { title: "Raku Firing" });
   assert.strictEqual(state.smartFeedTopicsQueue[0], "raku firing", "mined topic is fronted");
   assert.ok(!state.smartFeedTopicsQueue.includes("old guess"), "pending brainstorm guess is dropped");
-  console.log("✅ a like invalidates the pending guess tail");
+  console.log("✅ a corroborated like invalidates the pending guess tail");
 }
 
 // 6. Play-proven expires after 90 days; a recent play still proves.
