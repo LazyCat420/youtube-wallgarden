@@ -61,7 +61,7 @@ console.log("Running Pool Hygiene Tests...\n");
   state.topics = [{ phrase: "long dead", weight: 0.5, addedAt: Date.now() - 22 * DAY }];
   get("pruneTopicPool")();
   assert.strictEqual(state.topics.length, 0, "0.5-weight + 22 days stale must evict");
-  const log = JSON.parse(vm ? get("localStorage").getItem("wallgarden_default_topic_evict_log") : "[]");
+  const log = JSON.parse(get("localStorage").getItem("wallgarden_default_topic_evict_log") || "[]");
   assert.ok(log.length === 1 && [...log[0].evicted].includes("long dead"), "eviction is logged");
   console.log("✅ stale floor-sitters evicted, with an inspectable log");
 }
