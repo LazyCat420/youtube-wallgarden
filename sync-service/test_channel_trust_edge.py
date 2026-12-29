@@ -418,6 +418,47 @@ def test_reassigned_handle_revalidates_after_ttl_while_explicit_handle_block_per
         }
         assert ct.refresh_trust_graph(doc_handle_blk, col=col, force=True, budget_s=1.0)["seeds"] == 0
         assert ct.build_trust_summary(doc_handle_blk, col=col)["seeds"] == 0
+
+        # Expired inferred blocked alias mentioned in another seed's RSS revalidates and endorses verified new owner.
+        alpha_uc = "UC" + "4" * 22
+        rss_mention = (
+            "<feed xmlns='http://www.w3.org/2005/Atom' xmlns:yt='http://www.youtube.com/xml/schemas/2015'"
+            " xmlns:media='http://search.yahoo.com/mrss/'><title>Alpha</title>"
+            "<entry><yt:videoId>mVid0000001</yt:videoId><title>Rec</title>"
+            "<media:group><media:description>Check https://www.youtube.com/@maker</media:description></media:group></entry></feed>"
+        )
+        col_rss = FakeCollection([{
+            "key": f"blocked_alias:{uc_old}", "tier": "blocked_alias", "channelId": uc_old,
+            "handle": "@maker", "aliases": ["@maker", uc_old], "name": "Old Maker",
+            "verifiedAt": stale_ts, "updatedAt": stale_ts,
+        }])
+        doc_rss = {
+            "channels": [{"id": alpha_uc, "name": "Alpha"}],
+            "blocked_channels": {uc_old: {"id": uc_old, "blocked": True}},
+        }
+
+        def rss_reval_http(url, timeout=5):
+            if alpha_uc in url and "/about" in url:
+                return '{"joinedDateText":{"content":"Joined Jan 1, 2015"}}'
+            if alpha_uc in url and "/feeds/videos.xml" in url:
+                return rss_mention
+            if "@maker" in url:
+                return f'<link rel="canonical" href="https://www.youtube.com/channel/{uc_new}"><meta property="og:title" content="New Creator">'
+            return None
+
+        ct._http_get_text = rss_reval_http
+        out_rss = ct.refresh_trust_graph(doc_rss, col=col_rss, force=True, budget_s=2.0)
+        assert out_rss["endorsed1Hop"] == 1
+        assert uc_new in col_rss.docs and col_rss.docs[uc_new]["handle"] == "@maker"
+        assert "@maker" not in (col_rss.docs.get(f"blocked_alias:{uc_old}", {}).get("aliases") or [])
+
+        # Explicitly blocked @handle in RSS remains excluded even when reassigned.
+        col_rss_exp = FakeCollection()
+        doc_rss_exp = {
+            "channels": [{"id": alpha_uc, "name": "Alpha"}],
+            "blocked_channels": {"@maker": {"id": "@maker", "blocked": True}},
+        }
+        assert ct.refresh_trust_graph(doc_rss_exp, col=col_rss_exp, force=True, budget_s=2.0)["endorsed1Hop"] == 0
     finally:
         ct._http_get_text = orig_http
 

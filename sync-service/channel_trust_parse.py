@@ -620,28 +620,40 @@ def record_blocked_alias(
     cur["updatedAt"] = max(int(cur.get("updatedAt") or 0), int(row.get("updatedAt") or 0))
 
 
+def active_blocked_aliases(blocked_rows: dict[str, dict], now_ms: int, revalidate_ms: int) -> set[str]:
+    """Return canonical UC blocks plus inferred @handles verified within revalidate_ms."""
+    active: set[str] = set()
+    for row in blocked_rows.values():
+        v_ts = int(row.get("verifiedAt") or row.get("updatedAt") or 0)
+        is_fresh = bool(v_ts and (now_ms - v_ts) < revalidate_ms)
+        for alias in (row.get("aliases") or ()):
+            norm = _norm_channel_id(alias)
+            if norm and (not norm.startswith("@") or is_fresh):
+                active.add(norm)
+    return active
+
+
 def split_recheck_blocked_seeds(
     seeds: dict[str, dict], blocked_aliases: set[str], blocked_rows: dict[str, dict],
     now_ms: int, revalidate_ms: int,
 ) -> set[str]:
-    """Suppress freshly blocked alias seeds and return stale @handle seeds due for ownership revalidation."""
+    """Suppress freshly blocked alias seeds, expire stale inferred handles, and return seed keys to revalidate."""
     if not blocked_aliases:
         return set()
-    fresh_aliases: set[str] = set()
-    for row in blocked_rows.values():
-        v_ts = int(row.get("verifiedAt") or row.get("updatedAt") or 0)
-        if v_ts and (now_ms - v_ts) < revalidate_ms:
-            fresh_aliases.update(row.get("aliases") or ())
+    active = active_blocked_aliases(blocked_rows, now_ms, revalidate_ms)
+    stale_handles = {x for x in blocked_aliases if x.startswith("@") and x not in active}
+    blocked_aliases.difference_update(stale_handles)
     recheck_keys: set[str] = set()
     for key in list(seeds.keys()):
         s = seeds[key]
         ids = [_norm_channel_id(x or "") for x in (key, s.get("channelId"), s.get("handle"), *(s.get("aliases") or ())) if x]
-        if not any(i in blocked_aliases for i in ids):
-            continue
-        if any(i in fresh_aliases for i in ids) or not str(s.get("channelId") or "").startswith("@"):
+        if any(i in blocked_aliases for i in ids):
             del seeds[key]
-        else:
-            recheck_keys.add(key)
+        elif any(i in stale_handles for i in ids):
+            if str(s.get("channelId") or "").startswith("@"):
+                recheck_keys.add(key)
+            else:
+                del seeds[key]
     return recheck_keys
 
 

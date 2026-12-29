@@ -2603,6 +2603,7 @@ function loadState() {
     state.topics.forEach(t => { if (!t.addedAt) t.addedAt = Date.now(); });
     state.blockedChannels = rawBlocked ? JSON.parse(rawBlocked) : [];
     state.likedTopics = loadStoredJson("liked_topics", []);
+    state.likedTopicsMeta = loadStoredJson("liked_topics_meta", {});
     state.dislikedTopics = loadStoredJson("disliked_topics", []);
     state.settings = loadStoredJson("settings", { useYtdlp: true, muteShorts: true, altPlayerInstance: "https://yewtu.be", discoverySortOrder: "relevance" });
     hydrateBootSettingsDefaults();
@@ -4218,14 +4219,20 @@ function _wgApplyRemoteSimpleFields(fields) {
     _wgMergeSimpleLww(fields.channel_negatives, "channelNegatives", () => persistField("channel_negatives", state.channelNegatives));
 }
 
+function _wgReconcileClearedMined(cleared, prevMined) {
+    const revertFn = typeof graphRevertRating === "function" ? graphRevertRating : (g, v) => graphProcessRating(g, v, -1);
+    const res = WGQuality.reconcileClearedMinedState(state, cleared, prevMined, { normalizeTopic, isTopicMatchLabel, revertFn, applyFn: graphProcessRating });
+    if (res.graphChanged) saveOntologyGraph();
+    if (res.likedChanged) { persistField("liked_topics_meta", state.likedTopicsMeta || {}); saveLikedTopics(); }
+}
+
 function _wgStageClearedMined(mined) {
     const cleared = WGQuality.selectClearedMined(mined);
     const prevMined = { ...(state.minedVideos || {}) };
     _wgMergeSimpleLww(cleared, "minedVideos", () => {
         state.minedVideos = { ...(state.minedVideos || {}) };
         persistField("mined_videos", state.minedVideos);
-        const revertFn = typeof graphRevertRating === "function" ? graphRevertRating : (g, v) => graphProcessRating(g, v, -1);
-        if (WGQuality.reconcileOntologyForClearedMined(state.ontologyGraph, cleared, prevMined, state.minedVideos, state.ratingStates, { normalizeTopic, isTopicMatchLabel, revertFn, applyFn: graphProcessRating })) saveOntologyGraph();
+        _wgReconcileClearedMined(cleared, prevMined);
     });
 }
 
@@ -4854,9 +4861,9 @@ function setupTopicPrefListeners() {
     // LLM Topic Preferences
     document.getElementById("btn-add-liked-topic").addEventListener("click", () => {
         const phrase = document.getElementById("input-liked-topic").value.trim().toLowerCase();
-        if (phrase && !state.likedTopics.includes(phrase)) {
-            state.likedTopics.push(phrase);
-            saveLikedTopics();
+        if (phrase) {
+            if (state.likedTopicsMeta && state.likedTopicsMeta[phrase]) { delete state.likedTopicsMeta[phrase]; persistField("liked_topics_meta", state.likedTopicsMeta); }
+            if (!state.likedTopics.includes(phrase)) { state.likedTopics.push(phrase); saveLikedTopics(); }
             document.getElementById("input-liked-topic").value = "";
             renderPreferencesLists();
         }
@@ -5441,7 +5448,7 @@ function deleteProfile(profileName) {
     localStorage.setItem("wallgarden_profiles", JSON.stringify(state.profiles));
 
     // Remove all associated keys from localStorage
-    const keysToRemove = "channels topics blocked_channels cache settings search_history brainstorm_topics video_ratings watched rating_states queue_states playlist_states discovered_channels smart_feed_pool liked_topics disliked_topics burned_queries playlists liked_videos news_ratings queue ontology_graph mined_videos taste_profile grounding_verdicts pool_version channel_profiles channel_negatives blocked_channel_tombstones topic_probe_seq topic_probe_log topic_probe_last_resort_at reset_at topic_signals feed_mix topic_purge_version topic_purge_log fast_fan_cache wg_discover_topics_v1 wg_discover_custom_cats_v1 wg_discover_boosted_v1".split(" ");
+    const keysToRemove = "channels topics blocked_channels cache settings search_history brainstorm_topics video_ratings watched rating_states queue_states playlist_states discovered_channels smart_feed_pool liked_topics liked_topics_meta disliked_topics burned_queries playlists liked_videos news_ratings queue ontology_graph mined_videos taste_profile grounding_verdicts pool_version channel_profiles channel_negatives blocked_channel_tombstones topic_probe_seq topic_probe_log topic_probe_last_resort_at reset_at topic_signals feed_mix topic_purge_version topic_purge_log fast_fan_cache wg_discover_topics_v1 wg_discover_custom_cats_v1 wg_discover_boosted_v1".split(" ");
     keysToRemove.forEach(k => localStorage.removeItem(`wallgarden_${profileName}_${k}`));
 
     renderProfileDropdowns();
@@ -11408,17 +11415,20 @@ function applyMinedTopics(videoId, ratedTopics, opts) {
         const normStored = normalizeTopic(placed.storedPhrase);
         if (tier === "A" && placed.primary && !state.likedTopics.some(t => normalizeTopic(t) === normStored)) {
             state.likedTopics.push(placed.storedPhrase);
+            if (!state.likedTopicsMeta) state.likedTopicsMeta = {};
+            state.likedTopicsMeta[normStored] = { viaMine: true };
+            persistField("liked_topics_meta", state.likedTopicsMeta);
             if (state.likedTopics.length > 60) state.likedTopics = state.likedTopics.slice(-60);
         }
     });
 
     const st = state.ratingStates[videoId];
-    if (st && st.r === 5 && acceptedLabels.length > 0) {
-        const merged = Array.from(new Set([...((st.v && st.v.matchedTopics) || []), ...acceptedLabels]));
-        if (st.v) st.v.matchedTopics = merged;
-        if (state.ontologyGraph) graphProcessRating(state.ontologyGraph, { ...(st.v || {}), id: videoId, matchedTopics: acceptedLabels }, 1);
-    }
-    state.minedVideos[videoId] = { t: Date.now(), topics: acceptedLabels, tiers: acceptedTiers, classes: acceptedClasses };
+    const revertFn = typeof graphRevertRating === "function" ? graphRevertRating : (g, v) => graphProcessRating(g, v, -1);
+    WGQuality.applyMinedOntologyUpdate(state.ontologyGraph, st, videoId, acceptedLabels, { normalizeTopic, revertFn, applyFn: graphProcessRating });
+    const prevMined = { ...(state.minedVideos || {}) };
+    const nextEntry = { t: Date.now(), topics: acceptedLabels, tiers: acceptedTiers, classes: acceptedClasses };
+    state.minedVideos = { ...prevMined, [videoId]: nextEntry };
+    if (acceptedLabels.length === 0) _wgReconcileClearedMined({ [videoId]: nextEntry }, prevMined);
     if (!(opts && opts.skipClusterIndex)) {
         try { ensureTopicClusterIndex(); } catch (_e) {}
         reconcileClusterCorroboration(acceptedLabels, acceptedClasses);

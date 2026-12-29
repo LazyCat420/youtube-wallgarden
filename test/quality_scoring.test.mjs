@@ -517,6 +517,47 @@ console.log("Running Quality Scoring & Channel Trust Gate Tests...\n");
   assert.strictEqual(bUnl.state.ontologyGraph.nodes[badId3].weight, 0, "combined clear + unlike reverts cleared topic weight to 0");
   assert.strictEqual(bUnl.state.ontologyGraph.nodes[goodId3].weight, 0, "combined clear + unlike reverts discovery topic weight to 0");
   assert.ok(Object.values(bUnl.state.ontologyGraph.edges).every((e) => e.weight === 0), "combined clear + unlike reverts all ontology edges to 0");
+
+  // Overlapping matched + tier-A mined topic: clear + unlike reverts ontology cleanly to 0 and prunes auto-mined likedTopics while keeping explicit likes.
+  const bOv = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bOv.ctx);
+  bOv.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  bOv.state.likedTopics = ["explicit pottery"];
+  const ovBad = "k-pop animated parodies";
+  const ovBadId = bOv.get("makeNodeId")(ovBad);
+  bOv.get("_wgApplyRemoteFields")({
+    ratings: { x: { r: 5, t: now - 5000, v: { matchedTopics: [ovBad], channelId: "UCex1" } } },
+    mined: { x: { t: now - 4000, topics: [ovBad], tiers: { [ovBad]: "A" } } },
+  });
+  bOv.get("_wgApplyRemoteFields")({
+    ratings: { x: { r: 0, t: now, v: { id: "x" } } },
+    mined: { x: { t: now, topics: [] } },
+  });
+  assert.strictEqual(bOv.state.ontologyGraph.nodes[ovBadId].weight, 0, "overlapping matched+mined clear+unlike reverts node weight to 0");
+  assert.ok(Object.values(bOv.state.ontologyGraph.edges).every((e) => e.weight === 0), "overlapping matched+mined clear+unlike reverts all edges to 0");
+  assert.ok(!bOv.state.likedTopics.includes(ovBad), "cleared tier-A auto-mined phrase removed from likedTopics");
+  assert.ok(!bOv.get("collectPositiveAnchorTokens")().has("parodies"), "cleared tier-A phrase removed from positive anchors");
+  assert.ok(bOv.state.likedTopics.includes("explicit pottery"), "explicit user likedTopic preserved");
+
+  // Local empty mining AND local all-filtered mining both reconcile ontology before a later unlike.
+  const bLoc = boot();
+  vm.runInContext(fs.readFileSync(new URL("../app/ontology.js", import.meta.url), "utf8"), bLoc.ctx);
+  bLoc.state.ontologyGraph = { nodes: {}, edges: {}, clusters: {} };
+  bLoc.state.burnedQueries.push({ phrase: "burned topic", tokens: ["burned", "topic"], sig: "burned topic" });
+  const locBadId = bLoc.get("makeNodeId")(ovBad);
+  bLoc.get("_wgApplyRemoteFields")({
+    ratings: {
+      x: { r: 5, t: now - 5000, v: { matchedTopics: [ovBad], channelId: "UCex1" } },
+      y: { r: 5, t: now - 5000, v: { matchedTopics: [ovBad], channelId: "UCex2" } },
+    },
+  });
+  bLoc.get("applyMinedTopics")("x", []);
+  bLoc.get("applyMinedTopics")("y", [{ topic: "burned topic", tier: "A" }]);
+  bLoc.get("_wgApplyRemoteFields")({
+    ratings: { x: { r: 0, t: now, v: { id: "x" } }, y: { r: 0, t: now, v: { id: "y" } } },
+  });
+  assert.strictEqual(bLoc.state.ontologyGraph.nodes[locBadId].weight, 0, "local empty and all-filtered mining reconcile ontology to 0");
+  assert.ok(Object.values(bLoc.state.ontologyGraph.edges).every((e) => e.weight === 0), "local empty mining leaves zero residual edges after unlike");
 }
 
 // 15. Legacy v1 gossip DROP & bad-output ABSTAIN are purged on boot and allow fresh quality audit

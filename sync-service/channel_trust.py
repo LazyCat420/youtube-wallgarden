@@ -555,6 +555,7 @@ def _resolve_pending_handles(
         if is_record_blocked(candidate, blocked) or _norm_channel_id(rcid) in b_aliases or _norm_channel_id(ref) in b_aliases:
             record_blocked_alias(candidate, b_aliases, b_rows, ts, verified_at=ts)
             continue
+        detach_handle_from_blocked_rows(b_rows, ref)
         if rcid != seed["channelId"] and rcid not in seed_ids and not is_promo_badge_channel(rname):
             _add_1hop_endorsement(
                 discovered_1hop, rcid, rname, seed, f"Mentioned by {seed['name']}",
